@@ -11,15 +11,17 @@ gate covers /inference/. /health reports the flag and /metrics counts its
 results. TF_DS_API_EFFORTS=1 (engine, both ranks) selects the API's effort
 table instead of the lane's.
 
-Rebased onto the recipe's TF_REF fbbc971 with zig/patches 0001-0038 of
-MiaAI-Lab main 0e7d421 applied, as zig/Dockerfile applies them; it was 0035
-on 629c524 (#59). Changes for fbbc971 (as in #77's rebase): finish's content
-code moved to the new finish with upstream's tool-only whitespace rule; the
-.ids path calls upstream's spans; the first token's logprob is drawn in
-Lanes.prefillPart. With 0032 the keep-alive ping and the route's types sit
-side by side, and the ping loop calls commit(tokens, scored); with 0036 the
-token route passes its cached prompt tokens to noteRequest, as the text path
-does. NoGone.check is pub, as prepare_gate (0023) requires.
+Rebased onto the recipe's TF_REF fbbc971 with zig/patches 0001-0068 of
+MiaAI-Lab main c7f2b85 applied, as zig/Dockerfile applies them; it was 0039
+(and 0035 on 629c524) in #59, and moves to the end of the series so that
+0040-0068 apply unchanged. With main's streaming of tool calls (0048, 0065)
+the generation loop's keepAlive pings the token sink too and a token round
+restarts the silence; the text reply keeps main's runtime object (0067's
+tool_parse_warning) and the token reply builds its own. Earlier adaptations
+for fbbc971 stay: finish's content code in the new finish, the .ids path
+through upstream's spans, the first token's logprob in Lanes.prefillPart,
+the cached prompt tokens to noteRequest (0036). NoGone.check is pub, as
+prepare_gate (0023) requires.
 
 Audit fixes in chat.zig: a failed allocation in the mailbox or the reader no
 longer drops a round silently (a token-only reply ends with OutOfMemory; the
@@ -47,15 +49,13 @@ route; the image-placeholder test checks both mismatches; the smoke test's
 logprobs check follows TF_FAKE_LOGPROBS (35/35 with and without).
 zig fmt applied.
 
-Checked with Zig 0.17.0 on x86_64: zig build test 23/23 steps (529 tests on
-the series alone; with the route the steps whose binaries changed ran again,
-471, the rest cached); zig/tests/server: build.sh builds fake_serve and
-tensorfold-native; zig_test.sh 130/130 and 96/96; token_route_smoke.py against
-fake_serve 35/35 with TF_FAKE_LOGPROBS=0 and with 1.
+Checked with Zig 0.17.0 on x86_64: zig/tests/server: build.sh builds
+fake_serve and tensorfold-native; zig_test.sh 108/108 and 215/215;
+token_route_smoke.py against fake_serve 35/35 with TF_FAKE_LOGPROBS=0 and 1.
 ---
  zig/src/core/engine_api.zig              |   13 +
  zig/src/core/lane_host.zig               |    7 +-
- zig/src/core/lane_host_reuse_test.zig    |    3 +
+ zig/src/core/lane_host_reuse_test.zig    |    4 +
  zig/src/core/lane_host_test.zig          |   62 ++
  zig/src/core/lane_host_tier_test.zig     |    1 +
  zig/src/core/lanes/engine.zig            |    8 +-
@@ -67,7 +67,7 @@ fake_serve 35/35 with TF_FAKE_LOGPROBS=0 and with 1.
  zig/src/families/dsv41/text.zig          |   27 +-
  zig/src/native/cuda.zig                  |   12 +-
  zig/src/server/auth.zig                  |    1 +
- zig/src/server/chat.zig                  |  665 +++++++++++--
+ zig/src/server/chat.zig                  |  617 +++++++++++-
  zig/src/server/generate.zig              |  656 +++++++++++++
  zig/src/server/generate_test.zig         | 1098 ++++++++++++++++++++++
  zig/src/server/metrics.zig               |   29 +
@@ -85,7 +85,7 @@ fake_serve 35/35 with TF_FAKE_LOGPROBS=0 and with 1.
  zig/tests/server/fake_serve.zig          |    2 +-
  zig/tests/server/fixtures/scripts.json   |   92 +-
  zig/tests/server/token_route_smoke.py    |  211 +++++
- 32 files changed, 3418 insertions(+), 111 deletions(-)
+ 32 files changed, 3414 insertions(+), 68 deletions(-)
  create mode 100644 zig/src/server/generate.zig
  create mode 100644 zig/src/server/generate_test.zig
  create mode 100644 zig/src/server/prompt_test.zig
@@ -93,7 +93,7 @@ fake_serve 35/35 with TF_FAKE_LOGPROBS=0 and with 1.
  create mode 100755 zig/tests/server/token_route_smoke.py
 
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index 3fdd8c26..685c349d 100644
+index 0bd41ab9..329bb8e3 100644
 --- a/zig/src/core/engine_api.zig
 +++ b/zig/src/core/engine_api.zig
 @@ -12,6 +12,10 @@ pub const Sampling = lanes.Sampling;
@@ -138,10 +138,10 @@ index 3fdd8c26..685c349d 100644
  
  /// A checkpoint family an engine reads: its config ``model_type`` and weight formats, as gate entries name them.
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index a90d26a5..e2c73bae 100644
+index 5245739c..a8937cf7 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
-@@ -440,6 +440,10 @@ pub const LaneHost = struct {
+@@ -463,6 +463,10 @@ pub const LaneHost = struct {
              h.noteDecoded(emitted.len - job.delivered);
              job.delivered = emitted.len;
          }
@@ -152,7 +152,7 @@ index a90d26a5..e2c73bae 100644
      }
  
      /// Sends a stream's new tokens; true once it has finished (its job freed).
-@@ -620,6 +624,7 @@ pub const LaneHost = struct {
+@@ -649,6 +653,7 @@ pub const LaneHost = struct {
              .max_new = r.max_tokens,
              .eos = r.eos,
              .sampling = r.sampling,
@@ -160,7 +160,7 @@ index a90d26a5..e2c73bae 100644
              .drafts = r.drafts,
              .proposer = job.proposer.proposer(),
              .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
-@@ -762,7 +767,7 @@ pub const LaneHost = struct {
+@@ -797,7 +802,7 @@ pub const LaneHost = struct {
      fn loneFits(h: *LaneHost, job: *Job) bool {
          const r = job.request;
          const lone = h.lone orelse return false;
@@ -170,7 +170,7 @@ index a90d26a5..e2c73bae 100644
          defer h.unlock();
          return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0 and h.waitingCount() == 0;
 diff --git a/zig/src/core/lane_host_reuse_test.zig b/zig/src/core/lane_host_reuse_test.zig
-index 060971dd..fb87c37c 100644
+index afb30847..49bff4d9 100644
 --- a/zig/src/core/lane_host_reuse_test.zig
 +++ b/zig/src/core/lane_host_reuse_test.zig
 @@ -52,6 +52,7 @@ test "a lane host resumes a conversation from its kept prompt state and reports
@@ -197,13 +197,21 @@ index 060971dd..fb87c37c 100644
                  .finished => |f| b.done = f.reason,
              }
          }
+@@ -373,6 +376,7 @@ test "a turn resuming its kept state cuts in when the tokens it computes fit cut
+             switch (e.*) {
+                 .prefilled => |c| b.cached = c,
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
++                .scored => {},
+                 .finished => |f| b.done = f.reason,
+             }
+         }
 diff --git a/zig/src/core/lane_host_test.zig b/zig/src/core/lane_host_test.zig
-index a8706236..f52f2792 100644
+index 4b18c361..a5862773 100644
 --- a/zig/src/core/lane_host_test.zig
 +++ b/zig/src/core/lane_host_test.zig
-@@ -507,3 +507,65 @@ test "a short prompt refused for room as it cuts in waits in the queue and then
-         try std.testing.expectEqual(@as(usize, 12), order.len);
-     }
+@@ -517,3 +517,65 @@ test "a cut-in its backend refuses as its pass opens (its kept state gone) waits
+     for (order[0..6], 0..) |o, i| try std.testing.expectEqual([2]usize{ CutIn.long.len, i }, o);
+     for (order[6..12], 0..) |o, i| try std.testing.expectEqual([2]usize{ 3, i }, o);
  }
 +
 +test "a lane host emits scored when the family leaves logprobs, and none without them" {
@@ -268,7 +276,7 @@ index a8706236..f52f2792 100644
 +    try std.testing.expectEqual(@as(usize, 0), without.scored);
 +}
 diff --git a/zig/src/core/lane_host_tier_test.zig b/zig/src/core/lane_host_tier_test.zig
-index 8f85688a..3729a249 100644
+index b7c907e4..a7668431 100644
 --- a/zig/src/core/lane_host_tier_test.zig
 +++ b/zig/src/core/lane_host_tier_test.zig
 @@ -28,6 +28,7 @@ pub const Box = struct {
@@ -280,10 +288,10 @@ index 8f85688a..3729a249 100644
          }
      }
 diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
-index 030743f8..a8a937f6 100644
+index 97e6e976..56eb4381 100644
 --- a/zig/src/core/lanes/engine.zig
 +++ b/zig/src/core/lanes/engine.zig
-@@ -169,8 +169,8 @@ pub const Engine = struct {
+@@ -180,8 +180,8 @@ pub const Engine = struct {
              try e.backend.draft(&.{.{ .stream = s, .follow = &.{}, .first = feed, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = d }});
              s.dropHeld(e.gpa);
              s.next = .{ .count = d };
@@ -294,7 +302,7 @@ index 030743f8..a8a937f6 100644
          }
          const value = try e.readFeed(feed);
          if (asked) |d| try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(s.id)), f("depth", int(d)), f("position", int(position + 1)), f("follow", .{ .u32s = &.{value} }), f("rows", .null) });
-@@ -240,7 +240,7 @@ pub const Engine = struct {
+@@ -251,7 +251,7 @@ pub const Engine = struct {
              try e.roundStreams(chosen);
          } else {
              for (live.items) |s| {
@@ -303,7 +311,7 @@ index 030743f8..a8a937f6 100644
                  s.min_rows = if (s.min_rows == 0) r.rows else @min(s.min_rows, r.rows);
              }
          }
-@@ -313,7 +313,7 @@ pub const Engine = struct {
+@@ -324,7 +324,7 @@ pub const Engine = struct {
          const tokens = try win.tokens(e, windows[0], out[0]);
          const parents = try win.rowParents(e, windows[0]);
          const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions);
@@ -313,7 +321,7 @@ index 030743f8..a8a937f6 100644
          if (e.cfg.family_mtp and s.drafts) {
              if (early and o.cut == null) {
 diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
-index 294a21cd..16ae79d8 100644
+index 4cf9c514..557be5c9 100644
 --- a/zig/src/core/lanes/fake.zig
 +++ b/zig/src/core/lanes/fake.zig
 @@ -3,6 +3,7 @@ const std = @import("std");
@@ -332,7 +340,7 @@ index 294a21cd..16ae79d8 100644
  };
  
  pub const Fake = struct {
-@@ -53,6 +55,7 @@ pub const Fake = struct {
+@@ -54,6 +56,7 @@ pub const Fake = struct {
          l.history.deinit(gpa);
          l.held.deinit(gpa);
          l.rows.deinit(gpa);
@@ -340,7 +348,7 @@ index 294a21cd..16ae79d8 100644
      }
  
      pub fn backend(x: *Fake) be.Backend {
-@@ -167,7 +170,9 @@ pub const Fake = struct {
+@@ -172,7 +175,9 @@ pub const Fake = struct {
  
      fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
          const x = self(ptr);
@@ -351,7 +359,7 @@ index 294a21cd..16ae79d8 100644
      }
  
      fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
-@@ -188,6 +193,7 @@ pub const Fake = struct {
+@@ -193,6 +198,7 @@ pub const Fake = struct {
              const l = x.lane(w.stream);
              l.base = l.history.items.len;
              l.rows.clearRetainingCapacity();
@@ -359,7 +367,7 @@ index 294a21cd..16ae79d8 100644
              try l.rows.append(x.gpa, w.pending);
              try l.rows.appendSlice(x.gpa, l.held.items[0..w.held]);
              try l.rows.appendSlice(x.gpa, w.tokens);
-@@ -204,6 +210,7 @@ pub const Fake = struct {
+@@ -209,6 +215,7 @@ pub const Fake = struct {
                  try l.history.appendSlice(x.gpa, path.items);
                  if (w.positions[r] != l.history.items.len) return error.PositionMismatch;
                  o.sampled[r] = x.targetNext(l.history.items, w.stream.sampling, w.positions[r]);
@@ -367,7 +375,7 @@ index 294a21cd..16ae79d8 100644
              }
              l.history.shrinkRetainingCapacity(l.base);
              try l.history.appendSlice(x.gpa, l.rows.items); // a chain keeps every row unless rolled back
-@@ -215,7 +222,14 @@ pub const Fake = struct {
+@@ -220,7 +227,14 @@ pub const Fake = struct {
          for (windows, paths) |w, path| {
              const l = x.lane(w.stream);
              l.history.shrinkRetainingCapacity(l.base);
@@ -384,7 +392,7 @@ index 294a21cd..16ae79d8 100644
      }
  
 diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
-index 2e17c40c..3cbe451e 100644
+index 134debd7..f91d782a 100644
 --- a/zig/src/core/lanes/stream.zig
 +++ b/zig/src/core/lanes/stream.zig
 @@ -20,6 +20,14 @@ pub const Reason = enum {
@@ -402,7 +410,7 @@ index 2e17c40c..3cbe451e 100644
  pub const Mode = enum { pipe, drain, verify, exit };
  
  pub const loop_max_period: usize = 8;
-@@ -125,6 +133,7 @@ pub const Spec = struct {
+@@ -128,6 +136,7 @@ pub const Spec = struct {
      max_new: u32,
      eos: []const u32 = &.{},
      sampling: ?Sampling = null,
@@ -410,7 +418,7 @@ index 2e17c40c..3cbe451e 100644
      drafts: bool = true,
      proposer: ?Proposer = null,
      stop_check: ?StopCheck = null,
-@@ -163,6 +172,7 @@ pub const Stream = struct {
+@@ -166,6 +175,7 @@ pub const Stream = struct {
      max_new: u32,
      eos: []const u32,
      sampling: ?Sampling,
@@ -418,15 +426,15 @@ index 2e17c40c..3cbe451e 100644
      drafts: bool,
      proposer: ?Proposer,
      stop_check: ?StopCheck,
-@@ -180,6 +190,7 @@ pub const Stream = struct {
-     /// backend may call between two of this stream's prompt chunks; null: the pass runs whole, as before.
-     between: ?Between = null,
+@@ -187,6 +197,7 @@ pub const Stream = struct {
+     /// it (error.FillBusy) before it runs, and it waits for that pass as a long prompt does.
+     cut_in: u32 = 0,
      cached: u32 = 0, // prompt tokens the backend restored from `reuse` (its prompt pass started there)
 +    scored: std.ArrayList(Logprob) = .empty, // logprobs of the round's tokens, when the request asks for them
      reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
      context: std.ArrayList(u32) = .empty,
      pending: ?u32 = null,
-@@ -221,6 +232,7 @@ pub const Stream = struct {
+@@ -235,6 +246,7 @@ pub const Stream = struct {
              .max_new = spec.max_new,
              .eos = spec.eos,
              .sampling = spec.sampling,
@@ -434,7 +442,7 @@ index 2e17c40c..3cbe451e 100644
              .drafts = spec.drafts,
              .proposer = if (spec.drafts) spec.proposer else null,
              .stop_check = spec.stop_check,
-@@ -244,10 +256,25 @@ pub const Stream = struct {
+@@ -258,10 +270,25 @@ pub const Stream = struct {
      pub fn deinit(s: *Stream, gpa: Allocator) void {
          if (s.gate) |*g| g.deinit(gpa);
          s.context.deinit(gpa);
@@ -473,10 +481,10 @@ index d7f9147e..be3312d9 100644
          }
      }
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index eaab37f8..ed069161 100644
+index 40006aae..dc20714b 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
-@@ -398,6 +398,8 @@ const Lane = struct {
+@@ -405,6 +405,8 @@ const Lane = struct {
      held: [draft.max_block]u32 = undefined,
      confs: [draft.max_block]f32 = undefined,
      nheld: usize = 0,
@@ -485,7 +493,7 @@ index eaab37f8..ed069161 100644
  };
  
  extern "c" fn exp(x: f64) f64;
-@@ -844,6 +846,13 @@ pub const Lanes = struct {
+@@ -858,6 +860,13 @@ pub const Lanes = struct {
              std.debug.print("{{\"prompt_logits\": \"{s}\", \"sha256\": \"{s}\"}}\n", .{ s.id, std.fmt.bytesToHex(dg, .lower) });
          }
          const token = try draw(logits, done.len, s.sampling);
@@ -499,7 +507,7 @@ index eaab37f8..ed069161 100644
          self.streams.getPtr(s).?.first = self.take(token);
          return true;
      }
-@@ -1062,7 +1071,15 @@ pub const Lanes = struct {
+@@ -1092,7 +1101,15 @@ pub const Lanes = struct {
              };
          }
          const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
@@ -516,7 +524,7 @@ index eaab37f8..ed069161 100644
          if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
          const t3 = m.now();
          defer if (self.prof) |*p| {
-@@ -1077,9 +1094,18 @@ pub const Lanes = struct {
+@@ -1107,9 +1124,18 @@ pub const Lanes = struct {
          };
          const V = m.vocab;
          for (windows, out, 0..) |w, *o, k| {
@@ -537,7 +545,7 @@ index eaab37f8..ed069161 100644
              @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
              @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
              l.nheld = 0;
-@@ -1107,10 +1133,17 @@ pub const Lanes = struct {
+@@ -1137,10 +1163,17 @@ pub const Lanes = struct {
  
      /// The caches are positional: the next window starts at the stream's new length and writes over the rows past it.
      fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
@@ -779,10 +787,10 @@ index 8fe1e86c..6c9ba097 100644
      for (efforts) |e| {
          try std.testing.expect(e.value > last and e.value <= 100);
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
-index 555c1ce0..c18da96e 100644
+index ecf42473..f013263f 100644
 --- a/zig/src/native/cuda.zig
 +++ b/zig/src/native/cuda.zig
-@@ -477,12 +477,20 @@ fn pairExit(_: *anyopaque, code: u8) void {
+@@ -486,12 +486,20 @@ fn pairExit(_: *anyopaque, code: u8) void {
  /// A family's reasoning efforts as numbers its chat template takes (F.efforts: name and value), else none.
  fn familyEfforts(comptime F: type) []const api.Effort {
      if (!@hasDecl(F, "efforts")) return &.{};
@@ -818,10 +826,10 @@ index 475ae2af..bd6fc2c6 100644
      if (std.mem.startsWith(u8, path, "/responses/")) return true;
      for ([_][]const u8{ "/chat/completions", "/completions", "/decisions", "/models" }) |end| if (std.mem.endsWith(u8, path, end)) return true;
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 8a940e0f..9f742053 100644
+index 5f04ed27..cea5d71e 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -11,6 +11,7 @@ const prompt_mod = @import("prompt.zig");
+@@ -13,6 +13,7 @@ const prompt_mod = @import("prompt.zig");
  const log = @import("log.zig");
  const ids = @import("ids.zig");
  const clock = @import("clock.zig");
@@ -829,7 +837,7 @@ index 8a940e0f..9f742053 100644
  const Server = @import("server.zig").Server;
  const chunk_plan = @import("chunk_plan.zig");
  const prepare_gate = @import("prepare_gate.zig");
-@@ -35,6 +36,16 @@ pub const Input = struct {
+@@ -37,6 +38,16 @@ pub const Input = struct {
      token_ids: bool = false,
      /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
      images: []const []const u8 = &.{},
@@ -845,17 +853,11 @@ index 8a940e0f..9f742053 100644
 +    logprobs: u8 = 0,
  };
  
- /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls).
-@@ -44,8 +55,39 @@ pub const Sink = struct {
-     ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
- };
+ /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls). ``call`` says whether the
+@@ -52,6 +63,36 @@ pub const Sink = struct {
+ /// waiting past a closer inside it). A test lowers it.
+ pub var ping_after_ns: i96 = 25 * std.time.ns_per_s;
  
--/// How long a streaming reply may be silent before a sink that has a ping gets one (a long cold prefill).
--const ping_after_ns: i96 = 25 * std.time.ns_per_s;
-+/// How long a streaming reply may be silent before a sink that has a ping gets one (a long cold prefill). A var
-+/// only so that a test can shorten it.
-+pub var ping_after_ns: i96 = 25 * std.time.ns_per_s;
-+
 +/// The end of a token-only reply: what stopped it, and the id or text that did, as the token route reports it.
 +pub const TokenStop = union(enum) { eos, token: u32, text: []const u8 };
 +
@@ -885,10 +887,11 @@ index 8a940e0f..9f742053 100644
 +    speculative: Value,
 +    scored: []const api.Logprob,
 +};
- 
++
  pub const Reply = struct {
      content: []const u8,
-@@ -63,6 +105,20 @@ pub const Reply = struct {
+     stop_sequence: ?[]const u8,
+@@ -78,6 +119,20 @@ pub const Reply = struct {
  
  pub const Failure = error{ Refused, Cancelled, Failed, OutOfMemory };
  
@@ -909,7 +912,7 @@ index 8a940e0f..9f742053 100644
  /// Events the engine thread hands this request, read by the request's own thread.
  const Mailbox = struct {
      io: std.Io,
-@@ -71,8 +127,14 @@ const Mailbox = struct {
+@@ -86,8 +141,14 @@ const Mailbox = struct {
      cond: std.Io.Condition = .init,
      tokens: std.ArrayList(u32) = .empty,
      chunks: std.ArrayList(usize) = .empty, // where each round's tokens end
@@ -924,7 +927,7 @@ index 8a940e0f..9f742053 100644
      finished: bool = false,
      reason: api.Reason = .stop,
      stats: api.Stats = .{},
-@@ -91,10 +153,56 @@ const Mailbox = struct {
+@@ -106,10 +167,56 @@ const Mailbox = struct {
                  m.prefilled_ns = std.Io.Clock.awake.now(m.io).toNanoseconds();
              },
              .tokens => |t| {
@@ -983,7 +986,7 @@ index 8a940e0f..9f742053 100644
                  m.finished = true;
                  m.reason = f.reason;
                  m.stats = f.stats;
-@@ -110,6 +218,9 @@ const Mailbox = struct {
+@@ -125,6 +232,9 @@ const Mailbox = struct {
      fn deinit(m: *Mailbox) void {
          m.tokens.deinit(m.gpa);
          m.chunks.deinit(m.gpa);
@@ -993,7 +996,7 @@ index 8a940e0f..9f742053 100644
          m.gpa.free(m.widths);
          m.gpa.free(m.raised);
          m.gpa.free(m.telemetry);
-@@ -138,6 +249,7 @@ pub const Prepared = struct {
+@@ -153,6 +263,7 @@ pub const Prepared = struct {
      sampled: bool, // a sampling config, which the reply labels "exact"; greedy otherwise
      drafts: bool,
      stops: fields_mod.Stops,
@@ -1001,7 +1004,7 @@ index 8a940e0f..9f742053 100644
      preparing: bool,
  };
  
-@@ -156,14 +268,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+@@ -171,14 +282,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
      if (preparing) _ = srv.preparing.fetchAdd(1, .acq_rel);
      errdefer release(srv, preparing);
      if (gone.check()) return error.Cancelled;
@@ -1019,7 +1022,7 @@ index 8a940e0f..9f742053 100644
      if (gone.check()) return error.Cancelled;
      if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
      const window: i64 = srv.info.context_window;
-@@ -174,14 +286,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+@@ -189,14 +300,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
          if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
          limit = @min(limit, room);
      }
@@ -1039,7 +1042,7 @@ index 8a940e0f..9f742053 100644
      var request: api.Request = .{
          .prompt = rendered.ids,
          .images = rendered.images,
-@@ -189,13 +301,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+@@ -204,13 +315,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
          .cache_media = rendered.media,
          .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
          .sampling = sampling,
@@ -1057,7 +1060,7 @@ index 8a940e0f..9f742053 100644
          .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
      };
      try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
-@@ -209,7 +322,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+@@ -224,7 +336,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
              request.think_end = srv.think_close_end;
          }
      }
@@ -1066,7 +1069,7 @@ index 8a940e0f..9f742053 100644
  }
  
  /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
-@@ -260,6 +373,63 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+@@ -275,6 +387,63 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
      return result;
  }
  
@@ -1130,7 +1133,7 @@ index 8a940e0f..9f742053 100644
  /// The ``ended`` line of a submitted reply that ends without one: its client left, or it failed.
  fn logEnded(id: []const u8, e: Failure, message: []const u8, prompt: usize, tokens: usize, after: f64) void {
      const why: ?[]const u8 = switch (e) {
-@@ -323,6 +493,9 @@ const Shown = struct {
+@@ -338,6 +507,9 @@ const Shown = struct {
  };
  
  /// The token loop and the text it streams.
@@ -1140,7 +1143,7 @@ index 8a940e0f..9f742053 100644
  const Generation = struct {
      last_out_ns: i96 = 0, // the last byte a streaming sink heard; a ping goes out after ping_after_ns of silence
      srv: *Server,
-@@ -331,6 +504,16 @@ const Generation = struct {
+@@ -346,6 +518,16 @@ const Generation = struct {
      id: api.Id,
      reply_id: []const u8, // the id the client gets, which the done line prints
      sink: ?Sink,
@@ -1157,7 +1160,7 @@ index 8a940e0f..9f742053 100644
      thinking: bool,
      stops: reply_text.Stops,
      ignore_eos: bool,
-@@ -338,6 +521,8 @@ const Generation = struct {
+@@ -353,6 +535,8 @@ const Generation = struct {
      tools: []const Value,
      calls: ?tool_stream.Streamer = null,
      collected: std.ArrayList(u32) = .empty,
@@ -1166,7 +1169,7 @@ index 8a940e0f..9f742053 100644
      token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
      visible: reply_text.Incremental = .{},
      hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
-@@ -347,6 +532,7 @@ const Generation = struct {
+@@ -369,6 +553,7 @@ const Generation = struct {
      first_ns: ?i96 = null,
      last_ns: ?i96 = null,
      reason: ?[]const u8 = null, // the server ended the reply (a stop string, the length) before the engine said so
@@ -1174,7 +1177,7 @@ index 8a940e0f..9f742053 100644
      engine_done: bool = false,
      consumed: usize = 0,
      chunk_index: usize = 0,
-@@ -355,6 +541,10 @@ const Generation = struct {
+@@ -377,6 +562,10 @@ const Generation = struct {
          return !g.ignore_eos and std.mem.indexOfScalar(u32, g.srv.eos, t) != null;
      }
  
@@ -1185,7 +1188,7 @@ index 8a940e0f..9f742053 100644
      /// What closes a call the model's end token left open (``tool_parse.closeCall``); nothing when a stop string, the length or ``ignore_eos`` ended the reply instead.
      fn closeCall(g: *const Generation, text: []const u8) Allocator.Error![]const u8 {
          const t = g.collected.items;
-@@ -364,16 +554,22 @@ const Generation = struct {
+@@ -386,16 +575,22 @@ const Generation = struct {
  
      /// The engine's stop check, here: the newest tokens' text holds a stop string.
      fn stopHit(g: *Generation) Allocator.Error!bool {
@@ -1212,8 +1215,8 @@ index 8a940e0f..9f742053 100644
          var landed: usize = 0;
          for (chunk) |t| {
              if (g.reason != null) break;
-@@ -431,6 +627,92 @@ const Generation = struct {
-         }
+@@ -502,6 +697,92 @@ const Generation = struct {
+         return answer[0 .. g.dsml_at orelse answer.len];
      }
  
 +    /// Commits a round of a token-only reply and hands it to the sink. The last round is held back until the next round
@@ -1303,9 +1306,25 @@ index 8a940e0f..9f742053 100644
 +    }
 +
      fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
-         sink.call(sink.ctx, delta) catch {
+         const sent = sink.call(sink.ctx, delta) catch {
              g.cancel();
-@@ -460,20 +742,47 @@ const Generation = struct {
+@@ -514,11 +795,12 @@ const Generation = struct {
+ 
+     /// A ping when the client heard nothing for ``ping_after_ns``.
+     fn keepAlive(g: *Generation) Failure!void {
+-        const sink = g.sink orelse return;
+-        const ping = sink.ping orelse return;
++        // the text sink's ping, else the token sink's (the token route)
++        const ctx: *anyopaque = if (g.sink) |sink| sink.ctx else if (g.token_sink) |ts| ts.ctx else return;
++        const ping = (if (g.sink) |sink| sink.ping else if (g.token_sink) |ts| ts.ping else null) orelse return;
+         const now = nowNs(g.srv.io);
+         if (now - g.last_out_ns <= ping_after_ns) return;
+-        ping(sink.ctx) catch {
++        ping(ctx) catch {
+             g.cancel();
+             return error.Cancelled;
+         };
+@@ -547,20 +829,47 @@ const Generation = struct {
          while (true) {
              m.mutex.lockUncancelable(m.io);
              var chunk: ?[]u32 = null;
@@ -1356,29 +1375,17 @@ index 8a940e0f..9f742053 100644
                  return;
              }
              if (gone.check()) {
-@@ -481,10 +790,12 @@ const Generation = struct {
-                 return error.Cancelled;
-             }
-             const tokens = chunk orelse {
--                if (g.sink) |sink| if (sink.ping) |ping| {
-+                const ping_ctx: ?*anyopaque = if (g.sink) |sink| sink.ctx else if (g.token_sink) |ts| ts.ctx else null;
-+                const ping_fn = if (g.sink) |sink| sink.ping else if (g.token_sink) |ts| ts.ping else null;
-+                if (ping_ctx) |ctx| if (ping_fn) |ping| {
-                     const now = nowNs(g.srv.io);
-                     if (now - g.last_out_ns > ping_after_ns) {
--                        ping(sink.ctx) catch {
-+                        ping(ctx) catch {
-                             g.cancel();
-                             return error.Cancelled;
-                         };
-@@ -493,11 +804,68 @@ const Generation = struct {
-                 };
+@@ -571,11 +880,70 @@ const Generation = struct {
+                 try g.keepAlive();
                  continue;
              };
 -            if (g.reason == null) try g.commit(tokens);
+-            try g.keepAlive(); // rounds keep coming while a value waits past a closer inside it
 +            if (g.token_sink) |ts| if (ts.cached) |set| if (cached) |c| set(ts.ctx, c);
 +            if (g.reason == null) try g.commit(tokens, scored);
-             g.last_out_ns = nowNs(g.srv.io);
++            // a token round went to its sink (or is held for the next one): the silence restarts; text rounds keep
++            // coming while a value waits past a closer inside it
++            if (g.tokens_only) g.last_out_ns = nowNs(g.srv.io) else try g.keepAlive();
          }
      }
  
@@ -1441,68 +1448,9 @@ index 8a940e0f..9f742053 100644
      fn finish(g: *Generation, cx: *Cx, prompt_len: usize, received: i96, submitted: i96, thinking: bool, effort: ?[]const u8, exact: bool, drafts: bool) Failure!Reply {
          const a = g.a;
          const m = g.box;
-@@ -546,47 +914,8 @@ const Generation = struct {
-                 for (out.items) |d| try g.emit(sink, d);
-             };
-         }
--        const prefilled = m.prefilled_ns;
--        const total = seconds(finished_ns - submitted);
--        const decode_s: f64 = if (prefilled) |p| @max(0, seconds(finished_ns - p)) else 0;
--        const decode_tokens = g.collected.items.len -| 1;
--        const runtime = try json.newObject(a);
--        try runtime.put(a, "enable_thinking", .{ .bool = thinking });
--        try runtime.put(a, "reasoning_effort", if (!thinking) .{ .string = "none" } else if (effort) |e| .{ .string = e } else .null);
--        try runtime.put(a, "engine", .{ .string = g.srv.info.name });
--        try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
--        try runtime.put(a, "seconds", .{ .float = @max(0, total) });
--        try runtime.put(a, "prefill_seconds", if (m.stats.prefill_seconds) |p| .{ .float = p } else .null);
--        const widths = try a.alloc(Value, m.widths.len);
--        for (m.widths, widths) |w, *slot| slot.* = try json.intValue(a, w);
--        try runtime.put(a, "prefill_widths", .{ .array = widths });
--        const raised = try a.alloc(Value, m.raised.len);
--        for (m.raised, raised) |r, *slot| slot.* = .{ .bool = r };
--        try runtime.put(a, "prefill_raised", .{ .array = raised });
--        try runtime.put(a, "time_to_first_token", if (g.first_ns) |t| .{ .float = seconds(t - received) } else .null);
--        try runtime.put(a, "sampling", .{ .string = if (exact) "exact" else "greedy" });
--        try runtime.put(a, "drafts", .{ .bool = drafts });
--        const sha = tokenSha(g.collected.items);
--        try runtime.put(a, "token_sha", .{ .string = try a.dupe(u8, &sha) });
--        if (g.token_ids) {
--            const got = try a.alloc(Value, g.collected.items.len);
--            for (g.collected.items, got) |t, *slot| slot.* = try json.intValue(a, t);
--            try runtime.put(a, "token_ids", .{ .array = got });
--        }
--        try runtime.put(a, "min_rows", try json.intValue(a, m.stats.min_rows));
--        if (m.stats.loop_period) |period| {
--            const loop_field = try json.newObject(a);
--            try loop_field.put(a, "period", try json.intValue(a, period));
--            try runtime.put(a, "loop", .{ .object = loop_field });
--        }
--        const s = m.stats;
--        const spec = try json.newObject(a);
--        try spec.put(a, "rounds", try json.intValue(a, s.rounds));
--        try spec.put(a, "drafted", try json.intValue(a, s.drafted));
--        try spec.put(a, "accepted", try json.intValue(a, s.accepted));
--        try spec.put(a, "acceptance_rate", .{ .float = if (s.drafted > 0) @as(f64, @floatFromInt(s.accepted)) / @as(f64, @floatFromInt(s.drafted)) else 0 });
--        try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
--        if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
-+        const runtime = try g.runtimeObject(received, submitted, finished_ns, thinking, effort, exact, drafts);
-+        const spec = try g.specObject();
-         const think_end: ?u32 = if (thinking) g.srv.text.tokenId(g.srv.markers.close) else null;
-         const reply: Reply = .{
-             .content = content,
-@@ -598,16 +927,50 @@ const Generation = struct {
-             .cached_tokens = m.cached orelse 0,
-             .completion_tokens = g.collected.items.len,
-             .reasoning_tokens = reply_text.reasoningCount(g.collected.items, think_end),
--            .runtime = .{ .object = runtime },
--            .speculative = .{ .object = spec },
-+            .runtime = runtime,
-+            .speculative = spec,
-         };
+@@ -717,10 +1085,43 @@ const Generation = struct {
          if (std.mem.eql(u8, reason, "length") and thinking and reply_text.pyStrip(content).len == 0)
              log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
-+        const sha = tokenSha(g.collected.items);
          var cycle_text: [32]u8 = undefined;
 -        const cycle = if (s.loop_period) |period| std.fmt.bufPrint(&cycle_text, " loop=period:{d}", .{period}) catch "" else "";
 -        log.line("done {s} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d}", .{ g.reply_id, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted });
@@ -1546,7 +1494,7 @@ index 8a940e0f..9f742053 100644
  };
  
  /// The request's stop strings as the engine checks them after each token: the newest tokens' text holds one.
-@@ -652,3 +1015,163 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
+@@ -765,3 +1166,163 @@ pub fn tokenSha(tokens: []const u32) [12]u8 {
      @memcpy(&out, &hex);
      return out;
  }
@@ -3531,7 +3479,7 @@ index 064410be..d190dfff 100644
          try gauge(w, "requests_waiting", "gauge", "Requests queued or held until a lane is free.", status.waiting);
          try gauge(w, "generation_tokens_running", "gauge", "Generated tokens held by live streams.", status.generation_tokens);
 diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
-index cfd6ad47..72c7c186 100644
+index f7418444..413ff267 100644
 --- a/zig/src/server/prompt.zig
 +++ b/zig/src/server/prompt.zig
 @@ -12,8 +12,9 @@ const Cx = errors.Cx;
@@ -3546,7 +3494,7 @@ index cfd6ad47..72c7c186 100644
  
  pub const isTitle = messages_mod.isTitleRequest;
  
-@@ -46,41 +47,68 @@ pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, t
+@@ -47,35 +48,61 @@ pub fn renderIds(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, t
  }
  
  /// A request's prompt: raw text or ids for a completion, else the chat template's, with its history length.
@@ -3615,14 +3563,15 @@ index cfd6ad47..72c7c186 100644
      const vision = srv.info.vision orelse return cx.refuse("this server accepts text only; image, audio and video inputs are unsupported");
      var out: std.ArrayList(u32) = .empty;
      var key: std.ArrayList(u32) = .empty;
-     var placed: std.ArrayList(api.Image) = .empty;
-     var history_extra: usize = 0;
-     var media: std.ArrayList(api.prompt_cache.Media) = .empty;
+@@ -87,6 +114,7 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []
+     // request ends (a conversation that carries 200 screenshots took the head under memguard's floor).
+     var scratch: std.heap.ArenaAllocator = .init(srv.gpa);
+     defer scratch.deinit();
 +    const moved = try cx.a.dupe(u32, cuts);
      for (ids, 0..) |id, i| {
          if (id != vision.token) {
              try out.append(cx.a, id);
-@@ -102,9 +130,12 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []
+@@ -111,9 +139,12 @@ fn spans(srv: *Server, cx: *Cx, ids: []const u32, history_len: usize, images: []
          try media.append(cx.a, .{ .start = @intCast(out.items.len - prep.tokens), .len = prep.tokens, .digest = digest });
          try spellImage(cx.a, &key, &digest, prep.tokens);
          if (i < history_len) history_extra += prep.tokens - 1;
@@ -3805,13 +3754,13 @@ index 00000000..3915588a
 +    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 4, 5 }, input.shared_prefixes);
 +}
 diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
-index 01b4bf7c..bdda644a 100644
+index 7ff15729..ae982bbd 100644
 --- a/zig/src/server/root.zig
 +++ b/zig/src/server/root.zig
-@@ -36,6 +36,10 @@ test {
-     _ = @import("log.zig");
+@@ -41,6 +41,10 @@ test {
      _ = @import("messages.zig");
      _ = @import("stream_preflight_test.zig");
+     _ = @import("responses_include_test.zig");
 +    _ = @import("prompt_test.zig");
 +    _ = @import("generate.zig");
 +    _ = @import("generate_test.zig");
@@ -3820,7 +3769,7 @@ index 01b4bf7c..bdda644a 100644
      _ = @import("status_totals_test.zig");
      _ = @import("effort_values_test.zig");
 diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
-index 95002c5b..4145b67a 100644
+index 276fd5f3..6920fba3 100644
 --- a/zig/src/server/routes.zig
 +++ b/zig/src/server/routes.zig
 @@ -9,6 +9,7 @@ const responses = @import("responses.zig");
@@ -3831,7 +3780,7 @@ index 95002c5b..4145b67a 100644
  const status = @import("status_routes.zig");
  const Server = @import("server.zig").Server;
  const Conn = http_conn.Conn;
-@@ -57,6 +58,13 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+@@ -64,6 +65,13 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
      if (anthropic.route(conn.path)) return anthropic.post(srv, conn, a);
      if (responses.route(route)) |rid| if (rid.len == 0) return responses.post(srv, conn, a);
      for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return tokens.post(srv, conn, a, std.mem.endsWith(u8, route, "/detokenize"));
@@ -3846,10 +3795,10 @@ index 95002c5b..4145b67a 100644
      if (!is_chat and !std.mem.endsWith(u8, route, "/completions")) {
          discardBody(conn, a);
 diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
-index e3e3333b..f082add0 100644
+index 1e2ad999..6d2d7cb8 100644
 --- a/zig/src/server/serve.zig
 +++ b/zig/src/server/serve.zig
-@@ -115,6 +115,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+@@ -126,6 +126,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
          .use_drafts = !args.no_drafts,
          .seed_salt = salt,
          .request_log = env(s, "TENSORFOLD_REQUEST_LOG"),
@@ -3858,10 +3807,10 @@ index e3e3333b..f082add0 100644
          .compact_at = if (args.compact_auto) .{ .auto = {} } else if (args.compact_fraction) |f| .{ .fraction = f } else null,
          .compact_keep = args.compact_keep,
 diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
-index 5cc87769..6e0d7427 100644
+index f16704d9..a278ff5f 100644
 --- a/zig/src/server/server.zig
 +++ b/zig/src/server/server.zig
-@@ -47,6 +47,8 @@ pub const Config = struct {
+@@ -51,6 +51,8 @@ pub const Config = struct {
      seed_salt: i64 = 0,
      /// TENSORFOLD_REQUEST_LOG: where chat and completion bodies are appended; null: nowhere.
      request_log: ?[]const u8 = null,
@@ -3870,7 +3819,7 @@ index 5cc87769..6e0d7427 100644
      /// Null keeps every reply identical to a server that has no compaction.
      compact_at: ?CompactAt = null,
      /// Tokens of the recent tail kept whole. Null uses min(20000, a quarter of the window).
-@@ -128,6 +130,7 @@ pub const Server = struct {
+@@ -134,6 +136,7 @@ pub const Server = struct {
          if (srv.keepalive) |k| k.stop(); // before the engine's queue goes away
          srv.arena.deinit();
          srv.store.deinit();

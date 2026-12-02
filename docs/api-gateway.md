@@ -2,7 +2,7 @@
 
 `gateway/` builds `ds41-gateway`, a Rust front end that gives TensorFold's token-in/token-out route the DeepSeek API's
 surface. It is off by default (`API_GATEWAY=0`); `API_GATEWAY=1` starts it on `HOST:PORT` and moves the engine to
-`127.0.0.1:ENGINE_PORT`. The engine image is unchanged apart from `zig/patches/0039-token-route.patch`.
+`127.0.0.1:ENGINE_PORT`. The engine image is unchanged apart from `zig/patches/0069-token-route.patch`.
 
 ## Routes
 
@@ -128,7 +128,7 @@ The served tokenizer's image-token spelling is given by `GATEWAY_IMAGE_TOKEN`; t
   thinking prompt faithfully.
 - Grammar-constrained decoding (`guided_json`, `guided_regex`, `guided_choice`, `grammar`, `structured_outputs`) falls
   back; `json_object`/`json_schema`/`regex` are written into the prompt without a grammar.
-- Patch 0039 has the token route's `logprobs` / `top_logprobs`, but they are on only for an engine whose host reports
+- Patch 0069 has the token route's `logprobs` / `top_logprobs`, but they are on only for an engine whose host reports
   them, and the CUDA host does not yet: its `/health` says `logprobs: false`, so the gateway sends such a request to the
   engine unchanged (the fallback). The test harness's fake engine reports them with `TF_FAKE_LOGPROBS=1`; the path has
   not run on a pair.
@@ -171,11 +171,11 @@ health and is 200 only while the engine is 200.
 | `GATEWAY_IMAGE_TOKEN` | `<｜deepseek_image｜>` | the served tokenizer's image-token spelling |
 | `GATEWAY_MAX_IMAGES`, `GATEWAY_MAX_IMAGE_MB` | 600, 64 | the API's per-request image limits |
 | `GATEWAY_LOG` | info | debug, info, warn or error; one line per request (id, route, api/fallback, reason, ms) |
-| `TF_DS_API_EFFORTS` | unset | `1`: patch 0039's API effort table (minimal 50, low 50, medium 75, high 75, xhigh 75, max 100) on the engine |
+| `TF_DS_API_EFFORTS` | unset | `1`: patch 0069's API effort table (minimal 50, low 50, medium 75, high 75, xhigh 75, max 100) on the engine |
 
 **Back out.** `API_GATEWAY=0 ./start.sh restart` brings the engine back to `HOST:PORT`, stops the gateway and leaves the
-token route off; the engine image is the same. To return to an engine without patch 0039, remove
-`zig/patches/0039-token-route.patch` and run `./start.sh restart` (the image is rebuilt, as with any patch).
+token route off; the engine image is the same. To return to an engine without patch 0069, remove
+`zig/patches/0069-token-route.patch` and run `./start.sh restart` (the image is rebuilt, as with any patch).
 
 **Parity check.** The comparator (`ds41-paridad`) is built into the gateway image. Run
 `ds41-paridad casos --casos gateway/casos`, `ds41-paridad render` and `ds41-paridad e2e` as described in
