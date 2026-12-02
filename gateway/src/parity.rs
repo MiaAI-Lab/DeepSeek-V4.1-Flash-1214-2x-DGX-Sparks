@@ -79,6 +79,8 @@ pub struct GatewayConfig {
     pub dns_overrides: HashMap<String, IpAddr>,
     /// How long an admitted request may take to send its body (`None`: no limit).
     pub body_timeout: Option<Duration>,
+    /// How long a request may wait in the admission queue before it is a 503 (`None`: it waits, the default).
+    pub admission_timeout: Option<Duration>,
     /// The largest rendered prompt the gateway encodes, in bytes; a larger one is a 400
     /// before encoding, which costs memory in proportion to the prompt's bytes.
     pub max_prompt_bytes: usize,
@@ -103,6 +105,7 @@ impl Default for GatewayConfig {
             engine_logprobs: None,
             dns_overrides: HashMap::new(),
             body_timeout: None,
+            admission_timeout: None,
             max_prompt_bytes: DEFAULT_MAX_PROMPT_BYTES,
             encode_slot: Arc::new(Semaphore::new(1)),
         }

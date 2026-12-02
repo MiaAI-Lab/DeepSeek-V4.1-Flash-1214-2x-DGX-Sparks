@@ -992,3 +992,52 @@ async fn cheap_reads_take_no_admission_slot_but_still_need_the_key_and_carry_no_
     .await;
     assert!(pending.is_err(), "a generation was served without a slot");
 }
+
+#[tokio::test]
+async fn an_admission_timeout_turns_a_long_wait_into_a_503_and_frees_the_place() {
+    let (engine, _) = spawn_basic_engine().await;
+    let semaphore = Arc::new(Semaphore::new(1));
+    let held = Arc::clone(&semaphore).acquire_owned().await.expect("slot");
+    let config = GatewayConfig {
+        admission_timeout: Some(Duration::from_millis(500)),
+        ..secured_config()
+    };
+    let url = spawn_gateway(&engine, config, Arc::clone(&semaphore)).await;
+    let client = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth(KEY)
+            .json(&chat_body())
+            .send(),
+    )
+    .await
+    .expect("answered at the deadline")
+    .expect("request");
+    assert_eq!(response.status(), 503);
+    assert!(started.elapsed() >= Duration::from_millis(450));
+    assert!(response.headers().contains_key("retry-after"));
+    let body: Value = response.json().await.expect("body");
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    // The request that gave up holds no place: the slot freed now goes to the next one.
+    drop(held);
+    assert_eq!(semaphore.available_permits(), 1);
+    // Control: without the timeout the same request waits.
+    let _held = Arc::clone(&semaphore).acquire_owned().await.expect("slot");
+    let url = spawn_gateway(&engine, secured_config(), Arc::clone(&semaphore)).await;
+    let waiting = tokio::time::timeout(
+        Duration::from_millis(1_000),
+        client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth(KEY)
+            .json(&chat_body())
+            .send(),
+    )
+    .await;
+    assert!(
+        waiting.is_err(),
+        "it was answered without a slot or a timeout"
+    );
+}

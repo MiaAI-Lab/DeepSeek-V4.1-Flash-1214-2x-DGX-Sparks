@@ -90,6 +90,7 @@ done
 [[ "$GATEWAY_BODY_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "GATEWAY_BODY_TIMEOUT is a positive number of seconds, not $GATEWAY_BODY_TIMEOUT"
 [[ "$GATEWAY_MAX_CONNECTIONS_PER_PEER" =~ ^[1-9][0-9]*$ ]] || die "GATEWAY_MAX_CONNECTIONS_PER_PEER is a positive count, not $GATEWAY_MAX_CONNECTIONS_PER_PEER"
 [[ "$GATEWAY_HEADER_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "GATEWAY_HEADER_TIMEOUT is a positive number of seconds, not $GATEWAY_HEADER_TIMEOUT"
+[[ "$GATEWAY_ADMISSION_TIMEOUT" =~ ^(0|[1-9][0-9]*)$ ]] || die "GATEWAY_ADMISSION_TIMEOUT is 0 or a number of seconds, not $GATEWAY_ADMISSION_TIMEOUT"
 [[ "$GATEWAY_WRITE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "GATEWAY_WRITE_TIMEOUT is a positive number of seconds, not $GATEWAY_WRITE_TIMEOUT"
 [[ "$GATEWAY_MAX_PROMPT_MB" =~ ^[1-9][0-9]*$ ]] || die "GATEWAY_MAX_PROMPT_MB is a positive count, not $GATEWAY_MAX_PROMPT_MB"
 # With a key the gateway runs as the key's owner (below), so that owner may not be root: the network-facing process
@@ -414,6 +415,7 @@ GATEWAY_ARGS=(--listen "$GATEWAY_LISTEN" --engine "http://127.0.0.1:$ENGINE_PORT
               --body-timeout "$GATEWAY_BODY_TIMEOUT" --write-timeout "$GATEWAY_WRITE_TIMEOUT" --max-prompt-mb "$GATEWAY_MAX_PROMPT_MB" --log "$GATEWAY_LOG")
 if [[ "$THINKING" == 1 ]]; then GATEWAY_ARGS+=(--default-thinking); else GATEWAY_ARGS+=(--default-thinking=false); fi
 [[ -z "$REASONING_EFFORT" ]] || GATEWAY_ARGS+=(--default-effort "$REASONING_EFFORT")
+[[ "$GATEWAY_ADMISSION_TIMEOUT" == 0 ]] || GATEWAY_ARGS+=(--admission-timeout "$GATEWAY_ADMISSION_TIMEOUT")
 [[ "$GATEWAY_STRICT" != 1 ]] || GATEWAY_ARGS+=(--strict)
 if [[ "$GATEWAY_BLOCK_PRIVATE_URLS" == 1 ]]; then GATEWAY_ARGS+=(--block-private-urls); else GATEWAY_ARGS+=(--block-private-urls=false); fi
 if [[ "$GATEWAY_API_SAMPLING" == 1 ]]; then GATEWAY_ARGS+=(--api-sampling); else GATEWAY_ARGS+=(--api-sampling=false); fi

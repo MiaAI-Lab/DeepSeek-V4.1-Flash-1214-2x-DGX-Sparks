@@ -141,6 +141,7 @@ GATEWAY_MAX_CONNECTIONS="${GATEWAY_MAX_CONNECTIONS:-256}"  # open client connect
 GATEWAY_MAX_CONNECTIONS_PER_PEER="${GATEWAY_MAX_CONNECTIONS_PER_PEER:-32}"  # from one address; more are closed at once
 GATEWAY_HEADER_TIMEOUT="${GATEWAY_HEADER_TIMEOUT:-30}" # seconds to send a request header, also between keep-alive requests
 GATEWAY_BODY_TIMEOUT="${GATEWAY_BODY_TIMEOUT:-60}"     # seconds an admitted request may take to send its body (then 408)
+GATEWAY_ADMISSION_TIMEOUT="${GATEWAY_ADMISSION_TIMEOUT:-0}"  # seconds a request may wait for a slot, then 503 (0: it waits)
 GATEWAY_WRITE_TIMEOUT="${GATEWAY_WRITE_TIMEOUT:-60}"   # seconds a reply may wait on a client that stopped reading (then closed)
 GATEWAY_MAX_PROMPT_MB="${GATEWAY_MAX_PROMPT_MB:-8}"    # largest rendered prompt encoded (MiB); larger is a 400, not encoded
 GATEWAY_STRICT="${GATEWAY_STRICT:-0}"     # 1: the API's 400 instead of falling back to the engine

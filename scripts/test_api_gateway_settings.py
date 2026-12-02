@@ -303,6 +303,7 @@ class ApiGatewaySettingsTest(unittest.TestCase):
             ({"GATEWAY_MAX_CONNECTIONS_PER_PEER": 0}, "GATEWAY_MAX_CONNECTIONS_PER_PEER is a positive count"),
             ({"GATEWAY_HEADER_TIMEOUT": "x"}, "GATEWAY_HEADER_TIMEOUT is a positive number of seconds"),
             ({"GATEWAY_WRITE_TIMEOUT": 0}, "GATEWAY_WRITE_TIMEOUT is a positive number of seconds"),
+            ({"GATEWAY_ADMISSION_TIMEOUT": "-1"}, "GATEWAY_ADMISSION_TIMEOUT is 0 or a number of seconds"),
             ({"GATEWAY_MAX_PROMPT_MB": 0}, "GATEWAY_MAX_PROMPT_MB is a positive count"),
         ]
         for extra, message in cases:

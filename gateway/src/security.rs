@@ -103,7 +103,17 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
         return next.run(Request::from_parts(parts, Body::empty())).await;
     }
 
-    let permit = match Arc::clone(&state.semaphore).acquire_owned().await {
+    // With an admission timeout a queued request gives up its place at the deadline (the wait is dropped, so it never
+    // takes a permit) and gets a 503 the client may retry; without one it waits, as it always did.
+    let acquire = Arc::clone(&state.semaphore).acquire_owned();
+    let acquired = match state.config.admission_timeout {
+        None => acquire.await,
+        Some(limit) => match tokio::time::timeout(limit, acquire).await {
+            Ok(acquired) => acquired,
+            Err(_) => return queue_full(limit),
+        },
+    };
+    let permit = match acquired {
         Ok(permit) => permit,
         Err(_) => {
             return error_response(ApiError::internal("the request limiter is closed"));
@@ -220,6 +230,23 @@ fn bearer_key(value: &str) -> Option<&str> {
 fn error_response(error: ApiError) -> Response {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(error.body)).into_response()
+}
+
+/// The 503 of a request that waited the whole admission timeout: the API's overloaded shape, with a Retry-After.
+fn queue_full(limit: Duration) -> Response {
+    let mut response = error_response(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        format!(
+            "the server is busy: no request slot came free within {} s; please retry",
+            limit.as_secs()
+        ),
+        "overloaded_error",
+    ));
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from(limit.as_secs().max(1)),
+    );
+    response
 }
 
 /// Reads that answer from the engine's state at once and never generate: outside the admission limit.

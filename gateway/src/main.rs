@@ -85,6 +85,9 @@ struct Cli {
     /// Seconds an admitted request may take to send its body (default: 60).
     #[arg(long, value_parser = parse_positive_usize)]
     body_timeout: Option<usize>,
+    /// Seconds a request may wait for an admission slot before it is a 503 (default: unset, it waits).
+    #[arg(long, value_parser = parse_positive_usize)]
+    admission_timeout: Option<usize>,
     /// Seconds a connection's writes may stay blocked (a client not reading its reply) before it is closed (default: 60).
     #[arg(long, value_parser = parse_positive_usize)]
     write_timeout: Option<usize>,
@@ -254,6 +257,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "GATEWAY_BODY_TIMEOUT",
         DEFAULT_BODY_TIMEOUT_SECS,
     )?;
+    // 0 (the default) is no admission timeout: queued requests wait, as the recipe has them do.
+    let admission_timeout =
+        positive_setting(cli.admission_timeout, "GATEWAY_ADMISSION_TIMEOUT", 0)?;
     let write_timeout = positive_setting(
         cli.write_timeout,
         "GATEWAY_WRITE_TIMEOUT",
@@ -300,6 +306,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         engine_logprobs,
         dns_overrides,
         body_timeout: Some(Duration::from_secs(body_timeout as u64)),
+        admission_timeout: (admission_timeout > 0)
+            .then(|| Duration::from_secs(admission_timeout as u64)),
         max_prompt_bytes: max_prompt_mb.saturating_mul(1024 * 1024),
         encode_slot: Arc::new(Semaphore::new(1)),
     };
