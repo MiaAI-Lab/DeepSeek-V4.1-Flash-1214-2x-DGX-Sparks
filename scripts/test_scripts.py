@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SCRIPTS_DIR") or Path(__file__).resolve().parent.parent)
-COPY = ["stop.sh", "start.sh", "scripts", "model", "zig"]
+COPY = ["stop.sh", "start.sh", "scripts", "model", "zig", "tools"]
 
 
 def find_bash():
@@ -360,6 +360,30 @@ detect_links() {
         code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0"})
         self.assertNotEqual(code, 0, out)
         self.assertEqual(self.launched(), [], out)
+
+    def test_bad_vision_setting_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "VISION_MAX_IMAGES": "101"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("VISION_MAX_IMAGES must be in 1..100", out)
+        self.assertEqual(self.left("head"), [NAME], out)
+        self.assertEqual(self.left("w1"), [NAME], out)
+
+    def test_vision_restart_needs_rank_0_with_the_same_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"])
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)   # running, but started without this vision endpoint
+        code, out = self.run_script(["start.sh", "vision"])
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("different vision endpoint", out)
+        self.assertEqual(self.launched(), [], out)
+
+    def test_vision_dry_run_names_the_worker_placement(self):
+        code, out = self.run_script(["start.sh", "vision"], {"DRY_RUN": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "10.0.0.2:18950"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
 
     def test_template_that_cannot_be_hashed_starts_nothing(self):
         # no marker yet, or an empty one: a failed hash must not read as "Ready" and start the ranks
