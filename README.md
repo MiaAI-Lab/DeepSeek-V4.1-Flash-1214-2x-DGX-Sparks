@@ -94,6 +94,7 @@ Common operations:
 
 ```bash
 ./start.sh restart                                 # restart both ranks
+./start.sh vision                                  # replace only the sidecar at the current vision endpoint
 ./stop.sh                                          # stop both ranks and free GPU memory
 docker logs -f dsv41-1017-exl3-tf                  # rank 0 logs
 ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
