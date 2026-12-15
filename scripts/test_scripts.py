@@ -493,5 +493,24 @@ class PreparedState(ScriptTest):
                 self.assertChanges({var: value})
 
 
+class ResidentLimit(ScriptTest):
+    """SESSION_RESIDENT_GIB reaches both ranks' environment only when it is set."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}" | grep RESIDENT_GIB || true', extra)
+        self.assertEqual(code, 0, out)
+        return out.split()
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_is_forwarded(self):
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0.5"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0.5"])
+
+    def test_engine_variable_is_kept_and_the_recipe_variable_wins(self):
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2"}), ["TF_DSV41_SESSION_RESIDENT_GIB=2"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2", "SESSION_RESIDENT_GIB": "1"}), ["TF_DSV41_SESSION_RESIDENT_GIB=1"])
+
+
 if __name__ == "__main__":
     unittest.main()
