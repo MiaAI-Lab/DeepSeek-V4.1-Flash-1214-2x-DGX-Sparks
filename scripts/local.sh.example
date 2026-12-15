@@ -21,6 +21,11 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
+# Optional Keys rank-1 lambda=3.5 abliteration overlay (L10..35 attn.wo_b only; stock checkpoint stays untouched).
+# Requires HF access to ABLIT_ID (gated, auto-approve) or a local ABLIT_OVERLAY=/path/to/exl3_wo_b.safetensors.
+# ABLIT=0
+# ABLIT_OVERLAY=
+
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...

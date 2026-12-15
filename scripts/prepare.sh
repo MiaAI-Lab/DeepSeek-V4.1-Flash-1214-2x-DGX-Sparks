@@ -73,7 +73,69 @@ if [[ "$(worker_image_ident 1 "$IMAGE")" != "$ident" ]]; then
 fi
 log "Image $IMAGE identical on both Sparks"
 
-# ---------------------------------------------------------------- 3. local weights (mul1 EXL3) + sync to worker
+# ---------------------------------------------------------------- 3. local weights (mul1 EXL3) + optional ABLIT graft + sync to worker
+if [[ "$ABLIT" == 1 ]]; then
+  [[ -d "$STOCK_MODEL_DIR" ]] || die "ABLIT=1: stock MODEL_DIR does not exist: $STOCK_MODEL_DIR"
+  for f in config.json tokenizer.json model.safetensors.index.json; do
+    [[ -s "$STOCK_MODEL_DIR/$f" ]] || die "ABLIT=1: stock MODEL_DIR $STOCK_MODEL_DIR is missing $f"
+  done
+  if [[ -n "$ABLIT_OVERLAY" ]]; then
+    [[ -s "$ABLIT_OVERLAY" ]] || die "ABLIT_OVERLAY not found: $ABLIT_OVERLAY"
+    overlay_file="$ABLIT_OVERLAY"
+    overlay_sig="local:$(sha256sum "$overlay_file" | cut -d' ' -f1)"
+  else
+    command -v hf >/dev/null || die "ABLIT=1 requires the Hugging Face CLI ('hf'): pip install -U huggingface_hub"
+    log "Downloading gated EXL3 abliteration overlay ($ABLIT_SIDECAR) from $ABLIT_ID @ ${ABLIT_REVISION:0:8}"
+    hf download "$ABLIT_ID" ${ABLIT_REVISION:+--revision "$ABLIT_REVISION"} --cache-dir "$HF_CACHE/hub" \
+      --include "$ABLIT_SIDECAR" >/dev/null || \
+      die "cannot download gated overlay: use your HF token (HF_TOKEN or hf auth login) and accept terms at https://huggingface.co/$ABLIT_ID"
+    ablit_dir="$HF_CACHE/hub/models--${ABLIT_ID//\//--}/snapshots"
+    ablit_rev="${ABLIT_REVISION:-$(ls -1t "$ablit_dir" 2>/dev/null | head -n1)}"
+    overlay_file="$(readlink -f "$ablit_dir/$ablit_rev/$ABLIT_SIDECAR")"
+    [[ -s "$overlay_file" ]] || die "ABLIT=1: downloaded overlay missing at $ablit_dir/$ablit_rev/$ABLIT_SIDECAR"
+    overlay_sig="${ABLIT_ID}@${ablit_rev}:${ABLIT_SIDECAR}"
+  fi
+  if [[ "$(cat "$MODEL_DIR/.ablit-ready" 2>/dev/null || true)" != "$overlay_sig" ]]; then
+    log "Grafting 104 EXL3 wo_b tensors (L10..35) into $MODEL_DIR (stock stays intact; 26/41 shards rewritten)"
+    rm -rf "$MODEL_DIR.new"
+    stock_parent="$(dirname "$STOCK_MODEL_DIR")"
+    dst_parent="$(dirname "$MODEL_DIR")"
+    ov_dir="$(dirname "$overlay_file")"
+    ov_base="$(basename "$overlay_file")"
+    mkdir -p "$dst_parent"
+    if [[ "$stock_parent" == "$dst_parent" ]]; then
+      # Same parent mount lets apply_wo_b_graft.py hardlink the 15 untouched shards inside the container.
+      docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$stock_parent:/models" \
+        -v "$ov_dir:/ov:ro" \
+        -v "$PWD/scripts/apply_wo_b_graft.py:/apply_wo_b_graft.py:ro" \
+        --entrypoint python3 "$IMAGE" \
+        /apply_wo_b_graft.py \
+          --src "/models/$(basename "$STOCK_MODEL_DIR")" \
+          --overlay "/ov/$ov_base" \
+          --dst "/models/$(basename "$MODEL_DIR").new" --force
+    else
+      docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$STOCK_MODEL_DIR:/stock:ro" \
+        -v "$dst_parent:/dst_parent" \
+        -v "$ov_dir:/ov:ro" \
+        -v "$PWD/scripts/apply_wo_b_graft.py:/apply_wo_b_graft.py:ro" \
+        --entrypoint python3 "$IMAGE" \
+        /apply_wo_b_graft.py \
+          --src /stock \
+          --overlay "/ov/$ov_base" \
+          --dst "/dst_parent/$(basename "$MODEL_DIR").new" --force
+    fi
+    python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["n_edited"] == 104, f"expected 104 tensors, got {m}"' \
+      "$MODEL_DIR.new/ABLIT_META.json" || die "ABLIT=1: overlay did not replace all 104 wo_b tensors"
+    printf '%s\n' "$overlay_sig" > "$MODEL_DIR.new/.ablit-ready"
+    rm -rf "$MODEL_DIR"
+    mv "$MODEL_DIR.new" "$MODEL_DIR"
+  else
+    log "Abliterated EXL3 checkpoint already ready: $MODEL_DIR ($overlay_sig)"
+  fi
+fi
+
 [[ -d "$MODEL_DIR" ]] || die "MODEL_DIR does not exist: $MODEL_DIR"
 for f in config.json tokenizer.json model.safetensors.index.json; do
   [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"

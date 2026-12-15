@@ -100,6 +100,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | --- | --- | --- |
 | `WORKER`, `FABRIC_PEER` | *(set in `local.sh`)* | Worker SSH target and ConnectX-7 IPv4 address |
 | `MODEL_DIR`, `WORKER_MODEL_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` | Local EXL3 `mul1` checkpoint directory on each Spark |
+| `ABLIT`, `ABLIT_OVERLAY` | `0`, *(unset)* | `1` grafts the EXL3 `5.0 bpw mul1` Keys `λ=3.5` `L10–35 attn.wo_b` overlay into `${MODEL_DIR}-ablit` (keeping stock & `/prepared` isolated; set `ABLIT_OVERLAY` for a local `.safetensors` file) |
 | `CONTEXT` | `1048576` | Max context window per stream (**native 1M**) |
 | `POOL_TOKENS` | `2097152` | **Total shared FP8 MLA KV pool (2.0M tokens**, `1,790 B/token`, `3.50 GiB/rank`, `KV_SPLIT=0`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the 2.0M KV pool |

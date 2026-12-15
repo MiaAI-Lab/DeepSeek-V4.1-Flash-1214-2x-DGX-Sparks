@@ -35,6 +35,23 @@ SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 # Local directory holding the EXL3 (mul1) DeepSeek-V4.1-Flash checkpoint on this Spark (and synced to WORKER_MODEL_DIR).
 MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
+STOCK_MODEL_DIR="${STOCK_MODEL_DIR:-$MODEL_DIR}"
+
+# Optional Keys rank-1 lambda=3.5 abliteration overlay (L10..35 attn.wo_b, EXL3 5.0 bpw mul1; 104 tensors).
+# ABLIT=0 (default): serve stock MODEL_DIR untouched.
+# ABLIT=1: graft the EXL3 overlay into "${STOCK_MODEL_DIR}-ablit" with isolated /prepared and /assets caches.
+export ABLIT="${ABLIT:-0}"
+ABLIT_ID="${ABLIT_ID:-zerozik/DeepSeek-V4.1-Flash-1214-EXL3-mul1-wo_b-drowzeys-ablit}"
+ABLIT_REVISION="${ABLIT_REVISION:-0a33e2e95639dbcf6a53883286b0a2954e83579d}"
+ABLIT_SIDECAR="${ABLIT_SIDECAR:-exl3_wo_b_l10_35_drowzeys.safetensors}"
+ABLIT_OVERLAY="${ABLIT_OVERLAY:-}" # optional local path to an EXL3 wo_b .safetensors overlay (skips HF download)
+if [[ "$ABLIT" == 1 ]]; then
+  [[ "$MODEL_DIR" == *-ablit ]] || MODEL_DIR="${MODEL_DIR}-ablit"
+  [[ "$WORKER_MODEL_DIR" == *-ablit ]] || WORKER_MODEL_DIR="${WORKER_MODEL_DIR}-ablit"
+  MODEL_NAME="$(basename "$MODEL_DIR")"
+elif [[ "$ABLIT" != 0 ]]; then
+  echo "ABLIT=$ABLIT: expected 0 or 1" >&2; exit 1
+fi
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
 
 # External Engram tables (layers 1 & 14) from the base release, packed per rank via tf-dsv41-engram-pack.
@@ -455,6 +472,7 @@ prepared_state() {
   f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
      "model=$MODEL_DIR@$(model_fingerprint)"
+     "ablit=$ABLIT"
      "wmodel=$WORKER_MODEL_DIR"
      "engram=$ENGRAM_ID@$(engram_rev)"
      "henrgam=$HEAD_ENGRAM_DIR"
