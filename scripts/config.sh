@@ -106,6 +106,7 @@ KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
 FORMS_INPLACE="${FORMS_INPLACE:-1}"
 EXPERT_TOPP="${EXPERT_TOPP-0.85}"
 IMAGES_MODE="${IMAGES_MODE:-native}"
+PREFILL_PIECES="${PREFILL_PIECES:-0}"
 GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
@@ -242,6 +243,15 @@ LOG_MAX_SIZE="${LOG_MAX_SIZE-100m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
+# Only text prompts can be split. VISION controls the sidecar and IMAGES_MODE
+# controls the engine. Disabling the sidecar alone leaves native image input on.
+check_prefill_pieces() {
+  [[ "$PREFILL_PIECES" == 0 ]] && return 0
+  [[ "$PREFILL_PIECES" == 1 ]] || die "PREFILL_PIECES must be 0 or 1"
+  [[ "$VISION" == 0 && "$IMAGES_MODE" == 0 ]] || die "PREFILL_PIECES=1 requires text-only serving (VISION=0 and IMAGES_MODE=0)"
+  [[ "$OWN_PREFILL" == 1 ]] || die "PREFILL_PIECES=1 requires OWN_PREFILL=1"
+}
+
 # ---------------------------------------------------------------- memory guards
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
@@ -252,6 +262,9 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
   local -n _out=$1
+  check_prefill_pieces
+  local bias_vl=1
+  [[ "$PREFILL_PIECES" == 0 ]] || bias_vl=0
   _out=(
     "TF_EXPERIMENTAL=deepseek"
     "TF_TP_WORLD=$TP"
@@ -279,7 +292,7 @@ dsv41_engine_env() {
     "TF_DSV41_FORMS_INPLACE=$FORMS_INPLACE"
     "TF_DSV41_FLOAT_LINEAR=1"
     "TF_DSV41_IMAGES=$IMAGES_MODE"
-    "TF_DSV41_BIAS_VL=1"
+    "TF_DSV41_BIAS_VL=$bias_vl"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=0"
     "TF_DSV41_SESSIONS=$SESSIONS"
@@ -360,6 +373,7 @@ dsv41_engine_env() {
     "NCCL_CUMEM_HOST_ENABLE=0"
     "HF_HUB_OFFLINE=$HF_HUB_OFFLINE"
   )
+  [[ "$PREFILL_PIECES" == 0 ]] || _out+=("TF_DSV41_PREFILL_PIECES=1")
   [[ "$VISION" != "1" ]] || _out+=(
     "TF_DSV41_VISION_ADDR=${VISION_ADDR:-127.0.0.1:$VISION_PORT}"
     "TF_DSV41_VISION_MAX_IMAGES=$VISION_MAX_IMAGES"
@@ -491,6 +505,7 @@ prepared_state() {
      "parallel=$PARALLEL"
      "drafts=$DRAFTS"
      "w=$(worker_host 1)")
+  [[ "$PREFILL_PIECES" == 0 ]] || f+=("prefill_pieces=1")
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)
 }
 write_prepared_marker() {

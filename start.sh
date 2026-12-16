@@ -26,6 +26,7 @@ done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
+check_prefill_pieces
 nccl_extra_collect
 check_workers
 need_workers

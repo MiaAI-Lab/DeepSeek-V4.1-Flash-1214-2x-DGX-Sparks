@@ -27,6 +27,13 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
+# Optional text-only scheduler. All four settings below belong together.
+# The engine can process a long prompt in pieces between rounds of replies.
+# VISION=0
+# IMAGES_MODE=0
+# OWN_PREFILL=1
+# PREFILL_PIECES=1
+
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
