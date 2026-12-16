@@ -490,7 +490,8 @@ model_fingerprint() {
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
-  local -a f=()
+  local f
+  f=()
   [[ "$PREFILL_PIECES" == 0 ]] || f+=("prefill_pieces=1")
   f+=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
