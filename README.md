@@ -116,6 +116,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
 | `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
 | `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
+| `VISION_MALLOC_TUNING` | `0` | Try reducing the host memory retained by the vision sidecar on either node. See [vision memory](#vision-memory). |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
@@ -132,6 +133,14 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
 - **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit (for example with a desktop session on the head), lower `POOL_TOKENS` (e.g. `1048576`) or set `VISION_ON_WORKER=1` in `scripts/local.sh`. You can also cap graph memory growth with `GRAPH_FLOOR_GIB=3.5` and `GRAPHS_MAX=24`. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate.
+
+### Vision memory
+
+If available memory falls after the first pictures, compare the same workload with and without `VISION_MALLOC_TUNING=1`. Set it in `scripts/local.sh` and run `./start.sh restart` to recreate the sidecar. Remove it or set it to `0` and restart to restore the default. Use `DRY_RUN=1 ./start.sh restart` to preview the selected settings.
+
+This passes `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` to the sidecar alone. The [glibc settings](https://sourceware.org/glibc/manual/2.39/html_node/Memory-Allocation-Tunables.html) limit the number of arenas and fix both thresholds at 128 KiB instead of letting them rise dynamically. They may reduce retained host memory at the cost of more frequent system calls. They leave the model, KV pool, image limits and memory guard unchanged.
+
+Record `MemAvailable` on both hosts before the first picture and during sustained use. Compare the `anon` line of `/sys/fs/cgroup/memory.stat` in the vision container after the same requests. Also compare response times. Savings depend on the libc, image sizes and workload. This setting does not fix every source of memory pressure.
 
 ---
 

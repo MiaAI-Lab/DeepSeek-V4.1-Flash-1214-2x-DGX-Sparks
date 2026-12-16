@@ -20,6 +20,15 @@ case "${1:-}" in
 esac
 
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
+# Only fixed Docker arguments enter the worker's shell. Keep both inference ranks on their own defaults.
+vision_args=(-e VISION_PRELOAD=1)
+if [[ "$VISION" == 1 ]]; then
+  case "$VISION_MALLOC_TUNING" in
+    0) ;;
+    1) vision_args+=(-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=131072 -e MALLOC_TRIM_THRESHOLD_=131072) ;;
+    *) die "VISION_MALLOC_TUNING must be 0 or 1" ;;
+  esac
+fi
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
 done
@@ -205,6 +214,7 @@ ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
 if [[ "${VISION:-1}" == 1 ]]; then
+  if [[ "$VISION_MALLOC_TUNING" == 1 ]]; then log "Vision sidecar glibc settings: ${vision_args[*]:2}"; fi
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
       log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
@@ -214,7 +224,7 @@ if [[ "${VISION:-1}" == 1 ]]; then
       tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision -xf -"
       log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
       worker 1 "docker run -d --name '$VISION_CONTAINER' --init --gpus all --network host --memory=6g \
-        -e VISION_PRELOAD=1 \
+        ${vision_args[*]} \
         -v '$WORKER_MODEL_DIR:/model:ro' \
         -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\" \
         --entrypoint python3 \
@@ -237,7 +247,7 @@ if [[ "${VISION:-1}" == 1 ]]; then
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" 2>/dev/null || true
       log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
       docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
-        -e VISION_PRELOAD=1 \
+        "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
         -v "$PWD/tools/vision:/vision:ro" \
         --entrypoint python3 \
