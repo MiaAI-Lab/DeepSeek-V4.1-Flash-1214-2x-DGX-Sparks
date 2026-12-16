@@ -100,6 +100,8 @@ ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
 python3 tools/bench.py --suite decode,multi --streams 4
 ```
 
+For an optional check of sampled output on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2`. Each round sends identical requests together. Repeat with `--distinct`, `--stream`, or `--tool --thinking --tokens 512`. The tool call is checked locally and never executed. Compare the same inputs with the default `KV_SPLIT=0` when investigating [#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173) or [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210). The check counts leaked sentence markers even on a normal stop. A clean run cannot rule out intermittent failures.
+
 ---
 
 ## Main Settings
