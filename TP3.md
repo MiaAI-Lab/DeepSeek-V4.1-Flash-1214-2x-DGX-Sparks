@@ -51,6 +51,8 @@ tras parar otro modelo → reiniciar 557e. Tomar turno en `~/raidflash/canal/tur
   prefill completo cada turno → TTFT ~145 s, ~9 tok/s efectivos aunque el decode vaya a 75 tok/s.
   `PARALLEL=1` las mantiene. `TF_DSV41_SESSION_SLOTS=1` las abre con varios slots pero el motor dice
   que no está probado en hardware.
+- **Verificado con PARALLEL=1 (2026-12-16 00:22)**: turno 2 de una conversación de 37k tok → `cached=37472`,
+  TTFT 18,1 s → 0,34 s. Prosa sin thinking: 1185 tok a 54,9 tok/s de decode (aceptación de drafts 539/1073).
 - Cambiar `CONTEXT` obliga a regenerar assets (`assets-…-ctx<N>`); `PARALLEL` no.
 - Medidas (PARALLEL=2): decode ~75 tok/s single stream, prefill ~1,9–2,1k tok/s (42k–168k), TTFT 0,14 s corto.
 - 2026-12-15 21:50 cbb8 se congeló en el primer arranque TP3 (no fue OOM: 37 GB libres en ese segundo;
