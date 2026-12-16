@@ -326,6 +326,17 @@ else
   fail "the smoke test request failed; the ranks are still running"
 fi
 
+# Each engine build/configuration keys its disk session store by a compatibility hash
+# (sessions-<model>/<hash>/rank<N>), so earlier stores are never read again but keep their
+# space (up to SESSION_DISK_GIB each, per Spark). The running engine holds an exclusive flock
+# on its own rank<N> directory; anything a non-blocking flock can take is stale.
+if [[ "$SESSION_PRUNE" == 1 ]]; then
+  prune_cmd='for d in /s/*/; do [ -d "$d" ] || continue; busy=0; for r in "$d"rank*; do [ -d "$r" ] || continue; flock -n -x "$r" true || busy=1; done; [ "$busy" = 0 ] && { du -sh "$d" | cut -f1 | tr "\n" " "; echo "$d"; rm -rf "$d"; }; done; true'
+  freed_here=$(docker run --rm -v "$SESSIONS_DIR:/s" --entrypoint sh "$IMAGE" -c "$prune_cmd" 2>&1) || true
+  freed_there=$(worker 1 "docker run --rm -v $WORKER_SESSIONS_DIR:/s --entrypoint sh '$IMAGE' -c '$prune_cmd'" 2>&1) || true
+  log "Session stores pruned: here [${freed_here:-none}] / $(worker_host 1) [${freed_there:-none}]"
+fi
+
 if awk -v g="$MEMGUARD_GIB" 'BEGIN {exit !(g > 0)}'; then
   mem_here=$(mem_available_gib)
   mem_there=$(worker 1 "awk '/^MemAvailable:/ {printf \"%.1f\", \$2 / 1048576}' /proc/meminfo" 2>/dev/null || echo "?")

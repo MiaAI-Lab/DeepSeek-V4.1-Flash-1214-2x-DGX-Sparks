@@ -111,6 +111,9 @@ SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# 1 = after a successful start, delete on-disk session stores that the running engine does not hold
+# (stores from earlier builds/configurations; each can reach SESSION_DISK_GIB). Off by default.
+SESSION_PRUNE="${SESSION_PRUNE:-0}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
 ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
