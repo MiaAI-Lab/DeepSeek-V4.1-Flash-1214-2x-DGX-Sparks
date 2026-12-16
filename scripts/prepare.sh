@@ -156,6 +156,39 @@ W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_PREPARED_DIR $
 log "Syncing runtime assets to $(worker_host 1):$W_ASSETS_RESOLVED"
 rsync -a --delete "$ASSETS_DIR/" "$(worker_host 1):$W_ASSETS_RESOLVED/"
 
-# ---------------------------------------------------------------- 6. prepared marker
+# ---------------------------------------------------------------- 6. post-prepare page-cache drop & prepared marker
+# Evict page cache strictly on regular files inside the explicit served model/prepared/engram dirs
+# (never on broad parent mounts like /mnt/storage or /mnt/worker-nvme, and never on HF_CACHE/hub).
+_FADVISE_PY='
+import os, stat, sys
+files, nbytes = 0, 0
+for root_dir in sys.argv[1:]:
+    if not root_dir or not os.path.isdir(root_dir):
+        continue
+    for dirpath, _, filenames in os.walk(root_dir, followlinks=False):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                continue
+            try:
+                fd = os.open(p, os.O_RDONLY)
+                try:
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                        files += 1
+                        nbytes += st.st_size
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+print(f"{files} files ({nbytes / (1024**3):.1f} GiB)")
+'
+if [[ "${DROP_PAGE_CACHE:-1}" == 1 ]]; then
+  head_drop=$(python3 -c "$_FADVISE_PY" "$MODEL_DIR" "$PREPARED_DIR" "$HEAD_ENGRAM_DIR" 2>/dev/null || echo "skipped")
+  worker_drop=$(worker 1 "python3 - \"$WORKER_MODEL_DIR\" \"$WORKER_PREPARED_DIR\" \"$WORKER_ENGRAM_DIR\"" <<<"$_FADVISE_PY" 2>/dev/null || echo "skipped")
+  log "Dropped Linux page cache (POSIX_FADV_DONTNEED): head=$head_drop, worker=$worker_drop"
+fi
+
 write_prepared_marker
 log "Preparation complete!"

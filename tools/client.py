@@ -6,7 +6,8 @@ import sys
 import urllib.error
 import urllib.request
 
-from served_model import default_model
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from served_model import default_model  # noqa: E402
 
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:" + os.environ.get("PORT", "8888")).rstrip("/")
 URL = API_URL + "/v1/chat/completions"

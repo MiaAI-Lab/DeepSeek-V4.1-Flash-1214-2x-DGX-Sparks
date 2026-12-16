@@ -31,7 +31,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from served_model import default_model
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from served_model import default_model  # noqa: E402
 
 DEFAULT_MODEL = default_model()
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))

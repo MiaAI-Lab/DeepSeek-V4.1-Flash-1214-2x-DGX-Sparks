@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-16 (v1214)
+
+- Default `VISION_ON_WORKER` to `1` in `scripts/config.sh`, `scripts/local.sh.example`, and `README.md` (preserving `VISION=1` and `VISION_ADDR` overrides): runs `dsv41-vision` on the worker Spark over ConnectX-7, raising minimum head `MemAvailable` during full `speed,quality` runs from `2.955–3.049 GiB` (below `FLOOR_GIB=3.5`) to `4.262–4.276 GiB` (`+1.2–1.3 GiB` head margin) with `POOL_TOKENS=1572864` (1.5M) and zero decode penalty.
+- Fix `scripts/config.sh` override forwarding:
+  - Replace hardcoded `"TF_TP_ROCE_POLLERS=1"` with `ROCE_POLLERS="${ROCE_POLLERS:-${TF_TP_ROCE_POLLERS:-1}}"` and `"TF_TP_ROCE_POLLERS=$ROCE_POLLERS"`.
+  - Forward optional `PREFILL_PIECES` (`TF_DSV41_PREFILL_PIECES`) in `dsv41_engine_env()` when set.
+  - Keep `DERISKED="${DERISKED:-0}"` default `0`, `CONTAINER_NAME=dsv41-1017-exl3-tf`, and `NFS_VOLUME=dsv41-1017-exl3-hf`.
+- Add strictly scoped post-prepare `POSIX_FADV_DONTNEED` page-cache eviction (`DROP_PAGE_CACHE=1` default) in `scripts/prepare.sh`: walks only regular non-symlink files inside `$MODEL_DIR`, `$PREPARED_DIR`, and `$HEAD_ENGRAM_DIR` on the head and `$WORKER_MODEL_DIR`, `$WORKER_PREPARED_DIR`, and `$WORKER_ENGRAM_DIR` on the worker (never parent mounts or `HF_CACHE/hub`).
+- Fix `python3 -I` isolated-mode imports in `tools/client.py`, `tools/anthropiccheck.py`, `tools/toolcheck.py`, `tools/end_of_turn.py`, and `tools/checklib.py` by inserting the `tools/` directory onto `sys.path` before importing `served_model` or `client`.
+- Document verified baseline-vs-optimized speed, UMA, `32K–256K` `ctx-eval-bench`, `DERISKED=1` vs `1214`, and `EXPERT_TOPP=0.85` vs `0.90`/`1.0` findings in `README.md` and `scripts/local.sh.example`, and add `scripts/test_recipe_config.py`.
+
 ## 2026-12-15 (v1214)
 
 - Add `DERISKED=0|1` flag (default `0`) in `scripts/config.sh`, `scripts/prepare.sh`, `scripts/local.sh.example`, and `README.md`: setting `DERISKED=1` selects [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`MODEL_DIR=~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`, `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`), isolates per-model caches (`prepared`, `assets`, `sessions`, `cache`), guards against accidentally reusing the stock `MODEL_DIR`, and reuses the packed 1214 Engram shards.

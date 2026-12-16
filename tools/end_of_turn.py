@@ -10,11 +10,13 @@ By Alexbob0 for the GLM-5.3-Flash recipe, where it compared dense-weight formats
 the 2.9 bit quantization ends its turns. No figures for this checkpoint yet.
 """
 import json
+import os
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
 from client import API_URL, MODEL, open_url  # noqa: E402
 
 TASKS = [

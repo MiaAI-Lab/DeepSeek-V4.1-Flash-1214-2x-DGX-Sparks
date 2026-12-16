@@ -7,11 +7,13 @@ Usage: tools/anthropiccheck.py      (API_URL / PORT as in client.py). Exit code 
 """
 import http.client
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
 from client import API_URL, MODEL, open_url  # noqa: E402
 
 MESSAGES = API_URL + "/v1/messages"

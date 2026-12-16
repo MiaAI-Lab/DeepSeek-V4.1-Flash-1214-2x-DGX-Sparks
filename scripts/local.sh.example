@@ -8,7 +8,18 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 
+# Recommended DERISKED=1 setup (keep isolated paths so stock 1214 and DERISKED never share prepared/session caches):
+# DERISKED=1
+# MODEL_DIR=/mnt/storage/models/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw
+# WORKER_MODEL_DIR=/mnt/worker-nvme/models/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw
+# PREPARED_DIR=/mnt/storage/cache/dsv41-1214-derisked/prepared
+# WORKER_PREPARED_DIR=/mnt/worker-nvme/dsv41-tensorfold/prepared-1214-derisked
+# SESSIONS_DIR=/mnt/storage/cache/dsv41-1214-derisked/sessions
+# WORKER_SESSIONS_DIR=/mnt/worker-nvme/dsv41-tensorfold/sessions-1214-derisked
+# SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED
+
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
+# With VISION_ON_WORKER=1, POOL_TOKENS=1572864 keeps head MemAvailable >= 4.26 GiB (above FLOOR_GIB=3.5).
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
 # FLOOR_GIB=3.5
@@ -20,10 +31,10 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SESSIONS=1
 # SESSION_SLOTS=1
 
-# Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
-# Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
+# Vision & video sidecar (defaults: enabled on the worker over CX7, up to 50 images/frames, 40K visual tokens).
+# VISION_ON_WORKER=1 frees ~1.2-1.3 GiB of head unified memory for the 1.5M KV pool; set 0 to keep it on 127.0.0.1:18950.
 # VISION=1
-# VISION_ON_WORKER=0
+# VISION_ON_WORKER=1
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 

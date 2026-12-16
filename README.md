@@ -14,8 +14,8 @@
 Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0076`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 76 CUDA/Zig patches (`zig/patches-upstream/0001`–`0076`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
-- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.2–6.3 GiB` free RAM per Spark after load (including GPU vision sidecar).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 76 CUDA/Zig patches (`zig/patches-upstream/0001`–`0076`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision`, on rank 1 by default via `VISION_ON_WORKER=1`).
+- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`). With `VISION_ON_WORKER=1`, head `MemAvailable` stays `>= 4.26 GiB` under full speed + quality load (safely above `FLOOR_GIB=3.5`).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
 
@@ -57,6 +57,37 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 | **`tools/bench.py` Decode C=1 / Multi C=4 (`T=0`)** | **55.9 / 119.3 tok/s** | **124.7 tok/s** peak C=4 |
 | **Structured `T=0` (C=1)** | **131.6 tok/s** | exact greedy SHA parity |
 | **Needle-in-a-Haystack (8K / 32K / 128K)** | **3/3 PASS** | `2,621–2,745 tok/s` prefill |
+
+### Verified Baseline vs. Optimized Comparison (2× DGX Spark, `reps=6`)
+
+We benchmarked the `2× DGX Spark` cluster (`121.625 GiB` unified memory per node, `gb10-clock-cap` at `2200 MHz`, dual-rail 200 GbE RoCEv2) across repeatable controlled sweeps (`reps=6` medians, [ctx-eval-bench](https://github.com/Mikehutu/ctx-eval-bench) at `32K` / `128K` / `256K`).
+
+**What changed and why (plain-English summary):**
+- **`VISION_ON_WORKER=1` (new default):** Each Spark shares one 121 GiB memory pool between CPU and GPU. The head Spark already runs the HTTP server, tokenizer, and session store, so keeping `dsv41-vision` on the head pushed `MemAvailable` down to `2.955–3.049 GiB` (below `FLOOR_GIB=3.5`). Moving `dsv41-vision` to the worker over ConnectX-7 adds `+1.2–1.3 GiB` of head headroom (`>= 4.26 GiB` min) with zero decode penalty and passing vision checks.
+- **`POOL_TOKENS=1572864` (1.5M KV pool):** Gives +50% more shared KV capacity than `1.0M` (`1048576`) while keeping both Sparks safely above `FLOOR_HARD_GIB=2.0` (`4.27 GiB` head min, `3.04–3.75 GiB` worker min). `2.0M` (`2097152`) pushed both Sparks below `3.5 GiB` (`3.18 / 2.70 GiB`) and is not recommended with `VISION=1`.
+- **`DERISKED=1` (`DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`):** `DERISKED=0` remains the default for Quick Start compatibility. When you need top long-context reliability (`256K`), `DERISKED=1` scored **`100.0%` (`7/7` PASS at `256K`)** vs **`85.7%` (`6/7`, `var_track 256K = 0%`)** on stock `1214`, plus `100.0%` (`14/14`) on Tier-1 (`32K, 128K`) in 2 of 3 full runs, `12/12` coding in 3 of 3 runs, and `0` special-token leaks in 3 of 3 runs.
+- **Scoped `POSIX_FADV_DONTNEED` in `scripts/prepare.sh`:** TensorFold opens weights and Engram files with `O_DIRECT` (bypassing the Linux page cache), so steady-state cache stays low. After `prepare.sh` copies or packs ~300+ GiB, Linux leaves copy buffers in RAM. `prepare.sh` now drops page cache (`DROP_PAGE_CACHE=1`) strictly on regular files inside `$MODEL_DIR`, `$PREPARED_DIR`, and `$HEAD_ENGRAM_DIR` (head) and `$WORKER_MODEL_DIR`, `$WORKER_PREPARED_DIR`, and `$WORKER_ENGRAM_DIR` (worker)—never on parent mounts or `HF_CACHE/hub`.
+- **Expert pruning (`EXPERT_TOPP=0.85`) and FP8 dense prefill (`PF_DENSE_FP8=1`):** MoE top-p pruning skips low-weight experts per token so the GPU reads fewer bytes from memory. Raising `EXPERT_TOPP` to `0.90` on stock `1214` fixed `32K` `var_track` (`100%` Tier-1), but slowed decode by `-2.9%` to `-9.6%`. Setting `EXPERT_TOPP=1.0` cost `-3.6%` to `-10.7%` decode without fixing `var_track_32768`. Turning `PF_DENSE_FP8=0` slowed 8K–128K prefill by `-5.1%` to `-6.0%`. Both defaults stay `EXPERT_TOPP=0.85` and `PF_DENSE_FP8=1`.
+
+| Metric | Condition (Temp / Thinking) | Baseline `1214` (`1.0M`, `VOW=0`) | Std-`1214` + UMA (`1.5M`, `VOW=1`) | `DERISKED=1` + UMA (`1.5M`, `VOW=1`) |
+| --- | --- | ---: | ---: | ---: |
+| **Short TTFT** | Short prompt | `178.40 ms` | `186.45 ms` | `180.20 ms` |
+| **Decode C=1 Prose** | `T=1.0`, Thinking ON | `53.51 tok/s` | `53.66 tok/s` | `54.04 tok/s` (`52.64` A/B) |
+| **Decode C=1 Prose** | `T=1.0`, Thinking OFF | `53.97 tok/s` | `52.05 tok/s` | `52.34 tok/s` |
+| **Decode C=1 Code** | `T=1.0`, Thinking OFF | `78.67 tok/s` | `91.47 tok/s` | `80.01 tok/s` |
+| **Decode C=1 Code** | `T=0.0`, Thinking OFF | `86.96 tok/s` | `87.14 tok/s` | `84.00 tok/s` |
+| **Decode C=1 Structured** | `T=0.0`, Thinking OFF | `112.81 tok/s` | `116.73 tok/s` | `115.38 tok/s` |
+| **Decode C=1 Copy Prediction** | `T=0.0`, OpenAI `prediction` | `171.88 tok/s` | `172.97 tok/s` | `172.46 tok/s` |
+| **Decode C=2 Aggregate (`per-stream`)** | `T=1.0`, Thinking OFF | `76.55` (`39.69`) | `77.22` (`40.45`) | `76.84` (`39.48`) |
+| **Decode C=4 Aggregate (`per-stream`)** | `T=1.0`, Thinking OFF | `103.28` (`27.79`) | `102.92` (`27.31`) | `104.32` (`27.55`) |
+| **Cold Prefill (`2K / 8K / 32K / 128K`)** | `max_tokens=1` | `1991 / 2565 / 2846 / 2629` | `1997 / 2531 / 2788 / 2635` | `2155 / 2592 / 2846 / 2642` |
+| **Extended Prefill (`256K`)** | `ctx-eval-bench` | — | `2,100 tok/s` (`125.73 s`) | `2,097 tok/s` (`125.89 s`) |
+| **Reasoning / Coding / Tool Use** | `T=0.0` (Think ON for reasoning; 6 OFF + 6 ON coding) | `10/10` / `11/12` / `4/4` | `10/10` / `12/12` / `4/4` | `10/10` / `12/12` / `4/4` |
+| **Long Context Tier-1 (`32K, 128K`)** | `ctx-eval-bench` (`T=0.0`) | `92.9%` (`13/14`) | `92.9%` (`13/14`) | **`100.0%` (`14/14`, 2/3 runs)** |
+| **Long Context `256K`** | `ctx-eval-bench` (`T=0.0`) | — | `85.7%` (`6/7`) | **`100.0%` (`7/7`)** |
+| **Head `MemAvailable` Min** | Under full `speed,quality` load | `5.121 GiB` (`2.955` A/B ctrl) | **`4.262 GiB`** | **`4.268 GiB`** (`4.276` A/B) |
+
+*Note on `tools/validate.py` `concurrent == solo` check:* Under greedy `T=0.0`, TensorFold matches token-for-token for the first 10–30 tokens, then occasionally diverges on near-tie logits between `M=1` and `M=k` batch kernels (`4/8–6/8` equal across all tested configs, including `EXPERT_TOPP=1.0` and `PF_DENSE_FP8=0`). Keep `validate.py`'s `concurrent == solo` check intact when auditing strict batch invariance.
 
 ---
 
@@ -115,7 +146,9 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `POOL_TOKENS` | `1572864` | **Total shared FP8 MLA KV pool (1.5M tokens**, `1,790 B/token`, `2.62 GiB/rank`, `KV_SPLIT=0`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
 | `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
-| `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
+| `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `1`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; runs on the worker over CX7 by default to free `+1.2–1.3 GiB` head RAM—set `0` to run on `127.0.0.1:18950`) |
+| `ROCE_POLLERS`, `PREFILL_PIECES` | `1`, *(unset)* | Optional RoCE poller count (`TF_TP_ROCE_POLLERS`) and prefill chunking (`TF_DSV41_PREFILL_PIECES`) overrides |
+| `DROP_PAGE_CACHE` | `1` | Runs scoped `POSIX_FADV_DONTNEED` on served model, prepared, and Engram files at the end of `scripts/prepare.sh` |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
