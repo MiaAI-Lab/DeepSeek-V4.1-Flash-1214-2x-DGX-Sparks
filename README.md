@@ -116,7 +116,6 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
 | `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
 | `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
-| `VISION_MALLOC_TUNING` | `0` | Try reducing the host memory retained by the vision sidecar on either node. See [vision memory](#vision-memory). |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
@@ -124,6 +123,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` prefill |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
 | `FLOOR_GIB`, `FLOOR_HARD_GIB`, `SERVE_DIP_GIB`, `MEMGUARD_GIB` | `3.5` / `2.0` / `2.0` / `2.0` | Memory admission floors, serve-dip reserve (`4.0 GiB` post-boot required), and `memguard` watchdog |
+| `VISION_MALLOC_TUNING` | `0` | Try reducing the host memory retained by the vision sidecar on either node. See [vision memory](#vision-memory). |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 
 ---
@@ -141,6 +141,8 @@ If available memory falls after the first pictures, compare the same workload wi
 This passes `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and `MALLOC_TRIM_THRESHOLD_=131072` to the sidecar alone. The [glibc settings](https://sourceware.org/glibc/manual/2.39/html_node/Memory-Allocation-Tunables.html) limit the number of arenas and fix both thresholds at 128 KiB instead of letting them rise dynamically. They may reduce retained host memory at the cost of more frequent system calls. They leave the model, KV pool, image limits and memory guard unchanged.
 
 Record `MemAvailable` on both hosts before the first picture and during sustained use. Compare the `anon` line of `/sys/fs/cgroup/memory.stat` in the vision container after the same requests. Also compare response times. Savings depend on the libc, image sizes and workload. This setting does not fix every source of memory pressure.
+
+Use a sustained test after warm-up. In an [independent test on two GB10s](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/201#issuecomment-7763888482), the first 160 images showed essentially no change. After 313 requests carrying 1,313 images, idle anonymous memory fell from 1,180 to 857 MiB. Output hashes matched across the 313 requests. Processing and transfer took 2.8% longer in that comparison. The test did not measure model generation speed.
 
 ---
 

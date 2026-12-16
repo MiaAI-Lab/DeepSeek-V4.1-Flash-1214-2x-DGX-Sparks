@@ -15,6 +15,8 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
 # MEMGUARD_GIB=2.0
+# Vision sidecar only. Compare retained memory and throughput with the default glibc allocator.
+# VISION_MALLOC_TUNING=1
 
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
@@ -24,9 +26,6 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
 # VISION_ON_WORKER=0
-# To limit retained host memory in the vision sidecar, try glibc with two arenas and fixed
-# 128 KiB mmap and trim thresholds. Compare throughput and available memory on both nodes.
-# VISION_MALLOC_TUNING=1
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 

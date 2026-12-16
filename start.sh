@@ -19,7 +19,6 @@ case "${1:-}" in
   help|-h|--help) usage; exit 0 ;;
 esac
 
-DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 # Only fixed Docker arguments enter the worker's shell. Keep both inference ranks on their own defaults.
 vision_args=(-e VISION_PRELOAD=1)
 if [[ "$VISION" == 1 ]]; then
@@ -29,6 +28,7 @@ if [[ "$VISION" == 1 ]]; then
     *) die "VISION_MALLOC_TUNING must be 0 or 1" ;;
   esac
 fi
+DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
 done
