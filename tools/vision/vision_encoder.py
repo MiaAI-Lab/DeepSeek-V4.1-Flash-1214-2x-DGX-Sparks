@@ -21,6 +21,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 import argparse
 import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -393,10 +394,36 @@ def unloader():
                 log("idle: weights unloaded")
 
 
-if __name__ == "__main__":
+def warmup():
+    """Exercise the encoder and host copy without a client request or a cached response."""
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 480)).save(buf, format="PNG")
+    span, _ = encode(*measure(buf.getvalue()))
+    torch.cuda.synchronize()
+    span.view(torch.int16).cpu().numpy().tobytes()
+    return span.shape[0]
+
+
+def main():
+    global _last
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+        if os.environ.get("VISION_WARMUP", "0") == "1":
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Like a request, run on a short-lived thread. Propagate failures before binding.
+            t0 = time.time()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                rows = pool.submit(warmup).result()
+            gc.collect()
+            torch.cuda.empty_cache()
+            _last = time.time()
+            log(f"vision warmup complete: {rows} rows in {_last - t0:.2f} s")
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)
     log(f"listening on {a.host}:{a.port}")
     srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

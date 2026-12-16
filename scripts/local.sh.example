@@ -25,6 +25,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
 # VISION_ON_WORKER=0
+# VISION_WARMUP=0  # 1 runs one local image before the engine checks available memory
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
