@@ -29,6 +29,7 @@ done
 [[ "$SPARK_ATTIC" =~ ^(auto|0|1)$ ]] || die "SPARK_ATTIC must be auto, 0, or 1, not $SPARK_ATTIC"
 [[ "$SPARK_ATTIC_MIB" == auto || ( "$SPARK_ATTIC_MIB" =~ ^[1-9][0-9]*$ && $(( SPARK_ATTIC_MIB % 2 )) -eq 0 ) ]] || \
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
+[[ -z "$POST_BOOT_GIB" || "$POST_BOOT_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "POST_BOOT_GIB must be a non-negative number, not $POST_BOOT_GIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
 nccl_extra_collect

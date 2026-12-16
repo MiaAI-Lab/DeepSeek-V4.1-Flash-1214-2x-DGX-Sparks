@@ -14,6 +14,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
+# POST_BOOT_GIB=1.5  # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
 
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
