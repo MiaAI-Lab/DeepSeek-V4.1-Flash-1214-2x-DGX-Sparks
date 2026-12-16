@@ -100,8 +100,6 @@ ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
 python3 tools/bench.py --suite decode,multi --streams 4
 ```
 
-For an optional check of sampled output on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2`. Each round sends identical requests together. Repeat with `--distinct`, `--stream`, or `--tool --thinking --tokens 512`. The tool call is checked locally and never executed. Compare the same inputs with the default `KV_SPLIT=0` when investigating [#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173) or [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210). The check counts leaked sentence markers even on a normal stop. A clean run cannot rule out intermittent failures.
-
 ---
 
 ## Main Settings
@@ -133,6 +131,10 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
+- **Repeated sentence markers in replies** ([#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173), [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210)). On an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2`.
+  Start with the default `KV_SPLIT=0`. Each round sends identical prompts together. Compare the same requests with any candidate settings.
+  Repeat with `--distinct`, `--stream`, or `--tool --thinking --tokens 512`. The check validates tool calls locally and never executes them.
+  It counts leaked markers even when a request ends normally. A clean run cannot rule out intermittent failures.
 - **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit (for example with a desktop session on the head), lower `POOL_TOKENS` (e.g. `1048576`) or set `VISION_ON_WORKER=1` in `scripts/local.sh`. You can also cap graph memory growth with `GRAPH_FLOOR_GIB=3.5` and `GRAPHS_MAX=24`. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate.
 
 ---
