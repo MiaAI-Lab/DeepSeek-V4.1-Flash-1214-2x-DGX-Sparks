@@ -41,6 +41,8 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$THINKING" != 0 ]] || SERVE+=(--no-thinking)
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
+[[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
+[[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
 SERVE+=("$@")
 

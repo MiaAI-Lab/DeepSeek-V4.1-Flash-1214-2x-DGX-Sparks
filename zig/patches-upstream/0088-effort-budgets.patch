@@ -1,0 +1,121 @@
+From 09fd5eb705cceee1a4ea14071862f0fafe1c04e0 Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <nilo@local>
+Date: Wed, 16 Dec 2026 13:02:37 -0300
+Subject: [PATCH 89/92] server: 0089 effort budgets
+ (--thinking-budget-low/-medium)
+
+---
+ zig/src/server/chat.zig          | 23 ++++++++++++++++++++++-
+ zig/src/server/cli.zig           |  4 +++-
+ zig/src/server/cli_args.zig      |  4 ++++
+ zig/src/server/serve.zig         |  2 ++
+ zig/src/server/server_config.zig |  2 ++
+ 5 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 1661d360..2a6855bc 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -316,6 +316,27 @@ pub const Prepared = struct {
+ };
+ 
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
++/// The reasoning budget of a request without thinking_budget: its effort's (--thinking-budget-low/-medium), else
++/// --thinking-budget. The model ignores the effort word in its template (low reasons as long as high); a budget closes
++/// the reasoning block in time and leaves the answer its tokens.
++fn effortBudget(config: anytype, effort: ?[]const u8) i64 {
++    const e = effort orelse return config.thinking_budget;
++    const named: i64 = if (std.ascii.eqlIgnoreCase(e, "low") or std.ascii.eqlIgnoreCase(e, "minimal"))
++        config.thinking_budget_low
++    else if (std.ascii.eqlIgnoreCase(e, "medium")) config.thinking_budget_medium else 0;
++    return if (named > 0) named else config.thinking_budget;
++}
++
++test "effortBudget: a named low or medium effort takes its budget, others the global one" {
++    const C = struct { thinking_budget: i64 = 0, thinking_budget_low: i64 = 1024, thinking_budget_medium: i64 = 4096 };
++    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "low"));
++    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "minimal"));
++    try std.testing.expectEqual(@as(i64, 4096), effortBudget(C{}, "Medium"));
++    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, "high"));
++    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, null));
++    try std.testing.expectEqual(@as(i64, 8000), effortBudget(C{ .thinking_budget = 8000, .thinking_budget_low = 0 }, "low"));
++}
++
+ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
+     var input = initial;
+@@ -448,7 +469,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     errdefer srv.release(false, request);
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else effortBudget(srv.config, effort);
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index feb68ed9..dd11b4e9 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -81,6 +81,8 @@ pub const flags = [_]Flag{
+     .{ .name = "--no-thinking", .kind = .store_true, .native = true },
+     .{ .name = "--reasoning-effort", .choices = @import("fields.zig").efforts[1..], .native = true },
+     .{ .name = "--thinking-budget", .native = true },
++    .{ .name = "--thinking-budget-low", .native = true },
++    .{ .name = "--thinking-budget-medium", .native = true },
+     .{ .name = "--thinking-reserve", .native = true },
+     .{ .name = "--loop-guard", .kind = .store_true, .native = true },
+     .{ .name = "--loop-guard-stop", .kind = .store_true, .native = true },
+@@ -443,7 +445,7 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+     } else if (is(name, "--decode-share")) {
+         out.decode_share = try float(u, a, name, v);
+         if (!(out.decode_share.? >= 0 and out.decode_share.? < 1)) return fail(u, a, "argument --decode-share: expected a share from 0 to under 1: '{s}'", .{v});
+-    } else if (is(name, "--variant")) out.variant = v else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--clamp-max-tokens")) out.clamp_max_tokens = true else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--responses-strict")) out.responses_strict = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--confidential")) out.confidential = true else if (is(name, "--confidential-keep-seconds")) out.confidential_keep_seconds = try int(u, a, name, v) else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--allow-switch")) {
++    } else if (is(name, "--variant")) out.variant = v else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--clamp-max-tokens")) out.clamp_max_tokens = true else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-budget-low")) out.thinking_budget_low = try int(u, a, name, v) else if (is(name, "--thinking-budget-medium")) out.thinking_budget_medium = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--responses-strict")) out.responses_strict = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--confidential")) out.confidential = true else if (is(name, "--confidential-keep-seconds")) out.confidential_keep_seconds = try int(u, a, name, v) else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--allow-switch")) {
+         const target = std.mem.trim(u8, v, " \t");
+         if (target.len == 0) return fail(u, a, "argument --allow-switch: expected a model name or checkpoint folder, not a blank value", .{});
+         try repeated.switches.append(a, target);
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index d141340d..a5aa04f7 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -73,6 +73,10 @@ pub const Args = struct {
+     thinking: bool = true,
+     reasoning_effort: ?[]const u8 = null,
+     thinking_budget: i64 = 0,
++    /// --thinking-budget-low / --thinking-budget-medium: the reasoning budget a request without thinking_budget
++    /// gets when its effort (asked, or --reasoning-effort) is minimal/low or medium (0: the effort stays a template word)
++    thinking_budget_low: i64 = 0,
++    thinking_budget_medium: i64 = 0,
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index a78817ac..9c94cd0a 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -218,6 +218,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .enable_thinking = args.thinking,
+         .reasoning_effort = args.reasoning_effort,
+         .thinking_budget = args.thinking_budget,
++        .thinking_budget_low = args.thinking_budget_low,
++        .thinking_budget_medium = args.thinking_budget_medium,
+         .thinking_reserve = args.thinking_reserve,
+         .loop_guard = args.loop_guard or args.loop_guard_stop,
+         .loop_stop = args.loop_guard_stop,
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index ae56b964..73f645cb 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -31,6 +31,8 @@ pub const Config = struct {
+     enable_thinking: bool = true,
+     reasoning_effort: ?[]const u8 = null,
+     thinking_budget: i64 = 0,
++    thinking_budget_low: i64 = 0, // --thinking-budget-low: minimal/low effort without thinking_budget
++    thinking_budget_medium: i64 = 0, // --thinking-budget-medium: medium effort without thinking_budget
+     /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+-- 
+2.43.0
+
