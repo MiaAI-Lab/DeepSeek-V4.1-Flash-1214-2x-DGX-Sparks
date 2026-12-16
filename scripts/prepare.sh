@@ -22,9 +22,9 @@ for arg in "$@"; do
     *) die "unknown argument: $arg" ;;
   esac
 done
+check_prefill_pieces
 
 # ---------------------------------------------------------------- 1. preflight
-check_prefill_pieces
 mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
 exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"

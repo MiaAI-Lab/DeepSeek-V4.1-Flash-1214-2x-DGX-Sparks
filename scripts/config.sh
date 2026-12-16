@@ -490,8 +490,9 @@ model_fingerprint() {
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
-  local f
-  f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
+  local -a f=()
+  [[ "$PREFILL_PIECES" == 0 ]] || f+=("prefill_pieces=1")
+  f+=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
      "model=$MODEL_DIR@$(model_fingerprint)"
      "wmodel=$WORKER_MODEL_DIR"
@@ -505,7 +506,6 @@ prepared_state() {
      "parallel=$PARALLEL"
      "drafts=$DRAFTS"
      "w=$(worker_host 1)")
-  [[ "$PREFILL_PIECES" == 0 ]] || f+=("prefill_pieces=1")
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)
 }
 write_prepared_marker() {
