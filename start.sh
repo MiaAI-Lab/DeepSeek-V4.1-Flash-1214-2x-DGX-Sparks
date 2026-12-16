@@ -207,7 +207,7 @@ step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank
 if [[ "${VISION:-1}" == 1 ]]; then
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, cache_mib=$VISION_CACHE_MIB)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; mkdir -p \$HOME/.cache/dsv41-tensorfold/vision"
@@ -220,7 +220,8 @@ if [[ "${VISION:-1}" == 1 ]]; then
         --entrypoint python3 \
         '$IMAGE' /vision/vision_encoder.py \
           --model /model --host '$VISION_BIND' --port '$VISION_PORT' \
-          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' >/dev/null" \
+          --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' \
+          --cache-mib '$VISION_CACHE_MIB' >/dev/null" \
         || die "could not start vision sidecar on $(worker_host 1)"
       for _ in $(seq 1 "$VISION_WAIT"); do
         worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
@@ -231,7 +232,7 @@ if [[ "${VISION:-1}" == 1 ]]; then
     fi
   else
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, cache_mib=$VISION_CACHE_MIB)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" 2>/dev/null || true
@@ -243,7 +244,8 @@ if [[ "${VISION:-1}" == 1 ]]; then
         --entrypoint python3 \
         "$IMAGE" /vision/vision_encoder.py \
           --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
-          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
+          --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
+          --cache-mib "$VISION_CACHE_MIB" >/dev/null
       for _ in $(seq 1 "$VISION_WAIT"); do
         ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
         sleep 1

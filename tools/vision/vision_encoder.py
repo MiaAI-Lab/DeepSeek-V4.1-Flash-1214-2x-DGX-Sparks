@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import gc
 import hashlib
 import json
@@ -52,6 +53,7 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_CACHE_MIB") or "256"))  # 0: disable CPU LRU
 a = p.parse_args()
 
 _inf_dir = os.path.join(a.model, "inference")
@@ -91,6 +93,27 @@ _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
 _last = time.time()
+_cache = OrderedDict()  # sha256 digest -> (rows, hash_u64, grid, bf16_bytes)
+_cache_bytes = 0
+_cache_max_bytes = max(0, a.cache_mib) << 20
+
+
+def _cache_put(key, entry):
+    """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
+    global _cache_bytes
+    if _cache_max_bytes <= 0:
+        return
+    size = len(entry[3])
+    if size > _cache_max_bytes:
+        return
+    old = _cache.pop(key, None)
+    if old is not None:
+        _cache_bytes -= len(old[3])
+    while _cache and _cache_bytes + size > _cache_max_bytes:
+        _, ev = _cache.popitem(last=False)
+        _cache_bytes -= len(ev[3])
+    _cache[key] = entry
+    _cache_bytes += size
 
 
 def log(*x):
@@ -293,11 +316,28 @@ def handle(req):
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
+    did_cuda = False
     with _lock:
         try:
             for k, r in enumerate(recs, 1):
                 t0 = time.time()
                 raw = fetch(r)
+                h = hashlib.sha256(raw).digest()
+                cached = _cache.get(h) if _cache_max_bytes > 0 else None
+                if cached is not None:
+                    rows, hash_u64, g, blob = cached
+                    total += rows
+                    if total > limit:
+                        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                          % (limit, k, len(recs), total))
+                    _cache.move_to_end(h)
+                    ms = 1e3 * (time.time() - t0)
+                    blobs.append(blob)
+                    out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
+                                "bytes": len(raw)})
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms (cached)")
+                    continue
+                did_cuda = True
                 patches, types, grid = measure(raw)
                 total += types.numel()
                 if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -307,16 +347,19 @@ def handle(req):
                 assert span.shape[0] == types.numel(), (span.shape, types.numel())
                 torch.cuda.synchronize()
                 ms = 1e3 * (time.time() - t0)
-                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
                 rows = span.shape[0]
                 del patches, types, span
-                h = hashlib.sha256(raw).digest()
-                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                hash_u64 = int.from_bytes(h[:8], "little")
+                _cache_put(h, (rows, hash_u64, g, blob))
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
         finally:
-            gc.collect()
-            torch.cuda.empty_cache()
+            if did_cuda:
+                gc.collect()
+                torch.cuda.empty_cache()
     return out, b"".join(blobs)
 
 
@@ -370,12 +413,14 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def unloader():
-    global _model
+    global _model, _cache_bytes
     while a.idle_unload_s > 0:
         time.sleep(30)
         with _lock:
             if _model is not None and time.time() - _last > a.idle_unload_s:
                 _model = None
+                _cache.clear()
+                _cache_bytes = 0
                 torch.cuda.empty_cache()
                 log("idle: weights unloaded")
 
