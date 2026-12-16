@@ -1,0 +1,101 @@
+--- a/zig/src/families/deepseek_v41/vision_identity.zig
++++ b/zig/src/families/deepseek_v41/vision_identity.zig
+@@ -35,6 +35,34 @@
+     if (key.len != words or hist.len < words) return error.BadPlan;
+     for (key) |v| if (v < domain or v > domain + 65535) return error.BadPlan;
+     for (hist[0..words],key) |*h,v| h.* = @intCast(v);
++}
++
++/// Leave one extra replay grid for retokenized message endings, without
++/// shortening model input or accepting anything except an exact prefix.
++pub fn snapshotLength(n: u64, step: u64, minimum: u64) u64 {
++    return if (n -| step > minimum) n - step else n;
++}
++
++test "edited vision suffix keeps a usable strict prefix" {
++    const n: u64 = 8450;
++    const cut = (snapshotLength(n, 16, 64) - 1) / 16 * 16;
++    try std.testing.expectEqual(@as(u64, 8432), cut);
++    var a: [8450]u32 = @splat(1);
++    var b: [8458]u32 = @splat(1);
++    b[8446] = 2;
++    try std.testing.expect(!std.mem.eql(u32, a[0..8448], b[0..8448]));
++    try std.testing.expectEqualSlices(u32, a[0..cut], b[0..cut]);
++    a[cut - 1] = 3;
++    try std.testing.expect(!std.mem.eql(u32, a[0..cut], b[0..cut]));
++}
++
++test "short prefixes keep their single available checkpoint" {
++    for (0..4096) |n| {
++        const length = snapshotLength(n, 16, 64);
++        try std.testing.expect(length <= n);
++        if (n <= 80) try std.testing.expectEqual(n, length);
++        if (n > 80) try std.testing.expect(length > 64 and length + 16 == n);
++    }
+ }
+ 
+ const Img = struct { at:u32=20, tokens:u32=8, pixels:[]const f32=&.{1,2}, gh:u32=8, gw:u32=2, hash:u64=0 };
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -252,7 +252,9 @@
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0 or has_key) ced.savePoint(eff_ids.len, at) else blk: {
++            const save_at: ?u64 = if (t.sessions == null) null else if (has_key)
++                ced.savePoint(vi.snapshotLength(eff_ids.len, ced.grid, ced.session_min), at)
++            else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
+                 const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                 break :blk if (s_at <= at + sp.prefill) s_at else null;
+             };
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -91,7 +91,10 @@
+         h.cur = ask;
+         const store: ?sched.Store = if (h.gt.sessions != null) .{ .ctx = h, .vtable = &.{ .look = lookFn, .pool = poolFn } } else null;
+         const before = h.p.counts;
+-        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
++        const v = h.p.admit(&h.round, .{ .key = ask.key, .n = ask.prompt.len, .snapshot_len = if (ask.images.len != 0)
++            @import("vision_identity.zig").snapshotLength(ask.prompt.len, sched.grid, h.p.s.session_min)
++        else
++            null, .max_new = ask.max_tokens, .submitted = ask.submitted_s }, store, h.now(), h.memory()) catch |e| {
+             words.* = @errorName(e);
+             return .refuse;
+         };
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -226,7 +226,7 @@
+ }
+ 
+ /// A queued request as the planner sees it (`key`: the host's handle for it).
+-pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64 };
++pub const Job = struct { key: usize, n: u64, max_new: u64, submitted: f64, snapshot_len: ?u64 = null };
+ 
+ /// The session store's side of an admission (sessions_gpu.zig on the GPU path; the host gate's store in the test).
+ pub const Store = struct {
+@@ -268,6 +268,7 @@
+     submitted: f64,
+     done: u64, // prompt tokens in the slot's state (prefill progress)
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
++    snapshot_len: ?u64 = null, // optional earlier boundary for a mutable tail, including on restore failure
+     save_at: ?u64, // the replay point still to snapshot at
+     decoding: bool = false,
+     long: bool = false,
+@@ -412,7 +413,7 @@
+         r.longs += @intFromBool(long);
+         if (price) |pr| r.owed += pr.total();
+         r.admitted += 1;
+-        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .save_at = p.savePoint(job.n, cached), .long = long, .price = price });
++        try p.seqs.append(p.gpa, .{ .key = job.key, .n = job.n, .submitted = job.submitted, .done = cached, .cached = cached, .snapshot_len = job.snapshot_len, .save_at = p.savePoint(job.snapshot_len orelse job.n, cached), .long = long, .price = price });
+         return .{ .admit = .{ .need = pp.need, .hit = hit, .miss = look.miss } };
+     }
+ 
+@@ -528,7 +529,7 @@
+             x.done = 0;
+             x.decoding = false;
+             x.long = x.n > p.s.long_prompt;
+-            x.save_at = if (p.s.sessions) snapshotPoint(x.n) else null;
++            x.save_at = p.savePoint(x.snapshot_len orelse x.n, 0);
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;

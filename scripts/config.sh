@@ -75,9 +75,18 @@ REF_RECIPE_REPO="${REF_RECIPE_REPO:-https://github.com/jayleaton/deepseek-v41-te
 REF_RECIPE_REV="${REF_RECIPE_REV:-c2ff5c723979b258dd40dbbc8177d19b2911ee45}"
 REF_PATCHES_REV="${REF_PATCHES_REV:-391d677b300d9b53e64f4265a261c0b329ea58e0}"
 
+# Keep the Docker context and image identity in sync for the optional TP2 experiment.
+VISION_PIECES="${VISION_PIECES:-0}"
+engine_patches=("$_cfg_root"/zig/patches-upstream/*.patch)
+case "$VISION_PIECES" in
+  0) ;;
+  1) engine_patches+=("$_cfg_root"/zig/patches-vision-pieces/*.patch) ;;
+  *) echo "VISION_PIECES must be 0 or 1" >&2; return 1 ;;
+esac
+
 image_hash() {
   ( cd "$_cfg_root" || exit 1
-    cat zig/patches-upstream/*.patch 2>/dev/null
+    cat "${engine_patches[@]}"
     cat zig/Dockerfile
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
@@ -232,6 +241,11 @@ PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
+# The experimental engine uses a different identity for persisted image prefixes.
+if [[ $VISION_PIECES == 1 ]]; then
+  SESSIONS_DIR="${SESSIONS_DIR%/}-vision-pieces-v1"
+  WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR%/}-vision-pieces-v1"
+fi
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
 WORKER_RUNTIME_CACHE_DIR="${WORKER_RUNTIME_CACHE_DIR:-\$HOME/.cache/dsv41-tensorfold/cache-${MODEL_NAME}}"
 
@@ -341,6 +355,9 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  if [[ $VISION_PIECES == 1 ]]; then
+    _out+=("TF_DSV41_PREFILL_PIECES=1")
+  fi
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
   [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")

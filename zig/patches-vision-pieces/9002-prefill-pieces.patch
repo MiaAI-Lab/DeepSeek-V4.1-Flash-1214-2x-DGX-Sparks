@@ -1,0 +1,144 @@
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,9 @@
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++
++    // Per-slot state for interleaved prompts. Only lookup has a digest.
++    slot_media: [16]Media = @splat(.{}),
+ 
+     const vi = @import("vision_identity.zig");
+     const VisualRows = @import("vision_cuda.zig").Rows;
+@@ -109,6 +112,11 @@
+             m.* = .{};
+         }
+     };
++
++    fn clearMedia(t: *GpuTarget, slot: u32) void {
++        t.slot_images[slot] = &.{};
++        t.slot_media[slot].deinit(t.f.gpa);
++    }
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -323,24 +331,35 @@
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+         errdefer if (t.sessions != null) t.abandon(slot);
+         pf.state(t.f).taps_rows = 0;
++        const imgs = t.takeImages(slot);
++        const media = &t.slot_media[slot];
++        media.deinit(t.f.gpa);
++        media.* = try Media.init(t.f.gpa, ids, imgs);
++        errdefer media.deinit(t.f.gpa);
++        try media.upload(t, imgs);
++        const lookup_ids: []const u32 = media.lookup orelse ids;
+         const ss = t.sessions orelse return .{};
+         if (planned) |a| {
+-            const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+-            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
++            const r = try ss.resumePlanned(lookup_ids, a.need, a.hit, a.spills, a.miss);
++            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, lookup_ids, max_new orelse 0);
+             return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
+         }
+         const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++        const r = try @import("request_admission.zig").resumeRequest(ss, lookup_ids, max_new orelse 0);
+         return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
+     }
+ 
+-    fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
++    fn piece(p: *anyopaque, slot: u32, raw_ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
+         try t.onSlot(slot);
++        const media = &t.slot_media[slot];
++        const ids: []const u32 = media.model orelse raw_ids;
++        if (media.rows) |*r| t.f.vision = r;
++        defer t.f.vision = null;
+         if (start == end and save) {
+             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
+-            if (t.sessions) |ss| _ = try ss.savePrompt();
++            if (t.sessions) |ss| _ = try ss.saveKeyedPrompt(media.key);
+             return;
+         }
+         if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
+@@ -355,7 +374,7 @@
+             target: *GpuTarget,
+             slot: u32,
+             pub fn snapshot(e: @This()) !void {
+-                if (e.target.sessions) |ss| _ = try ss.savePrompt();
++                if (e.target.sessions) |ss| _ = try ss.saveKeyedPrompt(e.target.slot_media[e.slot].key);
+             }
+             pub fn handoff(e: @This()) !void {
+                 try e.target.handTaps(e.slot);
+@@ -370,6 +389,7 @@
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+         const bits = t.takeFirst(slot);
++        defer t.clearMedia(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+@@ -387,6 +407,11 @@
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
++        // A combined CUDA forward has a single vision pointer.
++        for (list) |q| if (t.slot_media[q.slot].rows != null) {
++            for (list) |item| try piece(p, item.slot, item.ids, item.start, item.end, item.save);
++            return;
++        };
+         if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+@@ -430,6 +455,7 @@
+         _ = draw;
+         const t = self_(p);
+         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
++        defer t.clearMedia(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
+@@ -640,6 +666,7 @@
+         return slot < t.releasing.len and !t.releasing[slot];
+     }
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
++        t.clearMedia(slot);
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -148,7 +148,10 @@
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = try ss.find(h.cur.prompt);
++        // Use exactly the same identity for pricing and the actual restore.
++        var media = try target.GpuTarget.Media.init(h.gpa, h.cur.prompt, h.cur.images);
++        defer media.deinit(h.gpa);
++        const x = try ss.find(media.lookup orelse h.cur.prompt);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,7 @@
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, max_tokens: u32, submitted_s: f64 };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +80,7 @@
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;

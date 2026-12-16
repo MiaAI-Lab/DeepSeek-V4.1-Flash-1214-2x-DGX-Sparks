@@ -1,0 +1,311 @@
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,44 @@
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++
++    const vi = @import("vision_identity.zig");
++    const VisualRows = @import("vision_cuda.zig").Rows;
++
++    pub const Media = struct {
++        model: ?[]u32 = null,
++        lookup: ?[]u32 = null,
++        key: ?vi.Key = null,
++        rows: ?VisualRows = null,
++
++        pub fn init(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) !Media {
++            if (images.len == 0) return .{};
++            var m: Media = .{};
++            errdefer m.deinit(a);
++            const virtual = try buildVidIds(a, ids, images);
++            m.model = virtual;
++            if (ids.len > ced.session_min) {
++                const key = try vi.identity(virtual, images);
++                m.key = key;
++                m.lookup = try vi.lookupIds(a, virtual, key);
++            } else {
++                // Very short prompts have no reusable snapshot.
++                m.lookup = try a.dupe(u32, virtual);
++            }
++            return m;
++        }
++
++        fn upload(m: *Media, t: *GpuTarget, images: []const lanes.stream.Image) !void {
++            if (images.len != 0) m.rows = try VisualRows.fromImages(t.f.runner.d, t.f.runner.stream, images, t.f.cfg.hidden);
++        }
++
++        pub fn deinit(m: *Media, a: std.mem.Allocator) void {
++            if (m.rows) |*r| r.deinit();
++            if (m.lookup) |buf| a.free(buf);
++            if (m.model) |buf| a.free(buf);
++            m.* = .{};
++        }
++    };
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -179,28 +217,21 @@
+         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
+         errdefer if (t.sessions != null) t.abandon(slot);
+         const imgs = t.takeImages(slot);
+-        var vid_ids_owned: ?[]u32 = null;
+-        defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+-        var vrows: ?@import("vision_cuda.zig").Rows = null;
+-        defer {
+-            if (vrows) |*vr| {
+-                t.f.vision = null;
+-                vr.deinit();
+-            }
+-        }
+-        const eff_ids: []const u32 = if (imgs.len > 0) blk: {
+-            vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
+-            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+-            t.f.vision = &vrows.?;
+-            break :blk vid_ids_owned.?;
+-        } else ids;
+-        const text_end: usize = if (imgs.len > 0) blk: {
++        var media = try Media.init(t.f.gpa, ids, imgs);
++        defer media.deinit(t.f.gpa);
++        try media.upload(t, imgs);
++        if (media.rows) |*r| t.f.vision = r;
++        defer t.f.vision = null;
++        const eff_ids: []const u32 = media.model orelse ids;
++        // The native text-only prefix remains the fallback outside verified replay.
++        const has_key = media.key != null and t.own_prefill and t.prompt_tail == .verify;
++        const text_end: usize = if (imgs.len > 0 and !has_key) blk: {
+             var m: usize = eff_ids.len;
+             for (imgs) |im| m = @min(m, @as(usize, im.at));
+             break :blk m;
+         } else eff_ids.len;
++        const probe: []const u32 = if (has_key) media.lookup.? else eff_ids[0..text_end];
+         const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
+-            const probe = eff_ids[0..text_end];
+             const extra: u64 = @intCast(eff_ids.len - text_end);
+             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+@@ -213,7 +244,7 @@
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
++            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0 or has_key) ced.savePoint(eff_ids.len, at) else blk: {
+                 const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                 break :blk if (s_at <= at + sp.prefill) s_at else null;
+             };
+@@ -222,12 +253,12 @@
+                 try t.f.prefill(eff_ids[at..cut]);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+-                _ = try t.sessions.?.savePrompt();
++                _ = try t.sessions.?.saveKeyedPrompt(if (has_key) media.key else null);
+                 try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
+             } else try t.f.prefill(rest[0..sp.prefill]);
+             // the decoder replay over the prompt's tail (full mode: nothing)
+             try t.f.finishPrompt();
+-            if (vrows != null) t.f.vision = null;
++            t.f.vision = null;
+             try t.handTaps(slot);
+             var one: [1]u32 = undefined;
+             var out = [_][]u32{&one};
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -215,8 +215,9 @@
+         _ = try s.save();
+     }
+ 
+-    fn promptFn(ptr: *anyopaque) anyerror!void {
++    fn promptFn(ptr: *anyopaque, key: []const i64) anyerror!void {
+         const s: *Sessions = @ptrCast(@alignCast(ptr));
++        if (key.len != 0) try @import("vision_identity.zig").install(s.hist[s.cur()].items, key);
+         _ = try s.savePrompt();
+     }
+ 
+@@ -386,10 +387,22 @@
+ 
+     /// The served shape's prompt snapshot at its replay point; the slot keeps its pages and goes on prefilling.
+     pub fn savePrompt(s: *Sessions) !?u32 {
++        return s.saveKeyedPrompt(null);
++    }
++
++    pub fn saveKeyedPrompt(s: *Sessions, key: ?@import("vision_identity.zig").Key) !?u32 {
+         const h = &s.hist[s.cur()];
+         if (h.items.len != s.f.slot.pos or s.f.slot.pending != null) return error.BadWindow;
+         if (pf.state(s.f).mode == .replay and s.f.slot.ced.hi != s.f.slot.pos) return error.BadWindow;
+-        try s.f.sendSess(.prompt, 0);
++        if (key) |k| {
++            const vi = @import("vision_identity.zig");
++            var msg: [2 + vi.words]i64 = undefined;
++            msg[0] = @import("forward_follow.zig").op_sess_prompt;
++            msg[1] = 0;
++            for (msg[2..], k) |*w, v| w.* = v;
++            try vi.install(h.items, msg[2..]);
++            if (s.f.leads()) try s.f.link.?.send(&msg);
++        } else try s.f.sendSess(.prompt, 0);
+         if (h.items.len == 0) return null;
+         const snap = try s.snapshot();
+         var bounded = snap.bounded();
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -485,7 +485,7 @@
+         /// `ids`: an NVMe entry's ids (the leader's prompt prefix: its tokens are not indexed)
+         restore: *const fn (ptr: *anyopaque, id: u32, want: Want, ids: []const i64) anyerror!void,
+         /// CED replay's prompt snapshot: an entry at the slot's position, the slot keeps going (sessions_gpu.zig)
+-        prompt: *const fn (ptr: *anyopaque) anyerror!void,
++        prompt: *const fn (ptr: *anyopaque, key: []const i64) anyerror!void,
+         /// the slot empty: its pages back, the committed ids cleared
+         reset: *const fn (ptr: *anyopaque) anyerror!void,
+         /// a request's pool admission (op_sess_admit's message): the leader's spills evicted, its pages reserved
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -297,7 +297,8 @@
+         },
+         op_sess_prompt => {
+             const x = f.sess orelse return error.BadPlan;
+-            try x.prompt(x.ptr);
++            if (msg.len < 2) return error.BadPlan;
++            try x.prompt(x.ptr, msg[2..]);
+         },
+         op_sess_admit => {
+             const x = f.sess orelse return error.BadPlan;
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_identity.zig
+@@ -0,0 +1,138 @@
++//! Local TP2 image prefix keys. Used by session indexing only; never by embeddings,
++//! Engram, sampling or the model's token stream. A changed image set gets a cold start.
++const std = @import("std");
++pub const words = 16;
++pub const domain: u32 = 0x40000000;
++pub const Key = [words]u32;
++
++// Replace 16 history words with a SHA-256 digest that also covers their original
++// values. All viable snapshots have at least 64 words. Entry positions stay intact.
++pub fn identity(ids: []const u32, images: anytype) !Key {
++    if (ids.len < words or images.len == 0) return error.BadImageSpan;
++    var state = std.crypto.hash.sha2.Sha256.init(.{});
++    state.update("tf1214-vision-tp2-v1");
++    state.update(std.mem.sliceAsBytes(ids[0..words]));
++    const count: u64 = images.len;
++    state.update(std.mem.asBytes(&count));
++    var end: usize = 0;
++    for (images) |im| {
++        if (im.at < end or im.tokens == 0 or im.pixels.len == 0) return error.BadImageSpan;
++        end = @as(usize, im.at) + im.tokens;
++        if (end > ids.len) return error.BadImageSpan;
++        const meta = [_]u64{ im.at, im.tokens, im.gh, im.gw, im.hash, im.pixels.len };
++        state.update(std.mem.asBytes(&meta));
++        // Include actual encoder output even if the sidecar gave us a zero hash.
++        state.update(std.mem.sliceAsBytes(im.pixels));
++    }
++    var digest: [32]u8 = undefined;
++    state.final(&digest);
++    var key: Key = undefined;
++    for (&key,0..) |*word,i| word.* = domain | (@as(u32, digest[2*i]) << 8) | digest[2*i+1];
++    return key;
++}
++
++pub fn install(hist: []i32, key: []const i64) !void {
++    if (key.len != words or hist.len < words) return error.BadPlan;
++    for (key) |v| if (v < domain or v > domain + 65535) return error.BadPlan;
++    for (hist[0..words],key) |*h,v| h.* = @intCast(v);
++}
++
++const Img = struct { at:u32=20, tokens:u32=8, pixels:[]const f32=&.{1,2}, gh:u32=8, gw:u32=2, hash:u64=0 };
++test "identical frames and a changed question match; text prefix remains protected" {
++    var ids: [100]u32 = @splat(17);
++    const im = [_]Img{.{}};
++    const a = try identity(&ids,&im);
++    ids[99] += 1;
++    try std.testing.expectEqual(a,try identity(&ids,&im));
++    ids[0] += 1;
++    try std.testing.expect(!std.mem.eql(u32,&a,&try identity(&ids,&im)));
++    for (a) |x| try std.testing.expect(x >= domain and x < std.math.maxInt(i32));
++}
++test "same size substitutions positions order and zero sidecar hash" {
++    const ids: [100]u32 = @splat(1);
++    const a = try identity(&ids,&[_]Img{.{}});
++    for ([_]Img{.{.pixels=&.{1,3}},.{.at=19},.{.tokens=9},.{.hash=1}}) |b| {
++        try std.testing.expect(!std.mem.eql(u32,&a,&try identity(&ids,&[_]Img{b})));
++    }
++    const b = try identity(&ids,&[_]Img{.{},.{.at=41,.pixels=&.{1,3}}});
++    const c = try identity(&ids,&[_]Img{.{.pixels=&.{1,3}},.{.at=41}});
++    try std.testing.expect(!std.mem.eql(u32,&b,&c));
++    try std.testing.expectError(error.BadImageSpan,identity(&ids,&[_]Img{.{},.{}}));
++    try std.testing.expectError(error.BadImageSpan,identity(&ids,&[_]Img{.{.at=98}}));
++    try std.testing.expectError(error.BadImageSpan,identity(&ids,&[_]Img{}));
++}
++test "both ranks install identical keys; invalid messages are rejected without writes" {
++    var h: [64]i32 = @splat(7);
++    var wire: [words]i64 = @splat(domain+42);
++    wire[15]=1;
++    try std.testing.expectError(error.BadPlan,install(&h,&wire));
++    try std.testing.expectEqual(@as(i32,7),h[0]);
++    wire[15]=domain;
++    try install(&h,&wire);
++    try std.testing.expectEqual(@as(i32,domain),h[15]);
++    try std.testing.expectEqual(@as(i32,7),h[16]);
++}
++
++
++pub fn lookupIds(a: std.mem.Allocator, virtual: []const u32, key: Key) ![]u32 {
++    if (virtual.len < words) return error.BadImageSpan;
++    const copy = try a.dupe(u32, virtual);
++    @memcpy(copy[0..words], &key);
++    return copy;
++}
++
++test "piece admission, interrupted save and restore use one key without modifying model input" {
++    const a = std.testing.allocator;
++    const ids: [112]u32 = @splat(22);
++    const key = try identity(&ids, &[_]Img{.{}});
++    const lookup = try lookupIds(a, &ids, key);
++    defer a.free(lookup);
++    var history: [64]i32 = @splat(22);
++    var wire: [words]i64 = undefined;
++    for (&wire, key) |*w, v| w.* = v;
++    try install(&history, &wire);
++    for (history, lookup[0..64]) |h,v| try std.testing.expectEqual(h, @as(i32,@intCast(v)));
++    for (ids) |v| try std.testing.expectEqual(@as(u32,22),v);
++    const other = try lookupIds(a, &ids, try identity(&ids, &[_]Img{.{.pixels=&.{2,1}}}));
++    defer a.free(other);
++    try std.testing.expect(!std.mem.eql(u32,lookup[0..64],other[0..64]));
++}
++
++test "a long suffix keeps the key and a new card invalidates the old set" {
++    const a = std.testing.allocator;
++    const ids = try a.alloc(u32, 400000);
++    defer a.free(ids);
++    @memset(ids, 17);
++    const one = [_]Img{.{ .at = 32768 }};
++    const both = [_]Img{ one[0], .{ .at = 380000 } };
++    const previous = try identity(ids[0..240000], &one);
++    ids[300000] = 18;
++    try std.testing.expectEqual(previous, try identity(ids, &one));
++    try std.testing.expect(!std.mem.eql(u32, &previous, &try identity(ids, &both)));
++    try std.testing.expectError(error.BadImageSpan, identity(ids, &[_]Img{.{ .pixels = &.{} }}));
++    try std.testing.expectError(error.BadImageSpan, identity(ids, &[_]Img{.{ .tokens = 0 }}));
++}
++
++test "four independent slots resume in a different order with repeated sidecar hashes" {
++    const ids: [128]u32 = @splat(1);
++    var keys: [4]Key = undefined;
++    const cards = [_][2]f32{ .{ 1, 0 }, .{ 0, 1 }, .{ 0, 0 }, .{ 1, 1 } };
++    for (&keys, &cards) |*key, *card| {
++        key.* = try identity(&ids, &[_]Img{.{ .pixels = card, .hash = 42 }});
++    }
++    for ([_]usize{ 2, 0, 3, 1 }) |slot| {
++        const requested = try identity(&ids, &[_]Img{.{ .pixels = &cards[slot], .hash = 42 }});
++        for (keys, 0..) |key, index| try std.testing.expectEqual(slot == index, std.mem.eql(u32, &key, &requested));
++    }
++}
++
++test "failed restore leaves every word unchanged" {
++    var history: [64]i32 = @splat(21);
++    const before = history;
++    var packet: [words]i64 = @splat(domain);
++    try std.testing.expectError(error.BadPlan, install(&history, packet[0 .. words - 1]));
++    try std.testing.expectError(error.BadPlan, install(history[0 .. words - 1], &packet));
++    packet[words - 1] = domain + 65536;
++    try std.testing.expectError(error.BadPlan, install(&history, &packet));
++    try std.testing.expectEqual(before, history);
++}
