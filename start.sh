@@ -23,8 +23,9 @@ DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || die "$v must be a positive integer, not ${!v}"
 done
-(( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
-(( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
+# Check decimal length first. Bash arithmetic wraps values larger than a machine integer.
+(( ${#CONTEXT} <= 7 && CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
+(( ${#PARALLEL} <= 2 && PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
 nccl_extra_collect
 check_workers
