@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Let image and video requests connect to the encoder even after a missed health probe (`0088`). Media connections try twice with a 2-second deadline per attempt and retry only before sending the request.
+
 ## 2026-12-16 (v1.4.1)
 
 - **Multi-stream CUDA data races (`0079`, #217, fixes #216, #173, #210):** Awaits deferred mHC coefficients before `ced_stash` in `Seg.encoderEnd` (`TensorFold#9460`) and gives `0005` `PlainBlas` per-stream cuBLASLt workspaces instead of sharing one 8 MiB workspace across `b.stream` and `main`, fixing `<｜begin▁of▁sentence｜>` token-0 loops, cache poisoning, and cluster hangs under concurrent load.
