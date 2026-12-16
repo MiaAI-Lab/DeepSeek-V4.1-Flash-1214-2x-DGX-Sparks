@@ -1,0 +1,14 @@
+== tests TP3 contra http://192.168.10.15:8888/v1
+PASS models     0.0s  ['DeepSeek-V4.1-Flash-1214']
+PASS chat_basico_correcto     0.2s  '391'
+PASS thinking_reasoning_content     0.6s  reasoning 74 chars, content '17:25'
+PASS streaming_tok_s     6.3s  TTFT 0.14s, 210 chunks, ~34.3 chunks/s
+PASS tool_calling     2.2s  args {'city': 'Lima'}, respuesta final menciona 19°C
+PASS contexto_largo_~32k_needle    20.1s  41996 tok prompt, prefill+resp 20.1s (2093 tok/s)
+PASS concurrencia_2     1.0s  2 ok, 178 tok en 1.0s = 170.0 tok/s agregado
+PASS concurrencia_6_cola     3.1s  6 ok, 535 tok en 3.1s = 170.9 tok/s agregado
+PASS contexto_largo_~128k_needle    88.0s  168264 tok prompt, 88.0s (1912 tok/s)
+PASS json_response_format     0.6s  {"nombre": "Lucía Ferrer", "edad": 34}
+PASS sigue_vivo_al_final     0.3s  responde
+
+== 11/11 PASS
