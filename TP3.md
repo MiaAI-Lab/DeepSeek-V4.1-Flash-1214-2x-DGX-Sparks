@@ -57,3 +57,22 @@ tras parar otro modelo → reiniciar 557e. Tomar turno en `~/raidflash/canal/tur
 - Medidas (PARALLEL=2): decode ~75 tok/s single stream, prefill ~1,9–2,1k tok/s (42k–168k), TTFT 0,14 s corto.
 - 2026-12-15 21:50 cbb8 se congeló en el primer arranque TP3 (no fue OOM: 37 GB libres en ese segundo;
   lo más probable cuelgue GPU/escritorio, Brave abierto). El relanzamiento sin Brave fue limpio.
+
+## 2026-12-16: arreglos y pendientes
+- Producción real (Hermes, 239k tok de historial): `cached=237632`, TTFT 1,8 s, respuesta en 5,6 s (antes 157 s).
+- Hermes (cbb8 y 557e): apunta a este servidor, `context_length: 1000000`, **compactación reactivada**
+  (`compression.enabled: true`, `threshold: 0.25` ≈ 250k tok, como el 0.50 de 524k que tenía antes del
+  "400fix"). Entra en vigor al reiniciar cada gateway (`hermes gateway restart`; no se cortaron sesiones vivas).
+- 557e: borrada `~/.cache/dsv41-tensorfold` (copia TP2, 295 GB) → disco 100% → 94%. **Ya no hay vuelta
+  rápida al TP2** (habría que re-preparar rank 1 en 557e).
+- `SESSION_SLOTS` (nuevo knob en `scripts/config.sh`, default 0) → `TF_DSV41_SESSION_SLOTS`.
+  Prueba en ventana, un comando: `tp3/ventana-session-slots.sh` (PARALLEL=2 + SESSION_SLOTS=1, corre
+  `test_tp3.py` + `test_session_slots.py` [3 conversaciones intercaladas con códigos distintos, fuerza
+  store/restore]; si falla algo vuelve solo a PARALLEL=1).
+- Arranque automático: `tp3-autostart.sh` + `systemd/dsv41-tp3.service`, instalado en
+  `~/.config/systemd/user/` **pero deshabilitado** (toma las GPUs de los 3 nodos al arrancar; activar con
+  `systemctl --user enable dsv41-tp3`). Espera a que los workers respondan y haya ≥100 GiB libres por nodo.
+- Pendientes que requieren trabajo de motor o decisión: prefill ~2k tok/s y 7 variantes x3gm rechazadas por
+  shared mem del GB10 (sm_121, 101376 B); reparto 24/24/16 (spark-02 ocioso ~1/3); API sin key (poner una
+  rompe a los clientes LAN sin key); visión apagada; spark-02 driver 580 (decisión: no actualizar);
+  `COMM_BACKEND=roce` sin medir en TP3.

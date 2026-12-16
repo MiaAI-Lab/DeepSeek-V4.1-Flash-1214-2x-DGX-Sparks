@@ -1,0 +1,19 @@
+# TP3 user service (cbb8). Install: cp systemd/dsv41-tp3.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+# Enable at boot: systemctl --user enable dsv41-tp3   (linger is already on for admin)
+[Unit]
+Description=DeepSeek-V4.1-Flash-1214 TensorFold TP3 on 3x DGX Spark (cbb8 r0 :8888, 557e r1, spark-02 r2)
+After=network-online.target
+StartLimitIntervalSec=2h
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/admin/projects/DeepSeek-V4.1-Flash-1214-3x-DGX-Sparks
+ExecStart=/usr/bin/bash ./tp3-autostart.sh
+ExecStop=/usr/bin/bash ./start-tp3.sh stop
+TimeoutStartSec=40min
+TimeoutStopSec=120s
+
+[Install]
+WantedBy=default.target
