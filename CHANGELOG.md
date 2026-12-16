@@ -10,6 +10,7 @@
 - `zig/patches-upstream/0076` (fixes #169 — prompt cache skipped for requests with images):
   - Patch `0074` disabled session lookup and snapshot whenever `imgs.len > 0`, forcing full re-prefill from token 0 on every turn after an image entered a conversation.
   - Now resumes and saves the pure-text prefix strictly before the first image (`text_end`), preserving exact prefix reuse without ever caching image pseudo-IDs.
+- `zig/patches-upstream/0082` limits the row and decode host program caches on each rank. Forward optional `PROGRAMS_MAX` to both ranks (`0` keeps all programs).
 - Script, config, and tooling fixes (#160, #161, #162, #164, #166, #167, #172):
   - Auto-disable `DRAFT_CHAIN` / `DRAFT_CHAIN_CUDA` when `PARALLEL=1` so single-slot launches don't fail AOT with `ChainWithoutSlotDrafts` (#162); forward optional `GRAPH_FLOOR_GIB` / `GRAPHS_MAX` in `scripts/config.sh` (#158).
   - Add configurable `VISION_WAIT` (default `300s`), allow `max` in `REASONING_EFFORT`, and replace remaining hardcoded `DeepSeek-V4.1-Flash-1017` strings with `SERVED_NAME` / `DeepSeek-V4.1-Flash-1214` (#166).
