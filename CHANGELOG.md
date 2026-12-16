@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-17
+
+- **Raise default vision request limits (`VISION_MAX_IMAGES=100`, `VISION_MAX_ROWS=64000`):** `scripts/config.sh`, `scripts/local.sh.example`, and `README.md` now default to the engine's maximum of 100 images/frames and 64K visual tokens per request (patch `0074` accepts `1..100` images and `1024..110000` rows). Previously 50 images / 40K rows, which rejected a long screenshot conversation with `a request may hold at most 50 images (--vision-max-images); it has 51`. Verified live on 2× DGX Spark: a 51-image request succeeds (`prompt_tokens 9470`) with sidecar reporting `up to 100 images/frames, 64000 max visual tokens`.
+
 ## 2026-12-16 (v1.4.1)
 
 - **Multi-stream CUDA data races (`0079`, #217, fixes #216, #173, #210):** Awaits deferred mHC coefficients before `ced_stash` in `Seg.encoderEnd` (`TensorFold#9460`) and gives `0005` `PlainBlas` per-stream cuBLASLt workspaces instead of sharing one 8 MiB workspace across `b.stream` and `main`, fixing `<｜begin▁of▁sentence｜>` token-0 loops, cache poisoning, and cluster hangs under concurrent load.
