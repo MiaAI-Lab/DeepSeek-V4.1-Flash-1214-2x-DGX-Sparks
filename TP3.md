@@ -76,3 +76,9 @@ tras parar otro modelo → reiniciar 557e. Tomar turno en `~/raidflash/canal/tur
   shared mem del GB10 (sm_121, 101376 B); reparto 24/24/16 (spark-02 ocioso ~1/3); API sin key (poner una
   rompe a los clientes LAN sin key); visión apagada; spark-02 driver 580 (decisión: no actualizar);
   `COMM_BACKEND=roce` sin medir en TP3.
+
+## 2026-12-16 09:50: PARALLEL=6 + SESSION_SLOTS=1 (nuevo default)
+Pedido del usuario (3 chats de Hermes hacían cola en 1 slot). Motor: "slots: 6 live, sessions on (every slot)",
+cargó en 330 s, ~79 GB activos en rank 0. `test_session_slots.py ... 8` (8 conversaciones > 6 slots, fuerza
+store/restore): 32/32 PASS, sin cruces de código entre conversaciones, turnos >1 con cached ~22,4k de 22,5k
+y 0,3–2 s. Logs /home/admin/tp3-dsv41/logs/p6-20261216-0944.
