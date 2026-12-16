@@ -114,9 +114,9 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `CONTEXT` | `1048576` | Max context window per stream (**native 1M**) |
 | `POOL_TOKENS` | `1572864` | **Total shared FP8 MLA KV pool (1.5M tokens**, `1,790 B/token`, `2.62 GiB/rank`, `KV_SPLIT=0`) |
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
+| `PREFILL_PIECES` | `0` | Set to `1` on a text-only pair to split long prompts between decode rounds. Requires `VISION=0`, `IMAGES_MODE=0` and `OWN_PREFILL=1`. Leave off with images or video. |
 | `SESSIONS`, `SESSION_SLOTS` | `1`, `1` | Prefix KV caching across all `PARALLEL` live slots (`TF_DSV41_SESSION_SLOTS=1`, `256 MiB` RAM + `64 GiB` NVMe `/sessions`) |
 | `VISION`, `VISION_ON_WORKER`, `VISION_MAX_IMAGES` | `1`, `0`, `50` | GPU vision/video sidecar (`dsv41-vision`, up to 50 images/video frames, 40K visual tokens; set `VISION_ON_WORKER=1` to run on the worker over CX7 and balance head/worker RAM) |
-| `PREFILL_PIECES` | `0` | Set to `1` on a text-only pair to split long prompts between decode rounds. Requires `VISION=0`, `IMAGES_MODE=0` and `OWN_PREFILL=1`. Leave off with images or video. |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
