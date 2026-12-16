@@ -1,0 +1,66 @@
+diff --git a/zig/src/families/deepseek_v41/block_admission.zig b/zig/src/families/deepseek_v41/block_admission.zig
+index b10057421..21a602220 100644
+--- a/zig/src/families/deepseek_v41/block_admission.zig
++++ b/zig/src/families/deepseek_v41/block_admission.zig
+@@ -2,13 +2,31 @@
+ const std = @import("std");
+ const Config = @import("config.zig").Config;
+ 
+-/// Serving needs the even split: three ranks plan and write rank files, but have no exchanges yet.
++/// Serving takes the even split, or three ranks by whole output groups (plan.zig and block.zig's rule:
++/// 64 heads in 8 groups -> 24/24/16; every exchange is a full-width all-gather, equal on every rank).
+ pub fn serving(c: *const Config, world: u32) !void {
+-    if (world == 0 or c.heads % world != 0 or c.o_groups % world != 0) return error.BadWorld;
++    if (world == 0) return error.BadWorld;
++    if (world == 3) {
++        for (0..3) |r| _ = @import("partition.zig").outputGroups(c.o_groups, r, world) catch return error.BadWorld;
++        return;
++    }
++    if (c.heads % world != 0 or c.o_groups % world != 0) return error.BadWorld;
+ }
+ 
+ pub fn nativePrefill(c: *const Config, world: u32) !void {
+-    if (world == 0 or c.heads % world != 0) return error.BadWorld;
++    if (world == 0) return error.BadWorld;
++    if (world == 3) {
++        // uneven shares (24 / 16 heads) run the padded 32-head core (block_prefill_attn.zig, pf_heads):
++        // each rank's heads must fit the core and its groups must tile it whole
++        const part = @import("partition.zig");
++        for (0..3) |r| {
++            const h = (part.outputShare(c.heads, c.o_groups, r, world) catch return error.BadWorld).len;
++            const g = (part.outputGroups(c.o_groups, r, world) catch return error.BadWorld).len;
++            if (h > 32 or h % g != 0 or 32 % (h / g) != 0) return error.UnsupportedPrefillHeads;
++        }
++        return;
++    }
++    if (c.heads % world != 0) return error.BadWorld;
+     const tile: u32 = @intCast(@import("block_prefill.zig").bmq);
+     if (c.heads / world != 16 and (c.heads / world) % tile != 0) return error.UnsupportedPrefillHeads;
+ }
+diff --git a/zig/src/families/deepseek_v41/world3_test.zig b/zig/src/families/deepseek_v41/world3_test.zig
+index 68155d0ae..e59d3fd99 100644
+--- a/zig/src/families/deepseek_v41/world3_test.zig
++++ b/zig/src/families/deepseek_v41/world3_test.zig
+@@ -207,7 +207,7 @@ test "world three: the default configuration plans every rank, each with its own
+     }
+ }
+ 
+-test "world three: other uneven worlds and every serving path are still refused" {
++test "world three: other uneven worlds are refused; three ranks serve by whole output groups" {
+     const a = testing.allocator;
+     const c: Config = .{};
+     var pack = try defaultPack(a, &c);
+@@ -216,9 +216,10 @@ test "world three: other uneven worlds and every serving path are still refused"
+     try testing.expectError(error.BadWorld, plan.build(a, &c, &pack, .{ .rank = 3, .world = 3 }));
+     const two_groups = config.tiny();
+     try testing.expectError(error.BadWorld, plan.build(a, &two_groups, &pack, .{ .rank = 0, .world = 3 }));
+-    for ([_]u32{ 1, 2, 4 }) |world| try admission.serving(&c, world);
+-    try testing.expectError(error.BadWorld, admission.serving(&c, 3));
+-    try testing.expectError(error.BadWorld, admission.nativePrefill(&c, 3));
++    for ([_]u32{ 1, 2, 3, 4 }) |world| try admission.serving(&c, world);
++    try admission.nativePrefill(&c, 3);
++    try testing.expectError(error.BadWorld, admission.serving(&c, 5));
++    try testing.expectError(error.BadWorld, admission.serving(&two_groups, 3));
+     var arena = std.heap.ArenaAllocator.init(a);
+     defer arena.deinit();
+     const b = arena.allocator();

@@ -79,7 +79,7 @@ dsv41_engine_env AOT_ENV
 ENV_FLAGS=()
 for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
 
-for r in 0 1; do
+for r in $(seq 0 $((TP - 1))); do
   log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
   docker run --rm --network none --user "$(id -u):$(id -g)" \
     "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
