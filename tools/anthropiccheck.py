@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import API_URL, MODEL, open_url  # noqa: E402
+from client import API_URL, MODEL, _api_key, open_url  # noqa: E402
 
 MESSAGES = API_URL + "/v1/messages"
 COUNT = MESSAGES + "/count_tokens"
@@ -120,6 +120,9 @@ def main() -> None:
     for k, v in HEADERS.items():
         conn.putheader(k, v)
     conn.putheader("Transfer-Encoding", "chunked")
+    key = _api_key()
+    if key:
+        conn.putheader("Authorization", f"Bearer {key}")
     conn.endheaders()
     conn.send(f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n")
     resp = conn.getresponse()
