@@ -1,0 +1,84 @@
+# Single-stream (C=1) 100% lossless low-latency + 4K prefill profile for 2x NVIDIA DGX Spark (GB10).
+# Copy to scripts/local.sh (gitignored), fill in WORKER / FABRIC_PEER / MODEL_DIR, and run ./scripts/prepare.sh
+# once (compiles 9 4096-row Triton AOT cubins for PF_4K=1). scripts/config.sh loads scripts/local.sh first.
+WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-copy-id user@192.0.2.2)
+# FABRIC_PEER=192.0.2.12       # Worker's ConnectX-7 IPv4 address (when WORKER is reached over another network)
+
+# Checkpoint variant: 0 = stock 1214 EXL3 (default), 1 = DERISKED EXL3 (Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw).
+# DERISKED=0
+# Local EXL3 (mul1) checkpoint path on this Spark (auto-selected from DERISKED; synced to WORKER_MODEL_DIR by prepare.sh).
+# MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+# WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+
+# Context & KV pool (1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
+# Leaves ~5.0-7.2 GiB head / ~5.9 GiB worker MemAvailable on 121 GiB symmetric Sparks (if `free -h` shows 119 GiB total,
+# check `/sys/kernel/kexec_crash_size` / `/etc/default/grub.d/kdump-tools.cfg` for a 2048M `crashkernel` reservation).
+# CONTEXT=1048576
+POOL_TOKENS=1572864
+# FLOOR_GIB=3.5
+# FLOOR_HARD_GIB=2.0
+# SERVE_DIP_GIB=2.0
+# MEMGUARD_GIB=2.0
+
+# --- Single-stream (C=1) 100% lossless tuning ---
+# Keep PARALLEL=2 (do NOT set PARALLEL=1: TensorFold disables slot_drafts / MARKOV_FP8 when slots == 1).
+PARALLEL=2
+
+# Session RAM budget (512 MiB keeps ~5.5-6.5 GiB MemAvailable on head vs ~3.8 GiB at 1024 MiB).
+SESSION_RAM_MIB=512
+# SESSION_MARKS=1              # 0090 opt-in (default 0): extra system-prefix & long-prompt rewind snapshots
+
+# Keep EMC=0 (EMC=1 disables MARKOV_FULL/MARKOV_FP8 and regresses C=1 decode by -9% to -15%).
+EMC=0
+
+# Keep EXPERT_TOPP=0.85 for full quality (0.80 degraded instruction adherence and was slower on T=1.0 prose).
+EXPERT_TOPP=0.85
+
+# Enable patch 0059 fused deferred proj_coef on 2..5-row C=1 verify passes (-1.4 ms on verify 2..4).
+MHC_PROJ_MIN_ROWS=2
+
+# Disable W=3 narrow throttle so C=1 uses full W=5 graphed FP8 Markov drafting (+13% code-new, +2.3 tok/s prose).
+DSPARK_NARROW=0
+DSPARK_FORCE_W=5
+
+# Pin RoCE busy-spin proxy to a GB10 Cortex-X925 P-core (3.9 GHz, CPUs 5-9 & 15-19; TF_TP_PLAN_PIN=auto uses CPU 19).
+# CPUs 0-4 and 10-14 are 2.8 GHz Cortex-A725 E-cores.
+ROCE_CPU=18
+
+# Deferred R=1 / DSpark mHC coefficient launches + Blackwell DSMEM cluster split-K reduction (M=1..32).
+COEF_LATE=1
+LIN2_CLUSTER=1
+
+# Hybrid Spark 32-row copy-drafting + Cohere logistic prior + Contains tail (+4-16% math reasoning, +5% codegen).
+# Keep default 32 rows (64 regressed history_edit from 185 to 181 tok/s).
+HYBRID_SPARK=1
+
+# Trigger suffix lookup copy-drafting from 3-token matches (+3% OpenAI prediction edit & greedy prose).
+LOOKUP_MIN=3
+
+# RoCE 8-block allreduce + skip L2 prefetching indexer weights on O-proj (+2.5% prose T=0/T=1).
+ROCE_BLOCKS=8
+L2PF_O_NO_IX=1
+
+# Blackwell sm_121 Programmatic Dependent Launch on dense GEMMs (+5 tok/s prediction edit, +2 tok/s codegen).
+DENSE_PDL=1
+
+# 4096-row prefill tiles + shared workspace + 128-member x3gm GU2 gate/up tiles:
+# Lifts 50.5K cold prefill from 2,858 -> 3,182 tok/s (+11.3%) and 103K cold prefill to 3,039 tok/s (3/3 needles).
+# NOTE: PREFILL_PIECES=0 feeds full prompts into PF_4K for maximum C=1 prefill throughput.
+# For multi-user (C>=2) setups prioritizing concurrent decode interactivity, keep PREFILL_PIECES=1 and comment out PF_4K/GM_GU2.
+PF_4K=1
+PF_WS_SHARE=1
+GM_GU2=1
+PREFILL_PIECES=0
+
+# Vision & video sidecar (set VISION_ON_WORKER=1 if the head Spark is tighter on RAM).
+# VISION=1
+# VISION_ON_WORKER=0
+# VISION_MAX_IMAGES=50
+# VISION_MAX_ROWS=40000
+
+# Optional: spark-attic GB10 display carveout (defaults to auto on v1.4+).
+# SPARK_ATTIC=auto
+# SPARK_ATTIC_MIB=auto
+# SPARK_ATTIC_MAX_MIB=2044

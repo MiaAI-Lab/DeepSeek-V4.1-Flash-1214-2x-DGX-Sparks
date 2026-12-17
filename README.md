@@ -126,6 +126,15 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `SPARK_ATTIC`, `SPARK_ATTIC_MIB` | `auto`, `auto` | Optional [spark-attic](https://github.com/bertholomus/spark-attic) GB10 display carveout (`auto` borrows unused display memory per rank whenever `atticd` is ready; `1` requires it on both ranks; `0` disables it) |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 
+### Single-Stream (`C=1`) Low-Latency Profile
+
+If your pair primarily serves a single interactive chat or coding agent stream (`C=1`), see [`scripts/local.sh.c1-example`](scripts/local.sh.c1-example) for a verified 100% lossless preset (`EXPERT_TOPP=0.85`):
+
+- Uses `PARALLEL=2` (avoid `PARALLEL=1`, which disables `slot_drafts` / `MARKOV_FP8`), `HYBRID_SPARK=1`, `LOOKUP_MIN=3`, `DSPARK_NARROW=0`, `DSPARK_FORCE_W=5`, `MHC_PROJ_MIN_ROWS=2`, `ROCE_BLOCKS=8`, `L2PF_O_NO_IX=1`, `COEF_LATE=1`, `LIN2_CLUSTER=1`, and `DENSE_PDL=1`.
+- Pins `ROCE_CPU=18` onto a `3.9 GHz` GB10 Cortex-X925 P-core (CPUs `5–9` and `15–19`; `TF_TP_PLAN_PIN=auto` takes CPU `19`, while CPUs `0–4` and `10–14` are `2.8 GHz` Cortex-A725 E-cores).
+- Enables 4K prefill (`PF_4K=1`, `PF_WS_SHARE=1`, `GM_GU2=1`, `PREFILL_PIECES=0`) on the `1.5M` KV pool (re-run `./scripts/prepare.sh` once to compile the 9 `4096`-row Triton cubins; omit `PREFILL_PIECES=0`/`PF_4K` for multi-user `C>=2` interactivity).
+- Measured on 2× DGX Spark (`v1.4.2 + patch 0094`, driver `595.112.07`, `1.5M` pool, `VISION=1`, full quality gate PASS including `5/5` math, executable Python, parallel tool calls, and `103K` 3-needle): **`3,010–3,182 tok/s`** on `50.5K` cold prefill (`15.83–16.78 s`, `+11.3%` vs stock `v1.4.1`; **`0.346 s`** warm hit), **`3,039 tok/s`** on `103K` cold prefill (`33.91 s`, `3/3` needles; `0.495 s` warm hit), **`71.6 tok/s`** greedy prose (`T=0`), **`82.4 tok/s`** sampled prose (`T=1`), **`120.5 tok/s`** fresh code, **`124.6 tok/s`** executable Python codegen, **`130.1 tok/s`** parallel tool calling, **`189.6 tok/s`** history code edit, and **`216.8 tok/s`** OpenAI `prediction` copy-edit (`121 GiB` symmetric unified RAM, `5.0–7.2 GiB` head / `5.9 GiB` worker `MemAvailable` at `36 KiB` swap).
+
 ## Anthropic Messages API
 
 `POST /v1/messages` accepts Anthropic Messages requests (streamed or not) alongside the OpenAI chat route. Send the key in `x-api-key` or `Authorization: Bearer`.
