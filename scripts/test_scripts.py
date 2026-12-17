@@ -352,6 +352,24 @@ detect_links() {
         self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
         self.assertIn("is now LIVE", out)
 
+    def test_oldest_share_reaches_both_ranks(self):
+        code, out = self.run_script(["start.sh", "restart"], {
+            "PREPARE": "0", "PARALLEL": "6", "PREFILL_OLDEST_PCT": "25",
+        })
+        self.assertEqual(code, 0, out)
+        commands = [s.split() for s in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in s]
+        self.assertEqual([cmd[0] for cmd in commands], ["w1", "head"])
+        for cmd in commands:
+            self.assertEqual(cmd.count("TF_DSV41_PREFILL_OLDEST_PCT=25"), 1)
+
+    def test_bad_share_cannot_start_a_rank(self):
+        for bad in ("101", "-1", "25.5", "1x"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "PREFILL_OLDEST_PCT": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_OLDEST_PCT", out)
+                self.assertFalse(self.launched(), out)
+
     def test_context_and_pool_are_independent(self):
         code, out = self.run_script(["start.sh", "restart"], {
             "PREPARE": "0", "CONTEXT": "400000", "POOL_TOKENS": "1048576", "PARALLEL": "6",
@@ -404,6 +422,21 @@ detect_links() {
         code, out = self.run_script(["start.sh"])
         self.assertEqual(code, 0, out)
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
+
+
+class OldestPrefill(ScriptTest):
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_OLDEST_PCT": ""}, []),
+            ({"PREFILL_OLDEST_PCT": "0"}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100"}, ["TF_DSV41_PREFILL_OLDEST_PCT=100"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100", "PREFILL_OLDEST_PCT": "25"}, ["TF_DSV41_PREFILL_OLDEST_PCT=25"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([s for s in out.splitlines() if s.startswith("TF_DSV41_PREFILL_OLDEST_PCT=")], want)
 
 
 class ProgramLimit(ScriptTest):
