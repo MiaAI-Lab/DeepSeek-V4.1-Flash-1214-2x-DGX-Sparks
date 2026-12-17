@@ -1,0 +1,89 @@
+From 87adf30890cd2b2ff605775e46528d131f8eff62 Mon Sep 17 00:00:00 2001
+From: Maciej Kowalik <33423060+koniaik@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:35:13 +0100
+Subject: [PATCH] dsv41: 0107 raise CUDA index top-k MAXEPT 31 -> 46 (188,416
+ keys)
+
+Extend the CUDA index top-k selection past 126,976 keys: at 128K context the ratio-1 source layer 20 fell back to Triton _dtopk_b (one program a row). MAXEPT 46 uses 94,208 B dynamic shared memory (plus ~3,224 B static <= 101,376 B sm_121 limit) and covers 8 x 512 x 46 = 188,416 keys; at 265K context the ratio-2 sources (2/8/14) stay in CUDA too. Selection semantics unchanged (same radix select).
+
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+index f633f78e..a6d6a1a0 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+@@ -16,7 +16,7 @@
+ namespace dsv41_topk {
+ namespace cg = cooperative_groups;
+ 
+-constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 31;
++constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 46;  // 188,416 keys at MAXCL; dynamic 94,208 B + static ~3,224 B <= 101,376 B
+ constexpr unsigned FULL = 0xffffffffu;
+ 
+ struct Job {
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 217d3638..4d3b83e7 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -8,8 +8,8 @@ const Arg = calls.Arg;
+ const Emitter = block.Emitter;
+ const Norm = block.Emitter.Norm;
+ 
+-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
+-const topk_max_ept: i64 = 31;
++/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 46 entries (188,416 keys) a selection runs the Triton dtopk instead.
++const topk_max_ept: i64 = 46;
+ 
+ /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
+ fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
+@@ -211,7 +211,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+     if (pl[1] > topk_max_ept) {
+-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
++        // past attn_cuda's plan limit (8 x 512 x 46 entries): Triton _dtopk with counts, then candidate blocks
+         if (reindex) return error.Unsupported;
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index dc9ec650..6edafc16 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -113,7 +113,7 @@ pub const attn = struct {
+ pub const topk = struct {
+     pub const NT = 512;
+     pub const MAXCL = 8;
+-    pub const MAXEPT = 31;
++    pub const MAXEPT = 46; // 8 x 512 x 46 = 188,416 keys (dynamic smem 94,208 B; total with static <= 101,376 B)
+ 
+     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
+     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index 62507687..0a47914d 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -273,7 +273,7 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
+ 
+ // -- 1M context, 4 slots, the served knobs ----
+ 
+-/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 31 dtopk runs instead.
++/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 46 dtopk runs instead.
+ fn pyEpt(nk: i64) i64 {
+     const cl = @max(1, @min(8, std.math.divCeil(i64, nk, 4096) catch unreachable));
+     var ept = @max(1, std.math.divCeil(i64, nk, cl * 512) catch unreachable);
+@@ -304,12 +304,12 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
+             if (cand) x.block_keys += nb;
+             x.counts += 1;
+             if (nb > 1) x.blocks += nb;
+-        } else if (pyEpt(nvis) <= 31) {
++        } else if (pyEpt(nvis) <= 46) {
+             x.topk += 1; // attn_cuda.select (select_blocks: both jobs in one launch)
+         } else {
+             x.dtopk += 1; // dtopk.select
+             if (cand) {
+-                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 31) x.topk += 1 else x.dtopk += 1;
++                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 46) x.topk += 1 else x.dtopk += 1;
+             }
+         }
+     }
+-- 
+2.51.0
+
