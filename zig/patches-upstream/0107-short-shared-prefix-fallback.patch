@@ -1,0 +1,46 @@
+diff --git a/zig/src/families/deepseek_v41/kv/marks.zig b/zig/src/families/deepseek_v41/kv/marks.zig
+--- a/zig/src/families/deepseek_v41/kv/marks.zig
++++ b/zig/src/families/deepseek_v41/kv/marks.zig
+@@ -58,3 +58,3 @@
+     const end: u64 = final orelse (@min(limit, n) / r.grid * r.grid);
+-    var cand: [3]?u64 = .{ null, null, null };
++    var cand: [4]?u64 = @splat(null);
+     const sys = systemLen(h);
+@@ -68,2 +68,13 @@
+         cand[1] = sys;
++        // Short user turns can put the end of a long system block too close
++        // to the final save. Try the deepest earlier shared prefix supplied
++        // by the server only after the usual marks, including rewind.
++        if (sys <= limit and sys / r.grid * r.grid > end -| r.gap) {
++            var earlier: u64 = 0;
++            for (h.shared) |x| {
++                const cut = @as(u64, x) / r.grid * r.grid;
++                if (cut <= end -| r.gap) earlier = @max(earlier, cut);
++            }
++            if (earlier > 0) cand[3] = earlier;
++        }
+     }
+@@ -163 +174,23 @@
+ }
++
++test "short turns keep a shared system prefix before the final save" {
++    var buf: [max_cuts]u64 = undefined;
++    // 3,260 system rows plus a short variable user turn. The server
++    // supplies system_len - 2048, system_len - 512, system_len.
++    const block: Hints = .{ .shared = &.{ 1212, 2748, 3260 } };
++    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{ 2736, 3456 }, plan(3465, 0, 3464, 3456, block, .{}, &buf));
++    // Keep the full system mark when it fits, including exact gap equality.
++    try t.expectEqualSlices(u64, &.{ 3248, 3760 }, plan(3762, 0, 3761, 3760, block, .{}, &buf));
++    // The former mark is not a new save when we already resumed there.
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 2736, 3420, 3408, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, block, .{ .max = 0 }, &buf));
++    // Respect an earlier image boundary and never invent a shared cut.
++    try t.expectEqualSlices(u64, &.{3200}, plan(3421, 0, 3200, 3200, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, .{ .shared = &.{3260} }, .{}, &buf));
++    const unordered: Hints = .{ .shared = &.{ 3260, 2748, 1212 } };
++    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, unordered, .{}, &buf));
++    // The default rewind mark must win a conflict with the fallback.
++    const long: Hints = .{ .shared = &.{ 1680, 3216, 3728 } };
++    try t.expectEqualSlices(u64, &.{ 3072, 4096 }, plan(4097, 0, 4096, 4096, long, .{}, &buf));
++}
