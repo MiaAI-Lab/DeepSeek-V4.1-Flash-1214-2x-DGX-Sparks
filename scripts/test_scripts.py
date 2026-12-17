@@ -406,6 +406,8 @@ detect_links() {
             ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_IDLE_UNLOAD_S": "-1"}, "VISION_IDLE_UNLOAD_S must be"),
+            ({"VISION": "1", "VISION_IDLE_UNLOAD_S": "60;rm"}, "VISION_IDLE_UNLOAD_S must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
             ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
@@ -503,10 +505,12 @@ detect_links() {
         code, out = self.run_script(["start.sh", "vision"], {
             "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
             "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+            "VISION_IDLE_UNLOAD_S": "600",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
         self.assertIn("cache_mib=256", out)
+        self.assertIn("idle_unload_s=600", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
