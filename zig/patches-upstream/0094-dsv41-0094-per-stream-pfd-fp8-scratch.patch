@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: npushkarev <50876734+npushkarev@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:41:50 +0300
+Subject: [PATCH] dsv41: 0094 per-stream pfd_fp8_scratch to fix PF_TBO
+ multi-stream race
+
+0026-pfdense-fp8-qmma-mul1.patch allocated a single global CUDA
+DeviceBuffer (pfd_fp8_scratch.buf) shared across all streams and freed
+it without stream synchronization when growing. Under TF_DSV41_PF_TBO=1
+(two-batch overlap), micro-batch A on the main stream and micro-batch B
+on the side stream concurrently invoke pfdGemmRotFp8 / pfdGemm and
+overwrite each other's FP8 activation/scale scratch mid-GEMM, corrupting
+long-context prefill KV caches (reproducible as token-0 loops at 50K).
+
+Keep an 8-slot per-stream scratch table keyed by stream handle (with
+explicit slot occupancy so the null default stream is distinct), sync
+the stream before freeing on growth, and context-sync before evicting if
+more than 8 distinct streams ever use FP8 pfdense. Adds a host unit test
+covering stream isolation and eviction.
+---
+ zig/src/families/deepseek_v41/kernels_ops.zig | 96 ++++++++++++++++---
+ 1 file changed, 84 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index f2550177e..f4fac6228 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -443,20 +443,58 @@ pub const Ops = struct {
+     }
+ 
+     const pfd_fp8_scratch = struct {
+-        var buf: ?cuda.DeviceBuffer = null;
+-        var cap: usize = 0;
++        const max_streams = 8;
+ 
+-        fn ensure(d: *const cuda.Driver, need: usize) !u64 {
+-            if (buf) |*b| {
+-                if (cap >= need) return b.ptr;
++        const Slot = struct {
++            used: bool = false,
++            handle: cuda.abi.Stream = null,
++            buf: ?cuda.DeviceBuffer = null,
++            cap: usize = 0,
++        };
++
++        const Selection = struct {
++            index: usize,
++            evicted: bool,
++        };
++
++        var slots: [max_streams]Slot = @splat(.{});
++        var evict_next: usize = 0;
++
++        fn selectSlot(table: []const Slot, evict_cursor: *usize, handle: cuda.abi.Stream) Selection {
++            std.debug.assert(table.len > 0);
++            var free_idx: ?usize = null;
++            for (table, 0..) |slot, i| {
++                if (slot.used) {
++                    if (slot.handle == handle) return .{ .index = i, .evicted = false };
++                } else if (free_idx == null) {
++                    free_idx = i;
++                }
++            }
++            if (free_idx) |i| return .{ .index = i, .evicted = false };
++            const idx = evict_cursor.* % table.len;
++            evict_cursor.* = (idx + 1) % table.len;
++            return .{ .index = idx, .evicted = true };
++        }
++
++        fn ensure(s: cuda.Stream, need: usize) !u64 {
++            const sel = selectSlot(&slots, &evict_next, s.handle);
++            const slot = &slots[sel.index];
++            if (sel.evicted) {
++                try s.d.synchronize();
++            }
++            slot.used = true;
++            slot.handle = s.handle;
++            if (slot.buf) |*b| {
++                if (slot.cap >= need) return b.ptr;
++                if (!sel.evicted) try s.synchronize();
+                 b.free();
+-                buf = null;
+-                cap = 0;
++                slot.buf = null;
++                slot.cap = 0;
+             }
+             const alloc_bytes = @max(need, 16 * 1024 * 1024);
+-            const b = try cuda.DeviceBuffer.alloc(d, alloc_bytes);
+-            buf = b;
+-            cap = alloc_bytes;
++            const b = try cuda.DeviceBuffer.alloc(s.d, alloc_bytes);
++            slot.buf = b;
++            slot.cap = alloc_bytes;
+             return b.ptr;
+         }
+ 
+@@ -477,7 +515,7 @@ pub const Ops = struct {
+             if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+-                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
++                const base = try pfd_fp8_scratch.ensure(o.s, x8_bytes + xsc_bytes);
+                 const x8_ptr = base;
+                 const xsc_ptr = base + x8_bytes;
+                 var qargs: cuda.Args = .{};
+@@ -513,7 +551,7 @@ pub const Ops = struct {
+             if (o.f.pfd_quant_e4m3) |qfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+-                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
++                const base = try pfd_fp8_scratch.ensure(o.s, x8_bytes + xsc_bytes);
+                 const x8_ptr = base;
+                 const xsc_ptr = base + x8_bytes;
+                 var qargs: cuda.Args = .{};
+@@ -762,3 +800,37 @@ test "mhc instances follow dispatch" {
+     try std.testing.expectError(error.Shape, mhc_pf.instance(p, 1, false, true));
+     try std.testing.expectEqual(@as(u32, 47872), mhc_pf.smem(false));
+ }
++
++test "pfd_fp8_scratch isolates streams and handles eviction" {
++    const S = Ops.pfd_fp8_scratch;
++    var table: [2]S.Slot = .{ .{}, .{} };
++    var cursor: usize = 0;
++
++    const s_main: cuda.abi.Stream = @ptrFromInt(0x1000);
++    const s_side: cuda.abi.Stream = @ptrFromInt(0x2000);
++
++    // Distinct streams (including default null stream) claim distinct slots without eviction.
++    const a0 = S.selectSlot(&table, &cursor, null);
++    try std.testing.expectEqual(@as(usize, 0), a0.index);
++    try std.testing.expect(!a0.evicted);
++    table[a0.index] = .{ .used = true, .handle = null };
++
++    const a1 = S.selectSlot(&table, &cursor, s_side);
++    try std.testing.expectEqual(@as(usize, 1), a1.index);
++    try std.testing.expect(!a1.evicted);
++    table[a1.index] = .{ .used = true, .handle = s_side };
++
++    // Repeat lookups reuse the stream's own slot without colliding.
++    try std.testing.expectEqual(@as(usize, 0), S.selectSlot(&table, &cursor, null).index);
++    try std.testing.expectEqual(@as(usize, 1), S.selectSlot(&table, &cursor, s_side).index);
++
++    // A third concurrent stream evicts round-robin and flags eviction so the caller syncs first.
++    const a2 = S.selectSlot(&table, &cursor, s_main);
++    try std.testing.expectEqual(@as(usize, 0), a2.index);
++    try std.testing.expect(a2.evicted);
++    table[a2.index] = .{ .used = true, .handle = s_main };
++
++    const a3 = S.selectSlot(&table, &cursor, null);
++    try std.testing.expectEqual(@as(usize, 1), a3.index);
++    try std.testing.expect(a3.evicted);
++}
+-- 
+2.54.0
+
