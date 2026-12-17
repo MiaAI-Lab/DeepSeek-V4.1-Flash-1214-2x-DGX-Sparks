@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: m4rcde <m4rcde@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:40:56 +0100
+Subject: [PATCH] dsv41: 0096 open the Engram table before checking it, so a
+ resumed chat can decode first
+
+The Engram table opens on the first window that asks for it (engramSource).
+A prompt window always asked first (armEngram), so stageEngram checks that
+the table is open before its own call to engramSource.
+
+That order fails when the first request after a start resumes a saved
+session that leaves exactly one prompt token: there is no prompt window,
+the first Engram window is a decode window, and stageEngram returns
+EngramNotOpen before anything opened the table. With two ranks the failure
+takes both down (tp fail-fast), and a client that sends the request again
+after the restart takes them down again.
+
+Ask for the source first, which opens the table, and check after that. The
+check still refuses to index rows when TF_DSV41_ENGRAM_DIR is set and the
+table did not open. Nothing else changes: no kernel, no setting, same bits.
+---
+ zig/src/families/deepseek_v41/batch_engram.zig | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/batch_engram.zig b/zig/src/families/deepseek_v41/batch_engram.zig
+index e185eaaa..d71c18bf 100644
+--- a/zig/src/families/deepseek_v41/batch_engram.zig
++++ b/zig/src/families/deepseek_v41/batch_engram.zig
+@@ -79,9 +79,10 @@ pub fn stageEngram(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, R: u32)
+     f.gated = false;
+     const h = f.engram orelse return;
+     if (b.stages.items.len == 0) return;
+-    // the table opens on the forward's first Engram window (a prompt always comes first); never index rows instead
+-    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR") != null and f.engram_rows == null) return error.EngramNotOpen;
++    // the table opens on the first Engram window: a prompt's, or this one when a saved chat resumed up to its last token
+     const src: ?eh.Source = try f.engramSource(h); // the gate's locked table while it lives
++    // never index rows instead of a table that did not open
++    if (@import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR") != null and f.engram_rows == null) return error.EngramNotOpen;
+     const n = rowtab.totalRows(mix);
+     const dim: usize = f.cfg.engram_head_dim;
+     // TF_DSV41_ENGRAM_GATE: the round to the gate's worker; the window's engram_rows steps launch the gate kernel
+-- 
+2.53.0
+
