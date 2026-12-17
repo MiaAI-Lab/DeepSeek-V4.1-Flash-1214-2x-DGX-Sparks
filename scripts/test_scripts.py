@@ -352,6 +352,16 @@ detect_links() {
         self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
         self.assertIn("is now LIVE", out)
 
+    def test_lookup_rows_reach_both_ranks(self):
+        code, out = self.run_script(["start.sh", "restart"], {
+            "PREPARE": "0", "PARALLEL": "6", "LOOKUP_MAX_ROWS": "2",
+        })
+        self.assertEqual(code, 0, out)
+        commands = [s.split() for s in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in s]
+        self.assertEqual([cmd[0] for cmd in commands], ["w1", "head"])
+        for cmd in commands:
+            self.assertEqual(cmd.count("TF_DSV41_MAX_ROWS=2"), 1)
+
     def test_context_and_pool_are_independent(self):
         code, out = self.run_script(["start.sh", "restart"], {
             "PREPARE": "0", "CONTEXT": "400000", "POOL_TOKENS": "1048576", "PARALLEL": "6",
@@ -404,6 +414,20 @@ detect_links() {
         code, out = self.run_script(["start.sh"])
         self.assertEqual(code, 0, out)
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
+
+
+class LookupRows(ScriptTest):
+    def test_optional_limit_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"LOOKUP_MAX_ROWS": ""}, []),
+            ({"TF_DSV41_MAX_ROWS": "16"}, ["TF_DSV41_MAX_ROWS=16"]),
+            ({"TF_DSV41_MAX_ROWS": "16", "LOOKUP_MAX_ROWS": "3"}, ["TF_DSV41_MAX_ROWS=3"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([s for s in out.splitlines() if s.startswith("TF_DSV41_MAX_ROWS=")], want)
 
 
 class ProgramLimit(ScriptTest):

@@ -435,6 +435,7 @@ dsv41_engine_env() {
   [[ -z "$EXACT_MC" ]] || _out+=("TF_DSV41_EXACT_MC=$EXACT_MC")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
+  [[ -z "${LOOKUP_MAX_ROWS:-${TF_DSV41_MAX_ROWS:-}}" ]] || _out+=("TF_DSV41_MAX_ROWS=${LOOKUP_MAX_ROWS:-$TF_DSV41_MAX_ROWS}")
   [[ -z "${DRAFT_SKIP:-}" ]] || _out+=("TF_DSV41_DRAFT_SKIP=$DRAFT_SKIP")
   [[ -z "${CODE_ACCEPT:-}" ]] || _out+=("TF_DSV41_CODE_ACCEPT=$CODE_ACCEPT")
   [[ -z "${TF_DSV41_PROFILE:-}" ]] || _out+=("TF_DSV41_PROFILE=$TF_DSV41_PROFILE")

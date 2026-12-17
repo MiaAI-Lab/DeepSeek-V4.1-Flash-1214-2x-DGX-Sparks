@@ -119,6 +119,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
+| `LOOKUP_MAX_ROWS` | unset (engine uses `16`) | Optional per-stream lookup and copy window, including the current token (`2`–`16`). Overrides `TF_DSV41_MAX_ROWS`. Smaller windows can slow long copies. DSpark draft depth, image limits and parallel slots stay independent. |
 | `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning |
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` prefill |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
