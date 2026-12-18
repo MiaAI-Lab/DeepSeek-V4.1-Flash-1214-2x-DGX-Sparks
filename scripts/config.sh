@@ -226,6 +226,7 @@ VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-0}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+VISION_PREPARED_CACHE_MIB="${VISION_PREPARED_CACHE_MIB:-0}"   # rank 0's prepared-image cache (0111); 0: off
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 # spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.

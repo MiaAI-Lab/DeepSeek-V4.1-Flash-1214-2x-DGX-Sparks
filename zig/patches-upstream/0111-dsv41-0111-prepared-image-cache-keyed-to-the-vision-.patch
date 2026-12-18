@@ -1,0 +1,534 @@
+From 0aacf95992cd45638e2b4c248001ed98f79ffa99 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Thu, 17 Dec 2026 16:43:01 -0800
+Subject: [PATCH] dsv41: 0111 prepared-image cache keyed to the vision
+ sidecar's identity
+
+Repeated images in multi-turn chats go to the vision sidecar on every
+request. Use the server's prepared-image LRU for the DSV4.1 sidecar, keyed
+on an identity the sidecar reports itself, so an image already prepared
+skips the encoder call.
+
+- api.Vision gains an optional identity() callback. The DSV4.1 sidecar
+  client sends {"identity": true} as its own operation (2 s deadline; a
+  failure leaves the health probe alone) and accepts 16-128 lowercase hex
+  digits; a sidecar that predates it answers an error.
+- Cache.prepare asks the encoder who it is before each lookup. Entries are
+  keyed on (identity, model folder, bytes, token cap). A different identity
+  (a sidecar restart, a weight reload) drops every entry; an image prepared
+  by an encoder replaced while it ran is not kept. When the identity call
+  fails, the request is prepared without the cache. In-process encoders,
+  which have no identity callback, key on the model folder as before.
+- TENSORFOLD_VISION_PREPARED_CACHE_MIB sets the budget for DSV4.1 (0 to
+  4096; above 0 needs TF_DSV41_VISION_ADDR). Unset, --vision-image-cache-mib
+  applies, which is off by default. Confidential mode keeps it off.
+- /metrics: tensorfold:vision_cache_{hits,misses,evictions,bypasses,failures,
+  invalidations,identity_failures,prepare_ns,hit_ns}_total, and
+  vision_cache_bytes, vision_cache_budget_bytes, vision_cache_entries.
+
+Tests: test-vision-prepared-cache-host (hit and miss per model and cap,
+bounded eviction, invalidation across encoder restarts, a stale keep,
+identity failure bypass, metrics) and test-dsv41-vision-identity-host
+(identity reply parsing).
+---
+ zig/build/dsv41_draft.zig                     |   2 +
+ zig/build/server_seed_host.zig                |   1 +
+ zig/src/core/engine_vision.zig                |   4 +
+ .../families/deepseek_v41/serve_engine.zig    |   1 +
+ .../families/deepseek_v41/vision_sidecar.zig  |  49 +++-
+ zig/src/server/cli.zig                        |   2 +-
+ zig/src/server/image_cache.zig                | 211 ++++++++++++++++--
+ zig/src/server/serve.zig                      |  13 +-
+ zig/src/server/status_routes.zig              |   1 +
+ 9 files changed, 266 insertions(+), 18 deletions(-)
+
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index ac33389a..7d842801 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -24,6 +24,8 @@ pub fn steps(b: *std.Build) void {
+     b.step("test-draft-dsv41-host", "DeepSeek draft source and host capability metadata without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source, .filters = &.{ "draft sources:", "host info:" } })).step);
+     const verdicts = @import("dsv41_cuda.zig").module(b, b.graph.host, "sched_verdict_test.zig", false);
+     b.step("test-dsv41-wait-reasons-host", "DeepSeek planner verdicts reach the load ledger as their wait reasons, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = verdicts })).step);
++    const sidecar = @import("dsv41_cuda.zig").module(b, b.graph.host, "vision_sidecar.zig", false);
++    b.step("test-dsv41-vision-identity-host", "The vision sidecar's identity reply, without a sidecar").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = sidecar, .filters = &.{"vision sidecar identity:"} })).step);
+     inline for (.{ false, true }) |cross| {
+         const target = if (cross) b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu }) else b.graph.host;
+         const root = @import("dsv41_cuda.zig").moduleAt(b, target, if (cross) .Debug else .ReleaseSafe, "device_host_test.zig", cross);
+diff --git a/zig/build/server_seed_host.zig b/zig/build/server_seed_host.zig
+index 3fbaf7ff..3bf27faa 100644
+--- a/zig/build/server_seed_host.zig
++++ b/zig/build/server_seed_host.zig
+@@ -4,5 +4,6 @@ const std = @import("std");
+ pub fn steps(b: *std.Build, server_tests: *std.Build.Module) void {
+     b.step("test-done-times-host", "Request-local done line times and lane admission on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"done times:"} })).step);
+     b.step("test-request-seeds-host", "Fresh and explicit request seeds and completion logs without shaders").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"request seed:"} })).step);
++    b.step("test-vision-prepared-cache-host", "Prepared-image cache: hits, misses, budget, encoder identity and metrics").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"prepared-image cache:"} })).step);
+     b.step("test-slide-ask-host", "Lesson wordings seeded from the lesson; --prompt-seed still wins").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"slide ask:"} })).step);
+ }
+diff --git a/zig/src/core/engine_vision.zig b/zig/src/core/engine_vision.zig
+index 3d3fd701..2b2cfc16 100644
+--- a/zig/src/core/engine_vision.zig
++++ b/zig/src/core/engine_vision.zig
+@@ -34,6 +34,10 @@ pub const Vision = struct {
+     /// Optional out-of-process encoder. Health can call the probe without borrowing a live engine.
+     sidecar_ready: ?*const fn () bool = null,
+     decode_videos: ?*const fn (ctx: *anyopaque, a: Allocator, request: []const u8, clips: u32) anyerror![]const u8 = null,
++    /// The out-of-process encoder's identity now, allocated in ``a``: it changes whenever the same bytes could
++    /// prepare differently (each sidecar start, a weight reload). A server's prepared-image cache keys on it, and
++    /// bypasses itself when the call fails; null for an encoder inside this process, which cannot change under it.
++    identity: ?*const fn (ctx: *anyopaque, a: Allocator) anyerror![]const u8 = null,
+     /// The token the chat template writes once per image, expanded to the image's tokens.
+     image_token: u32,
+     /// The tokens the template wraps an image in (the image token among them): text that spells one stays text.
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..ec351ada 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -179,6 +179,7 @@ pub const Served = struct {
+                     .prepare = vs_mod.Sidecar.prepare,
+                     .sidecar_ready = vs_mod.Sidecar.ready,
+                     .decode_videos = vs_mod.Sidecar.decodeVideos,
++                    .identity = vs_mod.Sidecar.identity,
+                     .image_token = 129264,
+                     .image_tokens = max_imgs * 1024,
+                     .max_images = max_imgs,
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index 883e294b..a22e7857 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -51,6 +51,28 @@ pub const Sidecar = struct {
+         return up;
+     }
+ 
++    /// `api.Vision.identity` callback: the sidecar's `{"identity": true}` answer, a token that changes with each
++    /// start and weight load of `vision_encoder.py`. A sidecar that predates it answers an error: no identity.
++    pub fn identity(ctx: *anyopaque, a: Allocator) anyerror![]const u8 {
++        const self: *const Sidecar = @ptrCast(@alignCast(ctx));
++        const reply = try self.exchange(a, "{\"identity\":true}", .identity);
++        return parseIdentity(a, reply.hdr);
++    }
++
++    /// The token of an identity reply `{"ok": true, "identity": "<hex>"}`: 16 to 128 lowercase hex digits.
++    pub fn parseIdentity(a: Allocator, hdr: []const u8) ![]const u8 {
++        const v = switch (try json.parseText(a, hdr)) {
++            .ok => |v| v,
++            .err => return error.VisionProtocol,
++        };
++        const ok = v.get("ok") orelse return error.VisionProtocol;
++        if (ok != .bool or !ok.bool) return error.VisionFailed;
++        const id = v.get("identity") orelse return error.VisionProtocol;
++        if (id != .string or id.string.len < 16 or id.string.len > 128) return error.VisionProtocol;
++        for (id.string) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return error.VisionProtocol;
++        return id.string;
++    }
++
+     fn ping(self: *const Sidecar) !bool {
+         var buf: [256]u8 = undefined;
+         var fba = std.heap.FixedBufferAllocator.init(&buf);
+@@ -60,6 +82,7 @@ pub const Sidecar = struct {
+ 
+     const probe_timeout_ms = 250;
+     const media_connect_timeout_ms = 2_000;
++    const identity_timeout_ms: u64 = 2_000;
+ 
+     fn connect(self: *const Sidecar, timeout_ms: c_int) !std.c.fd_t {
+         const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+@@ -126,12 +149,14 @@ pub const Sidecar = struct {
+         }
+     }
+ 
+-    const Op = union(enum) { ping, images, videos: u32 };
++    /// identity: asked before every prepared-image cache lookup, so it has its own deadline (a busy sidecar may take
++    /// longer than the health probe's) and its failures leave the health probe's verdict alone.
++    const Op = union(enum) { ping, identity, images, videos: u32 };
+     const Reply = struct { hdr: []u8, blob: []u8 };
+ 
+     fn exchange(self: *const Sidecar, a: Allocator, req_json: []const u8, op: Op) !Reply {
+         return self.exchangeOnce(a, req_json, op) catch |err| {
+-            if (err == error.VisionConnect or err == error.VisionIo) remember(false);
++            if (op != .identity and (err == error.VisionConnect or err == error.VisionIo)) remember(false);
+             return err;
+         };
+     }
+@@ -141,6 +166,8 @@ pub const Sidecar = struct {
+         // resending a request after writing bytes could make the sidecar encode it twice.
+         const fd = if (op == .ping)
+             try self.connect(probe_timeout_ms)
++        else if (op == .identity)
++            try self.connect(media_connect_timeout_ms)
+         else
+             self.connect(media_connect_timeout_ms) catch blk: {
+                 _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+@@ -151,6 +178,7 @@ pub const Sidecar = struct {
+         std.mem.writeInt(u32, &len_buf, @intCast(req_json.len), .little);
+         const until = nowMs() +| switch (op) {
+             .ping => @as(u64, probe_timeout_ms),
++            .identity => identity_timeout_ms,
+             .images => 90_000,
+             .videos => |clips| 90_000 * @as(u64, clips),
+         };
+@@ -161,7 +189,7 @@ pub const Sidecar = struct {
+         try readExact(fd, &hdr_len_buf, until, op == .ping);
+         const hdr_len = std.mem.readInt(u32, &hdr_len_buf, .little);
+         const limit: u32 = switch (op) {
+-            .ping => 256,
++            .ping, .identity => 256,
+             .images => 64 << 20,
+             .videos => 128 << 20,
+         };
+@@ -244,3 +272,18 @@ pub const Sidecar = struct {
+         };
+     }
+ };
++
++test "vision sidecar identity: the token of an identity reply, nothing else" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // vision_encoder.py's reply as json.dumps writes it: a sha256 hex digest
++    const token = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
++    const reply = "{\"ok\": true, \"identity\": \"" ++ token ++ "\"}";
++    try std.testing.expect(reply.len <= 256); // the identity op's header cap
++    try std.testing.expectEqualStrings(token, try Sidecar.parseIdentity(a, reply));
++    try std.testing.expectEqualStrings("0123456789abcdef0123", try Sidecar.parseIdentity(a, "{\"ok\":true,\"identity\":\"0123456789abcdef0123\"}"));
++    try std.testing.expectError(error.VisionFailed, Sidecar.parseIdentity(a, "{\"ok\": false, \"error\": \"between 1 and 50 images per request\"}"));
++    for ([_][]const u8{ "{\"ok\":true}", "{\"ok\": true, \"identity\": \"short\"}", "{\"ok\": true, \"identity\": \"0123456789ABCDEF0123\"}", "{\"ok\": true, \"identity\": 12345678901234567890}", "nope" }) |bad|
++        try std.testing.expectError(error.VisionProtocol, Sidecar.parseIdentity(a, bad));
++}
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index 2eb16765..2e78a197 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -192,7 +192,7 @@ pub const flags = [_]Flag{
+ } ++ @import("cli_gpu_flags.zig").flags ++ @import("cli_remote.zig").flags(Flag, served("--mcdma-produce"));
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_REQUEST_LOG_REPLIES", "TENSORFOLD_REQUEST_JOURNAL", "TENSORFOLD_VISION_PREPARED_CACHE_MIB", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_DEVICE_CHECK", @import("resource_limits").switch_name, "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY", "TENSORFOLD_PARALLEL", "TENSORFOLD_VIDEO_TOKENS", "TF_QWEN_MLP_SEG", "TF_QWEN_PROMPT_SPLITK", "TF_QWEN_MERGE_WIDE", "TF_QWEN_PROMPT_SPLITK_VERIFY", "TF_QWEN_PROMPT_COOP", "TF_QWEN_INT8_TILES", "TF_QWEN_LAZY_SAVE", "TF_QWEN_LAZY_SAVE_VERIFY", "TF_QWEN_STARTS_MERGE", "TF_LOAD_PREFETCH", "TENSORFOLD_PREFILL_SHARE", "TENSORFOLD_PREFILL_BUDGET", "TENSORFOLD_PREFILL_BETWEEN", "TENSORFOLD_PREFILL_POLICY", "TENSORFOLD_PREFILL_TOKENS", "TENSORFOLD_PREFIX_WAIT_MS", "TENSORFOLD_PRIORITY_AGE_MS", "TENSORFOLD_PRESSURE_CACHE_PERCENT", "TENSORFOLD_RESTORE_PREFETCH", "TENSORFOLD_RESTORE_PREFETCH_GIB", "TENSORFOLD_RESTORE_PREFETCH_MS", "TENSORFOLD_PULL_CONNECT_SECONDS", "TENSORFOLD_PULL_STALL_SECONDS", "TENSORFOLD_ROWS_SECOND_SIGHT", "TENSORFOLD_LEARN_RECLAIM_OTHERS", "TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB", "TF_IMPRINT_MIN_TOKENS", "TF_IMPRINT_MIN_NEW_TOKENS", "TF_IMPRINT_MIN_TURNS", "TF_CACHE_EVICT", "TF_CACHE_WHY", "TF_CONTEXT_LENGTH_HTTP", "TF_SHARED_PRICE_LOG", "TF_STARTUP_RECEIPT", "TF_QWEN_PDL", "TF_QWEN_DECODE_W2", "TENSORFOLD_LOG_TIME", "TENSORFOLD_TOOL_GRAMMAR", "TF_DSV41_TOOL_GRAMMAR", "TF_GLM_WORLD", "TF_GLM_CLEAR_THINKING", "TF_DSV41_SCHEMA_PROMPT", "TF_SLIDE_TAKE_OUT_CHECK", "TF_RANK_SECRET_FILE", "TF_LOOP_ADAPTER", "TF_HC_CASCADE_ADAPTER", "TF_HC_CASCADE_PHASE_GATED", "TF_EXPLAIN", "TF_CANONICAL_ROPE", "TF_EDIT_CACHE", "TF_SUFFIX_VOTE", "TF_X3_COPY_CAP", "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S", "TF_VULKAN_BF16_ADD_FIX", "TF_QWEN4_FAST_PROJ", "TF_QWEN4_FUSED_ARGMAX", "TF_QWEN4_LAZY_MAPS", "TF_RECALL_MIN_MATCH", "TF_RECALL_SHORT_MAX" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE", "TF_QWEN4_PROFILE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{ "TF_Q27_PROFILE", "TF_QWEN4_PROFILE", "TF_QWEN4_METAL_PROJECTION" } else [_][]const u8{});
+ pub const Args = @import("cli_args.zig").Args;
+diff --git a/zig/src/server/image_cache.zig b/zig/src/server/image_cache.zig
+index 106e56cc..40bb1642 100644
+--- a/zig/src/server/image_cache.zig
++++ b/zig/src/server/image_cache.zig
+@@ -17,16 +17,47 @@ pub fn prepare(use: ?Use, v: api.Vision, a: Allocator, bytes: []const u8, max_to
+     return u.cache.prepare(v, a, u.model, bytes, max_tokens);
+ }
+ 
+-/// Prepared images within a budget of their own bytes, the least recently used evicted first.
++const Digest = [Sha256.digest_length]u8;
++
++/// Prepared images within a budget of their own bytes, the least recently used evicted first. An out-of-process
++/// encoder (`v.identity`) is asked who it is before each lookup: images are keyed on its answer, and a new answer
++/// (a sidecar restart, a weight reload) empties the cache. When it cannot answer, the cache is bypassed.
+ pub const Cache = struct {
+     gpa: Allocator,
+     io: std.Io,
+     budget: usize,
+     used: usize = 0,
++    stats: Stats = .{},
++    /// The encoder identity the entries were prepared under; null until one is seen (always, for an in-process one).
++    generation: ?Digest = null,
+     mutex: std.Io.Mutex = .init,
+     entries: std.ArrayList(Entry) = .empty, // least recently used first
+ 
+-    const Key = struct { digest: [Sha256.digest_length]u8, max_tokens: u32 };
++    const Stats = struct {
++        hits: u64 = 0,
++        misses: u64 = 0,
++        evictions: u64 = 0,
++        bypasses: u64 = 0, // prepared but not kept: empty, over the budget, or from an encoder since replaced
++        failures: u64 = 0, // the encoder refused or failed a miss
++        invalidations: u64 = 0, // the encoder's identity changed: every entry dropped
++        identity_failures: u64 = 0, // the encoder could not say who it is: prepared without the cache
++        prepare_ns: u64 = 0,
++        hit_ns: u64 = 0,
++    };
++
++    pub fn render(c: *Cache, w: *std.Io.Writer) !void {
++        c.mutex.lockUncancelable(c.io);
++        const snap = c.stats;
++        const current = c.used;
++        const entries = c.entries.items.len;
++        c.mutex.unlock(c.io);
++        inline for (@typeInfo(Stats).@"struct".field_names) |field| {
++            const name = "tensorfold:vision_cache_" ++ field ++ "_total";
++            try w.print("# TYPE " ++ name ++ " counter\n" ++ name ++ " {d}\n", .{@field(snap, field)});
++        }
++        try w.print("tensorfold:vision_cache_bytes {d}\ntensorfold:vision_cache_budget_bytes {d}\ntensorfold:vision_cache_entries {d}\n", .{ current, c.budget, entries });
++    }
++    const Key = struct { digest: Digest, max_tokens: u32 };
+     const Entry = struct { key: Key, arena: std.heap.ArenaAllocator, image: api.PreparedImage, bytes: usize };
+ 
+     pub fn create(gpa: Allocator, io: std.Io, budget: usize) !*Cache {
+@@ -42,17 +73,62 @@ pub const Cache = struct {
+     }
+ 
+     pub fn prepare(c: *Cache, v: api.Vision, a: Allocator, model: []const u8, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
+-        var h = Sha256.init(.{});
+-        h.update(model);
+-        h.update(&.{0});
+-        h.update(bytes);
+-        const key: Key = .{ .digest = h.finalResult(), .max_tokens = max_tokens };
+-        if (try c.take(a, key)) |image| return image;
++        const clock = @import("clock.zig");
++        const start = clock.nowNs(c.io);
++        var generation: ?Digest = null;
++        var identity: []const u8 = "";
++        if (v.identity) |who| {
++            identity = who(v.ctx, a) catch {
++                c.count("identity_failures");
++                return v.prepare(v.ctx, a, bytes, max_tokens);
++            };
++            generation = digestOf(&.{identity});
++            c.observe(generation.?);
++        }
++        const key: Key = .{ .digest = digestOf(&.{ identity, model, bytes }), .max_tokens = max_tokens };
++        if (try c.take(a, key)) |hit| {
++            c.mutex.lockUncancelable(c.io);
++            defer c.mutex.unlock(c.io);
++            c.stats.hits += 1;
++            c.stats.hit_ns += @intCast(@max(0, clock.nowNs(c.io) - start));
++            return hit;
++        }
++        // Never hold the LRU mutex across an encoder request.
++        const began = clock.nowNs(c.io);
++        var failed = true;
++        defer {
++            c.mutex.lockUncancelable(c.io);
++            defer c.mutex.unlock(c.io);
++            c.stats.misses += 1;
++            c.stats.failures += @intFromBool(failed);
++            c.stats.prepare_ns += @intCast(@max(0, clock.nowNs(c.io) - began));
++        }
+         const image = try v.prepare(v.ctx, a, bytes, max_tokens);
+-        c.keep(key, image);
++        failed = false;
++        c.keep(key, generation, image);
+         return image;
+     }
+ 
++    fn count(c: *Cache, comptime field: []const u8) void {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        @field(c.stats, field) += 1;
++    }
++
++    /// The encoder now answers as `generation`: a change drops every entry prepared under the one before.
++    fn observe(c: *Cache, generation: Digest) void {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        if (c.generation) |seen| {
++            if (std.mem.eql(u8, &seen, &generation)) return;
++            for (c.entries.items) |e| e.arena.deinit();
++            c.entries.clearRetainingCapacity();
++            c.used = 0;
++            c.stats.invalidations += 1;
++        }
++        c.generation = generation;
++    }
++
+     /// A kept image's copy in `a`, which becomes the most recently used; null when none is kept.
+     fn take(c: *Cache, a: Allocator, key: Key) !?api.PreparedImage {
+         c.mutex.lockUncancelable(c.io);
+@@ -63,18 +139,25 @@ pub const Cache = struct {
+         return try copy(a, e.image);
+     }
+ 
+-    /// Keeps a copy of `image` when it fits the budget at all; a copy that fails keeps nothing.
+-    fn keep(c: *Cache, key: Key, image: api.PreparedImage) void {
++    /// Keeps a copy of `image` when it fits the budget at all and its encoder is still the current one; a copy that
++    /// fails keeps nothing.
++    fn keep(c: *Cache, key: Key, generation: ?Digest, image: api.PreparedImage) void {
+         const bytes = bytesOf(image);
+-        if (bytes > c.budget) return;
++        if (bytes == 0 or bytes > c.budget) return c.count("bypasses");
+         var arena: std.heap.ArenaAllocator = .init(c.gpa);
+         const kept = copy(arena.allocator(), image) catch return arena.deinit();
+         c.mutex.lockUncancelable(c.io);
+         defer c.mutex.unlock(c.io);
++        if (!std.meta.eql(generation, c.generation)) {
++            // prepared by an encoder replaced while it ran: its key could never be asked for again
++            c.stats.bypasses += 1;
++            return arena.deinit();
++        }
+         if (c.find(key) != null) return arena.deinit();
+         c.entries.ensureUnusedCapacity(c.gpa, 1) catch return arena.deinit();
+         while (c.used + bytes > c.budget) {
+             const old = c.entries.orderedRemove(0);
++            c.stats.evictions += 1;
+             c.used -= old.bytes;
+             old.arena.deinit();
+         }
+@@ -88,6 +171,16 @@ pub const Cache = struct {
+     }
+ };
+ 
++/// Each part, then a 0 byte: ("ab", "c") and ("a", "bc") differ.
++fn digestOf(parts: []const []const u8) Digest {
++    var h = Sha256.init(.{});
++    for (parts) |part| {
++        h.update(part);
++        h.update(&.{0});
++    }
++    return h.finalResult();
++}
++
+ fn bytesOf(image: api.PreparedImage) usize {
+     var n = image.pixels.len * @sizeOf(f32) + image.pieces.len * @sizeOf(api.Piece);
+     for (image.pieces) |p| n += p.pixels.len * @sizeOf(f32) + (p.before.len + p.after.len) * @sizeOf(u32);
+@@ -107,9 +200,22 @@ fn copy(a: Allocator, image: api.PreparedImage) !api.PreparedImage {
+     return out;
+ }
+ 
+-/// A processor that counts its calls; its one piece's pixels are the token cap and the byte count.
++/// A processor that counts its calls; its one piece's pixels are the token cap and the byte count. With
++/// `withIdentity`, an out-of-process one: `generation` is who it is (null: it cannot say).
+ const Counted = struct {
+     calls: u32 = 0,
++    generation: ?[]const u8 = null,
++
++    fn who(ctx: *anyopaque, a: Allocator) anyerror![]const u8 {
++        const c: *Counted = @ptrCast(@alignCast(ctx));
++        return a.dupe(u8, c.generation orelse return error.VisionConnect);
++    }
++
++    fn withIdentity(c: *Counted) api.Vision {
++        var v = c.vision();
++        v.identity = who;
++        return v;
++    }
+ 
+     fn process(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+         const c: *Counted = @ptrCast(@alignCast(ctx));
+@@ -198,3 +304,82 @@ test "prepared-image cache: --vision-image-cache-mib is off by default and takes
+     for ([_][]const u8{ "-1", "1048577", "many" }) |bad|
+         try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--vision", "--vision-image-cache-mib", bad }, &u));
+ }
++
++test "prepared-image cache: an encoder restart empties the cache, and its images never mix with the new one's" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var counted: Counted = .{ .generation = "start-1" };
++    const one = bytesOf(try Counted.process(&counted, a, "size", 1));
++    counted.calls = 0;
++    const cache = try Cache.create(t.allocator, t.io, 4 * one);
++    defer cache.destroy();
++    const v = counted.withIdentity();
++    for ([_]struct { gen: []const u8, bytes: []const u8, calls: u32, entries: usize, invalidations: u64 }{
++        .{ .gen = "start-1", .bytes = "aaaa", .calls = 1, .entries = 1, .invalidations = 0 }, // miss
++        .{ .gen = "start-1", .bytes = "aaaa", .calls = 1, .entries = 1, .invalidations = 0 }, // hit
++        .{ .gen = "start-1", .bytes = "bbbb", .calls = 2, .entries = 2, .invalidations = 0 },
++        .{ .gen = "start-2", .bytes = "aaaa", .calls = 3, .entries = 1, .invalidations = 1 }, // restarted: all dropped
++        .{ .gen = "start-2", .bytes = "bbbb", .calls = 4, .entries = 2, .invalidations = 1 },
++        .{ .gen = "start-2", .bytes = "aaaa", .calls = 4, .entries = 2, .invalidations = 1 }, // hit again
++        .{ .gen = "start-3", .bytes = "aaaa", .calls = 5, .entries = 1, .invalidations = 2 },
++    }) |step| {
++        counted.generation = step.gen;
++        _ = try cache.prepare(v, a, "/model", step.bytes, 64);
++        try t.expectEqual(step.calls, counted.calls);
++        try t.expectEqual(step.entries, cache.entries.items.len);
++        try t.expectEqual(step.entries * one, cache.used);
++        try t.expectEqual(step.invalidations, cache.stats.invalidations);
++    }
++    // An image prepared by an encoder that was replaced while it ran is not kept.
++    const stale = try Counted.process(&counted, a, "cccc", 64);
++    cache.keep(.{ .digest = digestOf(&.{ "start-2", "/model", "cccc" }), .max_tokens = 64 }, digestOf(&.{"start-2"}), stale);
++    try t.expectEqual(@as(usize, 1), cache.entries.items.len);
++    try t.expectEqual(@as(u64, 1), cache.stats.bypasses);
++}
++
++test "prepared-image cache: an encoder that cannot say who it is bypasses the cache until it can" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cache = try Cache.create(t.allocator, t.io, 1 << 20);
++    defer cache.destroy();
++    var counted: Counted = .{};
++    const v = counted.withIdentity();
++    for (0..2) |_| _ = try cache.prepare(v, a, "/model", "aaaa", 64);
++    try t.expectEqual(@as(u32, 2), counted.calls);
++    try t.expectEqual(@as(usize, 0), cache.entries.items.len);
++    try t.expectEqual(@as(u64, 2), cache.stats.identity_failures);
++    try t.expectEqual(@as(u64, 0), cache.stats.misses);
++    counted.generation = "back";
++    for (0..2) |_| _ = try cache.prepare(v, a, "/model", "aaaa", 64);
++    try t.expectEqual(@as(u32, 3), counted.calls);
++    try t.expectEqual(@as(u64, 1), cache.stats.hits);
++    // an in-process encoder has no identity to ask: the cache keys on the model alone, as before
++    const own = try Cache.create(t.allocator, t.io, 1 << 20);
++    defer own.destroy();
++    var local: Counted = .{};
++    for (0..2) |_| _ = try own.prepare(local.vision(), a, "/model", "aaaa", 64);
++    try t.expectEqual(@as(u32, 1), local.calls);
++}
++
++test "prepared-image cache: /metrics carries every counter, the bytes, the budget and the entries" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const cache = try Cache.create(t.allocator, t.io, 1024);
++    defer cache.destroy();
++    var counted: Counted = .{ .generation = "start-1" };
++    for ([_][]const u8{ "start-1", "start-1", "start-2" }) |gen| {
++        counted.generation = gen;
++        _ = try prepare(.{ .cache = cache, .model = "/model" }, counted.withIdentity(), arena.allocator(), "data", 256);
++    }
++    try t.expectEqual(@as(u32, 2), counted.calls);
++    var out = std.Io.Writer.Allocating.init(t.allocator);
++    defer out.deinit();
++    try cache.render(&out.writer);
++    for ([_][]const u8{ "hits_total 1\n", "misses_total 2\n", "invalidations_total 1\n", "identity_failures_total 0\n", "evictions_total 0\n", "bypasses_total 0\n", "failures_total 0\n", "prepare_ns_total ", "hit_ns_total ", "vision_cache_entries 1\n", "vision_cache_budget_bytes 1024\n", "vision_cache_bytes " }) |want|
++        try t.expect(std.mem.indexOf(u8, out.written(), want) != null);
++}
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index 9c94cd0a..118fbd36 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -197,6 +197,17 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         std.debug.print("tensorfold: TENSORFOLD_WIRE: expected spark or native\n", .{});
+         return 1;
+     };
++    // DSV4.1 exposes the sidecar via Info.vision independently of --vision. The cache keys on the identity the
++    // sidecar reports (image_cache.zig), so nothing about the encoder comes from the launcher.
++    var image_mib = args.vision_image_cache_mib;
++    if (env(s, "TENSORFOLD_VISION_PREPARED_CACHE_MIB")) |raw| {
++        const size = std.fmt.parseInt(u32, raw, 10) catch 4097;
++        if (size > 4096 or (size > 0 and env(s, "TF_DSV41_VISION_ADDR") == null)) {
++            std.debug.print("tensorfold: TENSORFOLD_VISION_PREPARED_CACHE_MIB: expected 0 to 4096 MiB, and TF_DSV41_VISION_ADDR for more than 0\n", .{});
++            return 1;
++        }
++        image_mib = size;
++    }
+     const journal = if (env(s, "TENSORFOLD_REQUEST_JOURNAL")) |path| @import("request_journal.zig").Journal.open(gpa, io, path) catch |e| {
+         std.debug.print("tensorfold: TENSORFOLD_REQUEST_JOURNAL {s}: {s}\n", .{ path, @import("request_journal.zig").why(e) });
+         return 1;
+@@ -235,7 +246,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .responses_strict = args.responses_strict,
+         .vision_urls = args.vision_urls,
+         .vision_pdf = args.vision_pdf,
+-        .vision_image_cache_mib = args.vision_image_cache_mib,
++        .vision_image_cache_mib = if (args.confidential) 0 else image_mib,
+         .video_store_mib = args.video_store_mib,
+         .video_ttl_seconds = args.video_ttl_seconds,
+         .video_max_jobs = args.video_max_jobs,
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505..7e080ca3 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -209,6 +209,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     }
+     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
++    if (srv.image_cache) |cache| cache.render(&out.writer) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
+-- 
+2.56.1
+

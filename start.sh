@@ -36,6 +36,8 @@ vision_preflight() {
   [[ "$VISION_MALLOC_TUNING" =~ ^[01]$ ]] || die "VISION_MALLOC_TUNING must be 0 or 1"
   [[ "$VISION_EMBED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_EMBED_CACHE_MIB <= 4096 )) || \
     die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+  [[ "$VISION_PREPARED_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_PREPARED_CACHE_MIB <= 4096 )) || \
+    die "VISION_PREPARED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_PREPARED_CACHE_MIB"
   [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
   for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
     [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
@@ -538,6 +540,11 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
     "TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key"
     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
   )
+fi
+# Rank 0 alone prepares images. The engine keys this cache on the identity the sidecar reports (patch 0111), so a
+# sidecar restart (./start.sh vision included) or weight reload empties it; nothing about the encoder comes from here.
+if [[ "$VISION" == 1 && "$VISION_PREPARED_CACHE_MIB" != 0 ]]; then
+  here+=(-e "TENSORFOLD_VISION_PREPARED_CACHE_MIB=$VISION_PREPARED_CACHE_MIB")
 fi
 for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
