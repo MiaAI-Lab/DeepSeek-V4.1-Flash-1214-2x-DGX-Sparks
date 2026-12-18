@@ -154,6 +154,33 @@ If your pair primarily serves a single interactive chat or coding agent stream (
 - Enables 4K prefill (`PF_4K=1`, `PF_WS_SHARE=1`, `GM_GU2=1`, `PREFILL_PIECES=0`) on the `1.5M` KV pool — run `./scripts/prepare.sh` once after enabling `PF_4K=1` to compile the 4K Triton AOT cubins (omit `PREFILL_PIECES=0`/`PF_4K` for multi-user `C>=2` interactivity).
 - Author-reported results on 2× DGX Spark (`v1.4.2` + `#236` FP8 scratch fix, driver `595.112.07`, `1.5M` pool, `VISION=1`, passing author's math/code/parallel-tool/`103K` 3-needle gate): `3,010–3,182 tok/s` `50.5K` cold prefill, `3,039 tok/s` `103K` cold prefill, `71.6 tok/s` greedy prose (`T=0`), `82.4 tok/s` sampled prose (`T=1`), `120.5 tok/s` fresh code, `189.6 tok/s` history edit, and `216.8 tok/s` OpenAI `prediction` copy-edit.
 
+### Sizing `POOL_TOKENS` for Concurrent Chats
+
+The shared KV pool uses `256`-token pages (`sessions/pool.zig`; `POOL_TOKENS` must be divisible by `256`, and by `512` when `KV_SPLIT=1` on TP=2). Each active request reserves:
+
+```text
+pages_needed = ceil(min(prompt_tokens + max_tokens + 64, CONTEXT) / 256)
+```
+
+- **Overhead and reply reserve (`kv/sess.zig`):** `64` slack tokens cover verify/draft windows past `prompt + max_tokens`. When a request omits `max_tokens`, the server reserves `MAX_TOKENS` (`32768` by default, covering both reasoning and answer tokens).
+- **Shared prefix hits:** A RAM prompt-cache hit shares its full `floor(hit_pos / 256)` prefix pages, so those shared pages are not charged twice.
+- **When a slot is free but KV pages are short (`kv/sess.zig`, `kv/sched.zig`):**
+  - If a single request exceeds the entire pool (`pages_needed > POOL_TOKENS / 256`), the server refuses it (`RequestTooLarge`).
+  - Otherwise, admission first spills **idle** RAM-cached sessions to NVMe (`/sessions`) to free pages. Active in-flight slots are never evicted; if free pages are still short, the request waits in FIFO order (`pool_waits`) until an active stream finishes and frees its pages.
+
+**Worked examples (`PARALLEL=4` independent chats):**
+
+- **Stock `POOL_TOKENS=1572864` (`6,144` pages, `2.62 GiB/rank` with `KV_SPLIT=0`):** Splits evenly to `1,536` pages (`393,216` tokens) per chat. Subtracting `64` slack tokens gives `prompt + max_tokens <= 393,152`. With default `MAX_TOKENS=32768`, compacting around **`350K–360K` prompt tokens** (`360,384` max; or `376,768` with `max_tokens=16384`) lets all four chats run concurrently without queuing.
+- **Exact cap example (`416,384` tokens/chat including reply):** `ceil((416,384 + 64) / 256) = 1,627` pages per chat, so four independent chats at the limit need `6,508` pages (`POOL_TOKENS=1666048`). Setting `4 × 416,384 = 1,665,536` gives `6,506` pages (`2` pages short), causing the fourth chat at the limit to queue until one finishes.
+- **Pool RAM per rank (`kv/layout.zig`):**
+
+| `POOL_TOKENS` | Pages (`256` tok) | `KV_SPLIT=0` (`1,790 B/tok`) | `KV_SPLIT=1` (`1,060 B/tok`) |
+| --- | ---: | ---: | ---: |
+| `1048576` (`1.0M`) | `4,096` | `1.75 GiB` | `1.04 GiB` |
+| `1572864` (`1.5M`, default) | `6,144` | `2.62 GiB` | `1.55 GiB` |
+| `1666048` (`4 × 1,627` pages) | `6,508` | `2.78 GiB` | `1.64 GiB` |
+| `2097152` (`2.0M`) | `8,192` | `3.50 GiB` | `2.07 GiB` |
+
 ## Anthropic Messages API
 
 `POST /v1/messages` accepts Anthropic Messages requests (streamed or not) alongside the OpenAI chat route. Send the key in `x-api-key` or `Authorization: Bearer`.
