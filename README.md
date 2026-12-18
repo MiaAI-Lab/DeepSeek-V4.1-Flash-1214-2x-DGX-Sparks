@@ -134,7 +134,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
 | `LOOKUP_MAX_ROWS` | unset (`16`) | Optional per-stream lookup/copy window including current token (`2`–`16`, maps to `TF_DSV41_MAX_ROWS`; smaller windows can trade copy throughput for batch stability) |
-| `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning |
+| `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning (see [tool-call troubleshooting](#tool-call-troubleshooting)) |
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` prefill |
 | `PREFILL_ROWS` | unset | Optional prompt segment size for asset generation and both ranks. Use multiples of 16 from 32 to 2048, or 4096 with `PF_4K=1`. Changing this can change which Triton kernels are needed. Leave preparation on automatic and use `./start.sh restart` to rebuild missing kernels. |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
@@ -146,6 +146,12 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 
 ### Single-Stream (`C=1`) Low-Latency Profile
+
+### Tool-call troubleshooting
+
+If a required tool repeats until the output limit, try **full expert routing** before changing the parser. Set `EXPERT_TOPP=` (explicitly empty, not omitted) in `scripts/local.sh`, leave `ADAPT_BYPASS` automatic, then restart both ranks. The default threshold is 0.85; the empty override removes backbone pruning and changes automatic `ADAPT_BYPASS` from 0 to 4. Remove the override and restart to revert.
+
+Compare the same one-city weather request with `tool_choice` set to `required` and `auto`, both streamed and non-streamed. Check for one structured call, no literal tool tags in content, and a successful follow-up after returning the tool result. On one fine-tuned 1214 model the default produced 1,260 identical calls in a single required response (32,768 tokens). Full routing passed all four cases through a 30-minute mixed run. This is a diagnostic, not a guarantee across checkpoints. It can cost throughput; measure on your prompts.
 
 If your pair primarily serves a single interactive chat or coding agent stream (`C=1`), see [`scripts/local.sh.c1-example`](scripts/local.sh.c1-example) for an opt-in low-latency preset (keeps the stock `EXPERT_TOPP=0.85` setting; note that backbone expert top-p pruning is lossy, not unpruned bit-exact):
 
