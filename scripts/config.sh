@@ -226,6 +226,8 @@ VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-0}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+# SERVING_METRICS=1: rank 0 publishes the serving metrics of 0112/0113 on /metrics (TENSORFOLD_PHASE_METRICS=1).
+SERVING_METRICS="${SERVING_METRICS:-0}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 # spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.

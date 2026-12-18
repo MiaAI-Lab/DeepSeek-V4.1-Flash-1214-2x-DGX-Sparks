@@ -399,6 +399,26 @@ detect_links() {
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
 
+    def test_serving_metrics_are_opt_in_and_only_on_rank_0(self):
+        for extra, on in [({}, False), ({"SERVING_METRICS": "0"}, False), ({"SERVING_METRICS": "1"}, True)]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0", **extra})
+                self.assertEqual(code, 0, out)
+                worker, head = out.split("[dry-run] rank 0 here:")
+                self.assertNotIn("TENSORFOLD_PHASE_METRICS", worker)
+                self.assertEqual("-e TENSORFOLD_PHASE_METRICS=1" in head, on, head)
+
+    def test_bad_serving_metrics_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for value in ("2", "yes", "1;rm"):
+            with self.subTest(value=value):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "SERVING_METRICS": value})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SERVING_METRICS must be 0 or 1", out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
     def test_bad_vision_setting_stops_nothing(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)

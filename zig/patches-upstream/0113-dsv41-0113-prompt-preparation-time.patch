@@ -1,0 +1,130 @@
+From c2d2f407c3df04f8c29c599860a71ce86c224559 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Thu, 17 Dec 2026 17:23:10 -0800
+Subject: [PATCH 113/113] dsv41: 0113 prompt preparation time
+
+With TENSORFOLD_PHASE_METRICS=1, chat.prepare times prompt.prepare (template
+render, encode, image expansion) into tensorfold:prompt_prepare_seconds and
+ends the done line with prep=S. Off, there is no clock read and the done line
+is byte for byte as before.
+
+Tests: the done line with and without the phase switch (test-done-times-host).
+---
+ zig/src/server/chat.zig            |  7 ++++++-
+ zig/src/server/chat_generation.zig |  5 ++++-
+ zig/src/server/done_times_test.zig | 11 ++++++++++-
+ zig/src/server/spark_metrics.zig   |  2 +-
+ 4 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 0609f995..d16de50b 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -315,6 +315,7 @@ pub const Prepared = struct {
+     preparing: bool,
+     frames: []const ?api.Size = &.{}, // each image part's tower input size, in part order (prompt.Rendered.frames)
+     deadline_ns: ?i96 = null, // "deadline_s": the server ends the reply there itself (finish_reason "deadline")
++    prep_s: ?f64 = null, // TENSORFOLD_PHASE_METRICS=1: prompt_mod.prepare's own time (template render, encode, images)
+ };
+ 
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+@@ -409,7 +410,10 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
+     cx.template_fields = f;
+     try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
++    const prep_from: ?i96 = if (srv.config.phase_metrics) nowNs(io) else null; // off: no clock read, as before
+     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
++    const prep_s: ?f64 = if (prep_from) |from| clock.seconds(nowNs(io) - from) else null;
++    if (prep_s) |v| @import("spark_metrics.zig").elapsed(.prompt_prepare_seconds, v);
+     try @import("prompt_budget.zig").ids(cx, rendered.ids.len);
+     if (gone.check()) return error.Cancelled;
+     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
+@@ -534,7 +538,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     } else null;
+     if (input.trace) |trace| trace.prepared(&request, thinking, effort);
+     if (pending) |*p| try workspace.commit(cx, p, gone);
+-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
++    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline, .prep_s = prep_s };
+ }
+ 
+ /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
+@@ -586,6 +590,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     preparing = false;
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+     if (srv.config.phase_metrics) gen.visible_start_ns = received;
++    gen.prep_s = prepared.prep_s;
+     defer if (gen.visible_gaps != 0) @import("spark_metrics.zig").duration(.visible_max_gap_seconds, gen.visible_max_ns);
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 4c512b9f..823cd576 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -61,6 +61,7 @@ pub const Generation = struct {
+     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
+     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
+     keep_s: u32 = 0, // the request's keep_seconds under --confidential-keep-seconds (0: none asked)
++    prep_s: ?f64 = null, // TENSORFOLD_PHASE_METRICS=1: the prompt's preparation time, which the done line ends with
+     return_progress: bool = false, // the engine sends prompt progress and the sink shows it
+     progress_done: u32 = 0, // the rows of the last progress shown
+     tools: []const Value,
+@@ -652,7 +653,9 @@ pub const Generation = struct {
+         reply.decode_tps = rate;
+         var why_text: [64]u8 = undefined;
+         const why_line = @import("cache_why.zig").logged(&why_text, m.stats.prompt_cache);
+-        log.line("done {f} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d} ttft={d:.3} decode={d:.3} elapsed={d:.3} queued={d:.3} tok/s={d:.1}{s}{s}", .{ log.Safe{ .text = g.reply_id }, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted, ttft_s, decode_log_s, @max(0, seconds(done_ns - received)), s.queued_seconds, rate, seed, why_line });
++        var prep_text: [32]u8 = undefined;
++        const prep = if (g.prep_s) |v| std.fmt.bufPrint(&prep_text, " prep={d:.3}", .{v}) catch "" else "";
++        log.line("done {f} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d} ttft={d:.3} decode={d:.3} elapsed={d:.3} queued={d:.3} tok/s={d:.1}{s}{s}{s}", .{ log.Safe{ .text = g.reply_id }, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted, ttft_s, decode_log_s, @max(0, seconds(done_ns - received)), s.queued_seconds, rate, seed, why_line, prep });
+         return reply;
+     }
+ };
+diff --git a/zig/src/server/done_times_test.zig b/zig/src/server/done_times_test.zig
+index c7108b0e..ca5ddd57 100644
+--- a/zig/src/server/done_times_test.zig
++++ b/zig/src/server/done_times_test.zig
+@@ -457,6 +457,10 @@ test "done times: family-planned admission logs the queued request's two-second
+ }
+ 
+ fn rateLine(count: usize, elapsed_ns: i96, suffix: []const u8) !void {
++    return rateLineWith(count, elapsed_ns, suffix, false);
++}
++
++fn rateLineWith(count: usize, elapsed_ns: i96, suffix: []const u8, phase_metrics: bool) !void {
+     var capture: Capture = .{};
+     capture.start();
+     defer capture.deinit();
+@@ -464,7 +468,7 @@ fn rateLine(count: usize, elapsed_ns: i96, suffix: []const u8) !void {
+     const ids: [11]u32 = @splat('h');
+     var script: Script = .{ .first = 10_384_000_000, .tokens = ids[0..count] };
+     var tt: helpers = .{};
+-    const srv = try server.Server.init(std.testing.allocator, Clock.io(), script.engine(), text(&tt), .{ .served_name = "test", .model_ids = &.{"test"}, .enable_thinking = false, .tool_id_key = fixedIds() }, null);
++    const srv = try server.Server.init(std.testing.allocator, Clock.io(), script.engine(), text(&tt), .{ .served_name = "test", .model_ids = &.{"test"}, .enable_thinking = false, .tool_id_key = fixedIds(), .phase_metrics = phase_metrics }, null);
+     defer srv.deinit();
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+@@ -482,3 +486,8 @@ test "done times: tok/s uses this request's tokens minus one and its fixed-clock
+     try rateLine(1, 500_000_000, " tok/s=0.0\n");
+     try rateLine(0, 500_000_000, " tok/s=0.0\n");
+ }
++
++test "done times: TENSORFOLD_PHASE_METRICS=1 ends the line with the prompt's preparation time; off, the line is as before" {
++    try rateLineWith(11, 500_000_000, " tok/s=20.0 prep=0.000\n", true);
++    try rateLineWith(11, 500_000_000, " tok/s=20.0\n", false);
++}
+diff --git a/zig/src/server/spark_metrics.zig b/zig/src/server/spark_metrics.zig
+index f2808fca..92257638 100644
+--- a/zig/src/server/spark_metrics.zig
++++ b/zig/src/server/spark_metrics.zig
+@@ -43,7 +43,7 @@ const Counter = enum {
+     stream_visible_stalls_total,
+ };
+ const Gauge = enum { kv_shard_ranks, kv_pool_pages, kv_free_pages, kv_available_pages, kv_reserved_pages, spill_staging_bytes, prompt_cache_entries, prompt_cache_bounded_bytes, spill_stored_bytes, spill_cap_bytes, spill_points, spill_writes_pending, prefilling_decode_debt_ns };
+-const Duration = enum { engram_lookup_seconds, session_restore_seconds, visible_ttft_seconds, visible_chunk_gap_seconds, visible_max_gap_seconds, round_prefill_seconds, round_decode_seconds };
++const Duration = enum { engram_lookup_seconds, session_restore_seconds, visible_ttft_seconds, visible_chunk_gap_seconds, visible_max_gap_seconds, round_prefill_seconds, round_decode_seconds, prompt_prepare_seconds };
+ const latency = [_]u64{ 10000, 50000, 100000, 250000, 500000, 1000000, 5000000, 10000000, 25000000, 50000000, 100000000, 250000000, 500000000, 1000000000, 2000000000, 5000000000, 10000000000, 30000000000, 60000000000, 120000000000 };
+ const depth = [_]u64{ 0, 10, 25, 50, 75, 90, 95, 99, 100 };
+ 
+-- 
+2.56.1
+
