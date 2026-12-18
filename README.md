@@ -11,10 +11,10 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0110`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0111`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 109 CUDA/Zig patches (`zig/patches-upstream/0001`–`0110`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 110 CUDA/Zig patches (`zig/patches-upstream/0001`–`0111`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
 - **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.2–6.3 GiB` free RAM per Spark after load (including GPU vision sidecar).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
@@ -81,7 +81,7 @@ cp scripts/local.sh.example scripts/local.sh
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-./scripts/prepare.sh   # builds Docker image (0001-0110), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0111), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 
 # Or serve the DERISKED EXL3 variant (reuses the same packed Engram shards):
@@ -130,6 +130,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `VISION_WARMUP` | `0` | `1` encodes one synthetic 640×480 image before listening so the engine's startup memory check sees first-use RSS (allow extra time in `VISION_WAIT`) |
 | `VISION_MALLOC_TUNING` | `0` | `1` passes glibc `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072` to the vision sidecar only to reduce retained host memory |
 | `VISION_EMBED_CACHE_MIB` | `0` | Opt-in bounded CPU LRU embedding cache in `vision_encoder.py` (`0`–`4096` MiB of BF16 payloads; `0` disables; cleared on idle unload; retained across requests in sidecar process memory) |
+| `VISION_PREPARED_CACHE_MIB` | `0` | Opt-in prepared-image cache on rank 0 (`0111`; `0`–`4096` MiB of encoded images held in head unified memory; `0` disables). A repeated image skips the sidecar call. Keyed on the identity the sidecar reports (each sidecar start, `./start.sh vision` included, and each weight reload is a new identity and empties the cache); one small identity request per image lookup; bypassed when the sidecar cannot answer it; off in confidential mode. `/metrics`: `tensorfold:vision_cache_*` |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
@@ -198,7 +199,7 @@ scripts/prepare.sh           Docker build, weight sync, Engram packing, sm_121 A
 scripts/generate_assets.sh   engram-token-map.bin, rope.bin, and Triton AOT cubin builder
 scripts/memguard.sh          OOM memory watchdog on both Sparks
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
-zig/patches-upstream/        patches 0001-0110 applied onto ashhart/TensorFold @ 83b5b7f1
+zig/patches-upstream/        patches 0001-0111 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
 tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py
 ```

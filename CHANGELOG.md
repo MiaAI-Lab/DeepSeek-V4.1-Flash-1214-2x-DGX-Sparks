@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Patch `0111`** (PR [#228](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/228), Part B): Opt-in prepared-image cache on rank 0 for the DSV4.1 vision sidecar (`VISION_PREPARED_CACHE_MIB`, default `0`, at most `4096`; engine env `TENSORFOLD_VISION_PREPARED_CACHE_MIB`). `api.Vision` gains an optional `identity()` callback; the sidecar answers `{"identity": true}` without a lock with a token over a per-start random value, its imported code (`vision_encoder.py`, `image_processor.py`, `vision.py`), the checkpoint's `config.json` and `model.safetensors.index.json`, its arguments, and its weight generation (bumped on idle unload and reload). `image_cache.zig` asks before each lookup, keys entries on that identity, drops every entry when it changes, never keeps an image from an encoder replaced mid-request, and bypasses itself when the identity call fails. `/metrics` adds `tensorfold:vision_cache_{hits,misses,evictions,bypasses,failures,invalidations,identity_failures,prepare_ns,hit_ns}_total` and `vision_cache_{bytes,budget_bytes,entries}`. Tests: `test-vision-prepared-cache-host`, `test-dsv41-vision-identity-host`, `tools/vision/test_vision_identity.py`, `scripts/test_scripts.py`.
+
 ## 2026-12-18 (v1.4.5)
 
 - **Patch `0107`** (PR [#247](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/247)): Reuse an earlier shared system boundary in `kv/marks.zig` when a short user turn places the prompt end mark within `Rules.gap` (default 512 rows) of the last system mark.

@@ -16,6 +16,11 @@ Protocol (TCP, 127.0.0.1 only): request  = u32 len, JSON {"images": [record, ...
 A record is what encoding.py's image blocks give: {"url": data-URL | http(s) URL} or {"data": b64}.
 "max_rows" (optional) lowers --max-rows for one request: the cap on the rows of all its images together.
 Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encoding stops at that image.
+{"ping": true} answers {"ok": true}; {"identity": true} answers {"ok": true, "identity": hex}, a token that
+changes whenever the same image could encode differently: each start of this process (a random part), its code
+(this file, image_processor.py and vision.py as imported), the checkpoint's config.json and
+model.safetensors.index.json, these arguments, and each weight load after an idle unload. Neither takes a lock.
+The engine keys its prepared-image cache (patch 0111, VISION_PREPARED_CACHE_MIB) on it.
 """
 
 import argparse
@@ -67,6 +72,41 @@ if os.path.isdir(_model_inf) and os.path.abspath(_model_inf) != os.path.abspath(
 import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
 print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
+
+
+def _file_digest(path):
+    """sha256 of a file's bytes, or of its absence: a missing file is part of what the identity says."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _identity(generation):
+    """This process's encoder identity in weight generation `generation` (see the module docstring)."""
+    h = hashlib.sha256()
+    h.update(_START_NONCE)
+    for part in ([os.path.abspath(__file__), ip.__file__, _vision.__file__] +
+                 [os.path.join(a.model, n) for n in ("config.json", "model.safetensors.index.json")]):
+        h.update(f"{part}\0{_file_digest(part)}\0".encode())
+    h.update(json.dumps(sorted(vars(a).items()), default=str).encode())
+    h.update(str(generation).encode())
+    return h.hexdigest()
+
+
+def _new_generation():
+    """The weights were dropped or are about to be read again: whatever they encode next is a new encoder."""
+    global _generation, _IDENTITY
+    _generation += 1
+    _IDENTITY = _identity(_generation)
+
+
+_START_NONCE = os.urandom(16)
+_generation = 0
+_loaded_once = False
+_IDENTITY = _identity(_generation)
+print(f"[vision_encoder] identity={_IDENTITY[:16]}", flush=True)
 
 # The reference calls scaled_dot_product_attention on 3D strided views ([heads, n, d] after a
 # transpose), which only the MATH backend takes (42 ms per layer at 3.8k patches on GB10). The same
@@ -137,9 +177,12 @@ def log(*x):
 
 def load():
     """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes)."""
-    global _model
+    global _model, _loaded_once
     if _model is not None:
         return _model
+    if _loaded_once:
+        _new_generation()  # the files may have changed since the last load
+    _loaded_once = True
     from safetensors import safe_open
 
     t0 = time.time()
@@ -402,6 +445,11 @@ class H(socketserver.BaseRequestHandler):
                 return
             try:
                 req = json.loads(recv_exact(s, n))
+                if req == {"identity": True}:
+                    # As the ping: no lock, no idle timer. The engine asks before each prepared-image cache lookup.
+                    ident = json.dumps({"ok": True, "identity": _IDENTITY}).encode()
+                    s.sendall(struct.pack("<I", len(ident)) + ident + struct.pack("<Q", 0))
+                    continue
                 if req == {"ping": True}:
                     # Never take the encoder or decoder locks or extend the idle unload timer.
                     pong = b'{"ok":true}'
@@ -433,16 +481,24 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
 
-def unloader():
+def unload_if_idle():
+    """Drops the weights after --idle-unload-s without a request; True when it did."""
     global _model
+    with _lock:
+        if _model is not None and time.time() - _last > a.idle_unload_s:
+            _model = None
+            _cache_clear()
+            _new_generation()
+            torch.cuda.empty_cache()
+            log("idle: weights unloaded")
+            return True
+    return False
+
+
+def unloader():
     while a.idle_unload_s > 0:
         time.sleep(30)
-        with _lock:
-            if _model is not None and time.time() - _last > a.idle_unload_s:
-                _model = None
-                _cache_clear()
-                torch.cuda.empty_cache()
-                log("idle: weights unloaded")
+        unload_if_idle()
 
 
 def warmup():

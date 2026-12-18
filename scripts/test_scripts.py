@@ -399,6 +399,23 @@ detect_links() {
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
 
+    def test_vision_prepared_cache_is_opt_in_and_only_on_rank_0(self):
+        for extra, forwarded in [({"VISION": "1"}, None),
+                                 ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "0"}, None),
+                                 ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "256"}, "256"),
+                                 ({"VISION": "0", "VISION_PREPARED_CACHE_MIB": "256"}, None)]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0", **extra})
+                self.assertEqual(code, 0, out)
+                worker, head = out.split("[dry-run] rank 0 here:")
+                self.assertNotIn("TENSORFOLD_VISION_PREPARED_CACHE_MIB", worker)
+                if forwarded is None:
+                    self.assertNotIn("TENSORFOLD_VISION_PREPARED_CACHE_MIB", head)
+                else:
+                    self.assertIn(f"TENSORFOLD_VISION_PREPARED_CACHE_MIB={forwarded}", head)
+                # the sidecar reports its own identity: the launcher computes none
+                self.assertNotIn("TENSORFOLD_VISION_CACHE_ID", out)
+
     def test_bad_vision_setting_stops_nothing(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
@@ -406,6 +423,10 @@ detect_links() {
             ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "4097"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "-1"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "1.5"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "64;rm"}, "VISION_PREPARED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
             ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
