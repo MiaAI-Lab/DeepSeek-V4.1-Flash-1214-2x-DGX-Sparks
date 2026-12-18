@@ -125,6 +125,10 @@ PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
+# 0115: a long prompt's snapshot every PREFILL_SAVE_ROWS rows while it prefills, only the deepest kept (in RAM or parked
+# on the session disk), so a retry resumes there. Unset or 0 = off; else a multiple of 16, at least 64. 0115 also always
+# keeps the rows a prompt reached when its client cancels mid-prefill; this setting does not turn that off.
+PREFILL_SAVE_ROWS="${PREFILL_SAVE_ROWS:-${TF_DSV41_PREFILL_SAVE_ROWS:-}}"
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -399,6 +403,7 @@ dsv41_engine_env() {
   )
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
+  [[ -z "$PREFILL_SAVE_ROWS" ]] || _out+=("TF_DSV41_PREFILL_SAVE_ROWS=$PREFILL_SAVE_ROWS")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
   [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
   [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")

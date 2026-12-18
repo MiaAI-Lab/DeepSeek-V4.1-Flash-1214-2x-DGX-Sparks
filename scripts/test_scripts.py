@@ -744,6 +744,31 @@ class OldestPrefill(ScriptTest):
                 self.assertIn("PREFILL_OLDEST_PCT must be", out)
 
 
+class PrefillSaveRows(ScriptTest):
+    """PREFILL_SAVE_ROWS forwards TF_DSV41_PREFILL_SAVE_ROWS only when set and validates 0 or a multiple of 16 >= 64."""
+
+    def test_optional_interval_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_SAVE_ROWS": ""}, []),
+            ({"PREFILL_SAVE_ROWS": "0"}, ["TF_DSV41_PREFILL_SAVE_ROWS=0"]),
+            ({"PREFILL_SAVE_ROWS": "131072"}, ["TF_DSV41_PREFILL_SAVE_ROWS=131072"]),
+            ({"TF_DSV41_PREFILL_SAVE_ROWS": "64"}, ["TF_DSV41_PREFILL_SAVE_ROWS=64"]),
+            ({"TF_DSV41_PREFILL_SAVE_ROWS": "64", "PREFILL_SAVE_ROWS": "65536"}, ["TF_DSV41_PREFILL_SAVE_ROWS=65536"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_SAVE_ROWS=")], want)
+
+    def test_invalid_interval_fails_before_restart(self):
+        for bad in ("-16", "48", "100", "131073", "12.5", "abc", "99999999999999999999"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_SAVE_ROWS": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_SAVE_ROWS must be", out)
+
+
 class EffortBudgets(StartRestart):
     """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
 
