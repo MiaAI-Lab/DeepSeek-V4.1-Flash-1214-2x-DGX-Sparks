@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Patch `0112`** (serving metrics): With `SERVING_METRICS=1` (`TENSORFOLD_PHASE_METRICS=1` on rank 0), `/metrics` adds fixed-cardinality `tensorfold:*` counters, gauges and distributions: HTTP replies by status (also without API keys), visible text chunks, stalls and gaps, memory and disk prompt-cache outcomes, restored and computed tokens, spill reads and writes, Engram hits, waits and reads, vision prompts, images and restored images, KV pool pages, and per-round prefill and decode seconds. Producers (`sched_host.zig`, `sessions_gpu.zig`, `engram_rows_linux.zig`, `target.zig`, `chat*.zig`) publish atomic snapshots in `spark_metrics.zig`; a scrape never reads mutable GPU state.
+- **Patch `0113`** (prompt preparation time): With the same switch, `chat.prepare` times template render, encode and image expansion into `tensorfold:prompt_prepare_seconds`, and each done line ends with `prep=S`. Off, there is no clock read and the done line is unchanged.
+
 ## 2026-12-18 (v1.4.5)
 
 - **Patch `0107`** (PR [#247](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/247)): Reuse an earlier shared system boundary in `kv/marks.zig` when a short user turn places the prompt end mark within `Rules.gap` (default 512 rows) of the last system mark.

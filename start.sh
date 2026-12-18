@@ -209,6 +209,7 @@ done
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
+[[ "$SERVING_METRICS" =~ ^[01]$ ]] || die "SERVING_METRICS must be 0 or 1, not $SERVING_METRICS"
 nccl_extra_collect
 check_workers
 need_workers
@@ -539,6 +540,8 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
   )
 fi
+# Rank 0 alone serves HTTP and /metrics (patches 0112/0113).
+if [[ "$SERVING_METRICS" == 1 ]]; then here+=(-e TENSORFOLD_PHASE_METRICS=1); fi
 for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")

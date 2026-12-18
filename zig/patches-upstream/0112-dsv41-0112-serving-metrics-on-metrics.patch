@@ -1,0 +1,451 @@
+From 9a395e15e7277f7249d79f1d8b8ab6cf3ec8cb11 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Thu, 17 Dec 2026 17:22:52 -0800
+Subject: [PATCH 112/113] dsv41: 0112 serving metrics on /metrics
+
+Render fixed-cardinality counters and distributions on the same /metrics
+route already scraped by OpenTelemetry. Count public HTTP replies, visible
+text gaps, restored rows, memory and disk session outcomes, Engram reads,
+vision reuse, KV pool occupancy and per-round prefill/decode time.
+Scrapes never read mutable GPU state: producers publish atomic snapshots.
+Rendered when TENSORFOLD_PHASE_METRICS=1.
+---
+ .../deepseek_v41/engram_rows_linux.zig        |   2 +
+ zig/src/families/deepseek_v41/sched_host.zig  |  10 +-
+ .../families/deepseek_v41/serve_engine.zig    |   3 +
+ .../families/deepseek_v41/sessions_gpu.zig    |  17 +-
+ zig/src/families/deepseek_v41/target.zig      |  15 ++
+ zig/src/server/chat.zig                       |   2 +
+ zig/src/server/chat_generation.zig            |  19 ++
+ zig/src/server/main.zig                       |   1 +
+ zig/src/server/server.zig                     |   3 +-
+ zig/src/server/spark_metrics.zig              | 176 ++++++++++++++++++
+ zig/src/server/status_routes.zig              |   1 +
+ zig/src/sessions/disk.zig                     |   1 +
+ 12 files changed, 247 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/server/spark_metrics.zig
+
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 34b8e02e..8f5735ea 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -164,6 +164,8 @@ pub const Rows = struct {
+ 
+     fn rowsFn(p: *anyopaque, li: usize, idx: []const i64, dim: usize, out: []u16) anyerror!void {
+         const r: *Rows = @ptrCast(@alignCast(p));
++        const began_ns = nowNs();
++        defer if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.engram(r.stats, nowNs() -| began_ns);
+         return r.rows(li, idx, dim, out);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index ba3afaca..f549a5a7 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -207,7 +207,15 @@ pub const SchedHost = struct {
+     }
+ 
+     fn after(ctx: *anyopaque, piece_s: f64, decode_s: f64) void {
+-        self(ctx).p.after(piece_s, decode_s);
++        const h = self(ctx);
++        h.p.after(piece_s, decode_s);
++        if (@hasDecl(@import("root"), "spark_metrics")) {
++            const m = @import("root").spark_metrics;
++            if (h.gt.sessions) |ss| m.pool(ss.store.pool);
++            if (piece_s > 0) m.elapsed(.round_prefill_seconds, piece_s);
++            if (decode_s > 0) m.elapsed(.round_decode_seconds, decode_s);
++            m.set(.prefilling_decode_debt_ns, @intFromFloat(@max(0, h.p.fair.debt) * 1e9));
++        }
+     }
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..4e2fe5ce 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -165,6 +165,9 @@ pub const Served = struct {
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
++        if (@hasDecl(@import("root"), "spark_metrics")) {
++            if (m.sessions) |ss| @import("root").spark_metrics.sessions(&ss.store);
++        }
+         s.vision_sc = null;
+         if (@import("sys").environment.rawText("TF_DSV41_VISION_ADDR")) |raw_va| {
+             const vs_mod = @import("vision_sidecar.zig");
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index cabd079c..155afbba 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -260,6 +260,7 @@ pub const Sessions = struct {
+         try s.f.runner.stream.synchronize();
+         try s.kx.dev.io.synchronize();
+         try s.store.settleAll();
++        if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.sessions(&s.store);
+     }
+     pub fn close(s: *Sessions) !void {
+         try s.drain();
+@@ -420,6 +421,7 @@ pub const Sessions = struct {
+         try s.reset();
+         // the residency budget past the save: the least recently used chats parked (streamed) or dropped
+         try s.store.settleAll();
++        if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.sessions(&s.store);
+         return id;
+     }
+ 
+@@ -438,6 +440,7 @@ pub const Sessions = struct {
+             return e;
+         };
+         try s.store.settleAll();
++        if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.sessions(&s.store);
+         return id;
+     }
+ 
+@@ -488,7 +491,14 @@ pub const Sessions = struct {
+         try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
+         try s.applyAdmit(need, spills);
+         s.ds_valid[s.cur()] = 0;
++        const start = std.Io.Clock.awake.now(s.io).toNanoseconds();
+         var r = try s.resumeHit(prompt, hit);
++        if (@hasDecl(@import("root"), "spark_metrics")) {
++            const m = @import("root").spark_metrics;
++            if (hit != null) m.duration(.session_restore_seconds, @intCast(@max(0, std.Io.Clock.awake.now(s.io).toNanoseconds() - start)));
++            m.noteResume(prompt.len, r.at, r.damaged, if (hit) |h| h.ram else false, s.store.disk != null);
++            m.sessions(&s.store);
++        }
+         r.miss = miss;
+         return r;
+     }
+@@ -506,8 +516,13 @@ pub const Sessions = struct {
+     }
+ 
+     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+-        for (spills) |id| _ = try s.store.evict(id);
++        defer if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.set(.spill_writes_pending, 0);
++        for (spills) |id| {
++            _ = try s.store.evict(id);
++            if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.set(.spill_writes_pending, s.store.pending.items.len);
++        }
+         try s.store.settleAll();
++        if (@hasDecl(@import("root"), "spark_metrics")) @import("root").spark_metrics.sessions(&s.store);
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+     }
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 8ab00fd4..de9efcbd 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -434,15 +434,30 @@ pub const GpuTarget = struct {
+             const damaged = r.damaged or !fits;
+             if (damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+             t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
++            noteVision(&media.plan, if (damaged) 0 else r.at);
+             return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
+         }
+         const before = ss.stats.damaged;
+         const r = try @import("request_admission.zig").resumeRequest(ss, probe, media.plan.spans, (max_new orelse 0) + (ids.len - probe.len));
+         const damaged = ss.stats.damaged != before;
+         t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
++        noteVision(&media.plan, if (damaged) 0 else r.at);
+         return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
+     }
+ 
++    /// 0097: an image prompt's reuse on /metrics: its images, those whose rows the resume at `at` restored, and a
++    /// prompt whose images were all restored (no piece reads one, so `visionFor` never uploads its rows).
++    fn noteVision(plan: *const vp.Plan, at: u64) void {
++        if (!@hasDecl(@import("root"), "spark_metrics") or plan.spans.len == 0) return;
++        const m = @import("root").spark_metrics;
++        var restored: u64 = 0;
++        for (plan.spans) |sp| restored += @intFromBool(sp[1] <= at);
++        m.add(.vision_prompts_total, 1);
++        m.add(.vision_images_total, plan.spans.len);
++        m.add(.vision_images_restored_total, restored);
++        if (restored == plan.spans.len) m.add(.vision_uploads_skipped_total, 1);
++    }
++
+     /// TF_DSV41_SESSION_MARKS in pieces: the prompt's mark rows (0090's cuts; `piece` snapshots there). Off: only
+     /// the planner's save moved before an image it falls inside (`Plan.setFinal`), else none.
+     fn markPieces(t: *GpuTarget, slot: u32, n: usize, at: u64, hints: iface.Marks) void {
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 93138449..0609f995 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -585,6 +585,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     srv.release(preparing, null); // a background request waits only while a foreground one prepares
+     preparing = false;
+     var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
++    if (srv.config.phase_metrics) gen.visible_start_ns = received;
++    defer if (gen.visible_gaps != 0) @import("spark_metrics.zig").duration(.visible_max_gap_seconds, gen.visible_max_ns);
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 8e688f30..4c512b9f 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -81,6 +81,10 @@ pub const Generation = struct {
+     streaming_done: bool = false,
+     wrote_ns: ?i96 = null,
+     first_ns: ?i96 = null,
++    visible_start_ns: ?i96 = null,
++    visible_last_ns: ?i96 = null,
++    visible_max_ns: u64 = 0,
++    visible_gaps: u64 = 0,
+     last_ns: ?i96 = null,
+     reason: ?[]const u8 = null, // the server ended the reply (a stop string, the length) before the engine said so
+     engine_done: bool = false,
+@@ -274,6 +278,21 @@ pub const Generation = struct {
+             return error.Cancelled;
+         };
+         g.wrote_ns = nowNs(g.srv.io);
++        if (g.visible_start_ns) |start| {
++            const content = if (delta == .string) delta.string else if (delta == .object) delta.strField("content") orelse "" else "";
++            if (content.len == 0) return;
++            const now = g.wrote_ns.?;
++            const metrics = @import("spark_metrics.zig");
++            metrics.add(.stream_visible_chunks_total, 1);
++            if (g.visible_last_ns) |prev| {
++                const gap: u64 = @intCast(@max(0, now - prev));
++                g.visible_gaps += 1;
++                g.visible_max_ns = @max(gap, g.visible_max_ns);
++                metrics.duration(.visible_chunk_gap_seconds, gap);
++                if (gap >= 2 * std.time.ns_per_s) metrics.add(.stream_visible_stalls_total, 1);
++            } else metrics.duration(.visible_ttft_seconds, @intCast(@max(0, now - start)));
++            g.visible_last_ns = now;
++        }
+     }
+ 
+     /// A new prompt progress count to the sink; a client that leaves cancels the reply.
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 56710451..5ee8ab3a 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -1,4 +1,5 @@
+ //! ``tensorfold-native``: ``capabilities --json`` for the Python switch, and ``serve MODEL [flags]`` with no Python.
++pub const spark_metrics = @import("spark_metrics.zig");
+ const std = @import("std");
+ const json = @import("json");
+ const cli = @import("cli.zig");
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index aeabf976..80165aaf 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -493,7 +493,8 @@ pub const Server = struct {
+         var browser = srv.config.browser;
+         browser.loopback_bind = loopback_bind;
+         conn.auth_enabled = srv.keys != null and srv.keys.?.enabled();
+-        if (conn.auth_enabled) conn.hook = .{ .ctx = srv, .call = countReply };
++        // with keys (as before), or with the serving metrics on (0112): replies by status, "unauthenticated" without keys
++        if (conn.auth_enabled or srv.config.phase_metrics) conn.hook = .{ .ctx = srv, .call = countReply };
+         var arena: std.heap.ArenaAllocator = .init(srv.gpa);
+         defer arena.deinit();
+         var first = true;
+diff --git a/zig/src/server/spark_metrics.zig b/zig/src/server/spark_metrics.zig
+new file mode 100644
+index 00000000..f2808fca
+--- /dev/null
++++ b/zig/src/server/spark_metrics.zig
+@@ -0,0 +1,176 @@
++//! Publisher for the single-model DSV4.1 server. Producers own their mutable
++//! engine state. The HTTP scrape only reads fixed-size atomic snapshots.
++const std = @import("std");
++const A = std.atomic.Value(u64);
++const Counter = enum {
++    vision_prompts_total,
++    vision_images_total,
++    vision_images_restored_total,
++    vision_uploads_skipped_total,
++    prompt_cache_memory_hits,
++    prompt_cache_disk_hits,
++    prompt_cache_memory_misses,
++    prompt_cache_disk_lookups,
++    prompt_cache_restores_begun,
++    prompt_cache_restores_failed,
++    prompt_cache_kept,
++    prompt_cache_duplicates_total,
++    prompt_cache_evicted,
++    prompt_cache_covered_drops_total,
++    prompt_cache_chats_evicted_total,
++    prompt_cache_restored_tokens,
++    prompt_cache_cached_tokens,
++    prompt_cache_computed_tokens,
++    prompt_cache_parked,
++    prompt_cache_delta_parks_total,
++    prompt_cache_park_ns_total,
++    prompt_cache_restore_ns_total,
++    spill_writes_committed,
++    spill_reads,
++    spill_written_bytes,
++    spill_read_bytes,
++    spill_bad_files_total,
++    spill_evicted,
++    spill_old_format_files,
++    engram_hits_total,
++    engram_waited_total,
++    engram_misses_total,
++    engram_issued_total,
++    engram_reads_total,
++    engram_bytes_total,
++    engram_wait_ns_total,
++    stream_visible_chunks_total,
++    stream_visible_stalls_total,
++};
++const Gauge = enum { kv_shard_ranks, kv_pool_pages, kv_free_pages, kv_available_pages, kv_reserved_pages, spill_staging_bytes, prompt_cache_entries, prompt_cache_bounded_bytes, spill_stored_bytes, spill_cap_bytes, spill_points, spill_writes_pending, prefilling_decode_debt_ns };
++const Duration = enum { engram_lookup_seconds, session_restore_seconds, visible_ttft_seconds, visible_chunk_gap_seconds, visible_max_gap_seconds, round_prefill_seconds, round_decode_seconds };
++const latency = [_]u64{ 10000, 50000, 100000, 250000, 500000, 1000000, 5000000, 10000000, 25000000, 50000000, 100000000, 250000000, 500000000, 1000000000, 2000000000, 5000000000, 10000000000, 30000000000, 60000000000, 120000000000 };
++const depth = [_]u64{ 0, 10, 25, 50, 75, 90, 95, 99, 100 };
++
++fn Distribution(comptime edges: []const u64, comptime divisor: f64) type {
++    return struct {
++        bins: [edges.len + 1]A = @splat(.init(0)),
++        sum: A = .init(0),
++        fn observe(h: *@This(), v: u64) void {
++            var i: usize = 0;
++            while (i < edges.len and v > edges[i]) i += 1;
++            _ = h.sum.fetchAdd(v, .monotonic);
++            _ = h.bins[i].fetchAdd(1, .monotonic);
++        }
++        fn render(h: *const @This(), w: *std.Io.Writer, name: []const u8) !void {
++            try w.print("# TYPE tensorfold:{s} histogram\n", .{name});
++            var total: u64 = 0;
++            for (edges, 0..) |edge, i| {
++                total += h.bins[i].load(.monotonic);
++                try w.print("tensorfold:{s}_bucket{{le=\"{d}\"}} {d}\n", .{ name, @as(f64, @floatFromInt(edge)) / divisor, total });
++            }
++            total += h.bins[edges.len].load(.monotonic);
++            try w.print("tensorfold:{s}_bucket{{le=\"+Inf\"}} {d}\ntensorfold:{s}_count {d}\ntensorfold:{s}_sum {d}\n", .{ name, total, name, total, name, @as(f64, @floatFromInt(h.sum.load(.monotonic))) / divisor });
++        }
++    };
++}
++const Times = Distribution(&latency, 1e9);
++const Stats = struct {
++    counters: [std.enums.values(Counter).len]A = @splat(.init(0)),
++    gauges: [std.enums.values(Gauge).len]A = @splat(.init(0)),
++    durations: [std.enums.values(Duration).len]Times = @splat(.{}),
++    resumes: Distribution(&depth, 1) = .{},
++};
++var state: Stats = .{};
++pub fn add(k: Counter, v: u64) void {
++    _ = state.counters[@backingInt(k)].fetchAdd(v, .monotonic);
++}
++fn publish(k: Counter, v: u64) void {
++    state.counters[@backingInt(k)].store(v, .monotonic);
++}
++pub fn set(k: Gauge, v: u64) void {
++    state.gauges[@backingInt(k)].store(v, .monotonic);
++}
++pub fn duration(k: Duration, ns: u64) void {
++    state.durations[@backingInt(k)].observe(ns);
++}
++pub fn elapsed(k: Duration, seconds: f64) void {
++    duration(k, @intFromFloat(@max(0, seconds) * 1e9));
++}
++
++pub fn engram(st: anytype, ns: u64) void {
++    duration(.engram_lookup_seconds, ns);
++    publish(.engram_hits_total, st.hits);
++    publish(.engram_waited_total, st.waited);
++    publish(.engram_misses_total, st.misses);
++    publish(.engram_issued_total, st.issued);
++    publish(.engram_reads_total, st.reads);
++    publish(.engram_bytes_total, st.bytes);
++    publish(.engram_wait_ns_total, st.wait_ns);
++}
++
++// Called on the serving thread. The collector never touches the live pool.
++pub fn pool(p: anytype) void {
++    set(.kv_shard_ranks, p.world);
++    set(.kv_pool_pages, p.npages);
++    set(.kv_free_pages, p.freePages());
++    set(.kv_available_pages, p.available());
++    var reserved: u64 = 0;
++    for (p.reserved[0..p.world]) |v| reserved += v;
++    set(.kv_reserved_pages, reserved);
++}
++
++// Called from the session owner only after the tier jobs settle.
++pub fn sessions(s: anytype) void {
++    pool(s.pool);
++    const st = s.stats;
++    publish(.prompt_cache_kept, st.saves);
++    publish(.prompt_cache_duplicates_total, st.dups);
++    publish(.prompt_cache_evicted, st.drops);
++    publish(.prompt_cache_covered_drops_total, st.covered_drops);
++    publish(.prompt_cache_chats_evicted_total, st.chat_evictions);
++    publish(.prompt_cache_parked, st.parks);
++    publish(.prompt_cache_delta_parks_total, st.delta_parks);
++    publish(.prompt_cache_park_ns_total, st.park_ns);
++    publish(.prompt_cache_restore_ns_total, st.restore_ns);
++    set(.prompt_cache_entries, s.ram_count);
++    set(.prompt_cache_bounded_bytes, s.bounded_total);
++    if (s.disk) |d| {
++        set(.spill_staging_bytes, d.staging.size * d.staging.count);
++        publish(.spill_old_format_files, d.stats.old_format);
++        set(.spill_cap_bytes, d.opts.budget);
++        set(.spill_stored_bytes, d.used);
++        set(.spill_points, d.by_key.count());
++        publish(.spill_writes_committed, d.stats.writes);
++        publish(.spill_reads, d.stats.reads);
++        publish(.spill_written_bytes, d.stats.bytes_written);
++        publish(.spill_read_bytes, d.stats.bytes_read);
++        publish(.spill_bad_files_total, d.stats.bad);
++        publish(.spill_evicted, d.stats.evicted);
++    }
++}
++pub fn noteResume(n: u64, rows: u64, failed: bool, ram: bool, disk_enabled: bool) void {
++    if (n == 0) return;
++    state.resumes.observe(100 * rows / n);
++    add(.prompt_cache_cached_tokens, rows);
++    add(.prompt_cache_computed_tokens, n - rows);
++    if (!ram) {
++        add(.prompt_cache_memory_misses, 1);
++        if (disk_enabled) add(.prompt_cache_disk_lookups, 1);
++    }
++    if (failed or rows > 0) add(.prompt_cache_restores_begun, 1);
++    if (failed) add(.prompt_cache_restores_failed, 1) else if (rows > 0) {
++        add(if (ram) .prompt_cache_memory_hits else .prompt_cache_disk_hits, 1);
++        if (!ram) add(.prompt_cache_restored_tokens, rows);
++    }
++}
++pub fn render(w: *std.Io.Writer) !void {
++    for (std.enums.values(Counter), &state.counters) |k, *v| try w.print("# TYPE tensorfold:{s} counter\ntensorfold:{s} {d}\n", .{ @tagName(k), @tagName(k), v.load(.monotonic) });
++    for (std.enums.values(Gauge), &state.gauges) |k, *v| try w.print("# TYPE tensorfold:{s} gauge\ntensorfold:{s} {d}\n", .{ @tagName(k), @tagName(k), v.load(.monotonic) });
++    for (std.enums.values(Duration), &state.durations) |k, *h| try h.render(w, @tagName(k));
++    try state.resumes.render(w, "prompt_cache_resume_depth_percent");
++}
++test "duration buckets are cumulative and include the overflow bin" {
++    var h: Times = .{};
++    h.observe(2000000000);
++    h.observe(150000000000);
++    var buf = std.Io.Writer.Allocating.init(std.testing.allocator);
++    defer buf.deinit();
++    try h.render(&buf.writer, "gap");
++    for ([_][]const u8{ "gap_bucket{le=\"2\"} 1\n", "gap_bucket{le=\"+Inf\"} 2\n", "gap_count 2\n", "gap_sum 152\n" }) |needle| try std.testing.expect(std.mem.indexOf(u8, buf.written(), needle) != null);
++}
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505..d90dc76a 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -209,6 +209,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     }
+     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
++    if (srv.config.phase_metrics) @import("spark_metrics.zig").render(&out.writer) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0b..be5078e5 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -374,6 +374,7 @@ pub const Disk = struct {
+         }
+         try op.wait();
+         if (!f.direct) _ = linux.fadvise(f.fd, 0, 0, linux.POSIX_FADV.DONTNEED);
++        d.stats.reads += 1;
+         d.stats.bytes_read += bytes;
+         if (!want_blobs) {
+             out.deinit(d.gpa);
+-- 
+2.56.1
+
