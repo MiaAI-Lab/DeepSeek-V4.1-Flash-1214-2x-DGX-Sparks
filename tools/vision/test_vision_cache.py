@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the bounded CPU LRU embedding cache in tools/vision/vision_encoder.py.
+"""Unit tests for the vision embedding cache, reply framing and buffer lifetime.
 
 Runs on plain host Python (no GPU, PyTorch, or Pillow required) by stubbing the
 torch/PIL/model imports around an isolated load of vision_encoder.py.
@@ -7,7 +7,11 @@ torch/PIL/model imports around an isolated load of vision_encoder.py.
 
 import hashlib
 import importlib.util
+import io
+import json
+import struct
 import sys
+import tracemalloc
 import types
 import unittest
 from pathlib import Path
@@ -101,19 +105,90 @@ class VisionLruCacheTests(unittest.TestCase):
         mod.torch.cuda.empty_cache = lambda: empty_cache_calls.append(1)
         return encode_calls, empty_cache_calls
 
+    def test_one_batch_in_memory_and_no_reply_held_between_reads(self):
+        mod = _load_encoder(["--cache-mib", "0"])
+        size = 2 << 20
+        self._wire_stubs(mod, blob_size=size)
+        mod.fetch = lambda rec: b"img"
+        body = b'{"images":[{},{}]}'
+        requests = io.BytesIO((struct.pack("<I", len(body)) + body) * 2)
+        idle = []
+
+        class Sink:
+            sent = 0
+
+            def recv(self, n):
+                if self.sent and n == 4:
+                    idle.append(tracemalloc.get_traced_memory()[0] - baseline)
+                return requests.read(n)
+
+            def sendall(self, buf):
+                self.sent += len(buf)
+
+        # Trace only the handler. The sink counts bytes without copying them.
+        sink = Sink()
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            baseline = tracemalloc.get_traced_memory()[0]
+            mod.H(sink, None, None)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertGreater(sink.sent, 4 * size)
+        if not tracing:  # an external tracer may have recorded an earlier peak
+            self.assertLess(peak, 3 * size)  # two blobs plus slack, no full copy
+        self.assertEqual(len(idle), 2)
+        self.assertLess(max(idle), size)
+
+    def test_reply_framing_across_mixed_requests(self):
+        mod = _load_encoder(["--cache-mib", "1"])
+        enc, _ = self._wire_stubs(mod, blob_size=32)
+        mod.fetch = lambda rec: rec.encode()
+        mod.decode_videos = lambda req: [{"frames": []}]
+        requests, replies = io.BytesIO(), io.BytesIO()
+        for req in ({"images": ["A", "B", "A"]}, {"ping": True},
+                    {"images": ["A", "B"], "max_rows": 15}, {"videos": [{}]}, {"images": ["B"]}):
+            body = json.dumps(req).encode()
+            requests.write(struct.pack("<I", len(body)) + body)
+        requests.seek(0)
+        mod.H(types.SimpleNamespace(recv=requests.read, sendall=replies.write), None, None)
+        replies.seek(0)
+
+        def reply():
+            n, = struct.unpack("<I", replies.read(4))
+            hdr = json.loads(replies.read(n))
+            size, = struct.unpack("<Q", replies.read(8))
+            return hdr, replies.read(size)
+
+        a, b = bytes([1]) * 32, bytes([2]) * 32
+        hdr, payload = reply()
+        self.assertTrue(hdr["ok"])
+        self.assertEqual([i["rows"] for i in hdr["images"]], [10, 10, 10])
+        self.assertEqual(payload, a + b + a)
+        self.assertEqual(reply(), ({"ok": True}, b""))
+        err, payload = reply()
+        self.assertEqual((err["ok"], err["code"], payload), (False, "too_many_rows", b""))
+        self.assertEqual(reply(), ({"ok": True, "videos": [{"frames": []}]}, b""))
+        self.assertEqual(reply()[1], b)
+        self.assertEqual(replies.read(), b"")
+        self.assertEqual(len(enc), 2)
+
     def test_hit_miss_lru_eviction_and_cuda_skip(self):
         mod = _load_encoder(["--model", str(ENCODER_PATH.parent), "--cache-mib", "1"])
         enc, cuda_flush = self._wire_stubs(mod, blob_size=400 << 10, rows=10)
 
         # Cold miss -> encodes and flushes CUDA cache
-        out1, b1 = mod.handle({"images": [{"raw": b"imgA"}]})
+        out1, (b1,) = mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual(len(enc), 1)
         self.assertEqual(len(cuda_flush), 1)
         self.assertEqual(len(b1), 400 << 10)
         self.assertEqual(mod._cache_bytes, 400 << 10)
 
         # Repeat -> cache hit, no ViT call, no CUDA flush, identical bytes & hash
-        out2, b2 = mod.handle({"images": [{"raw": b"imgA"}]})
+        out2, (b2,) = mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual(len(enc), 1)
         self.assertEqual(len(cuda_flush), 1)
         self.assertEqual(b2, b1)
@@ -156,7 +231,7 @@ class VisionLruCacheTests(unittest.TestCase):
             return _FakeSpan(10, b"\xaa" * (2 << 20)), grid
 
         mod.encode = huge_encode
-        _, blob = mod.handle({"images": [{"raw": b"huge"}]})
+        _, (blob,) = mod.handle({"images": [{"raw": b"huge"}]})
         self.assertEqual(len(blob), 2 << 20)
         # Existing entry retained, oversized entry not cached, byte count unchanged
         self.assertIn(hashlib.sha256(b"small").digest(), mod._cache)
@@ -188,10 +263,10 @@ class VisionLruCacheTests(unittest.TestCase):
         enc, cuda_flush = self._wire_stubs(mod, blob_size=200 << 10, rows=10)
         mod.handle({"images": [{"raw": b"imgA"}]})
         self.assertEqual((len(enc), len(cuda_flush)), (1, 1))
-        out, blob = mod.handle({"images": [{"raw": b"imgA"}, {"raw": b"imgB"}]})
+        out, blobs = mod.handle({"images": [{"raw": b"imgA"}, {"raw": b"imgB"}]})
         self.assertEqual((len(enc), len(cuda_flush)), (2, 2))
         self.assertEqual(len(out), 2)
-        self.assertEqual(len(blob), 400 << 10)
+        self.assertEqual([len(blob) for blob in blobs], [200 << 10, 200 << 10])
 
         # Idle unload clears cached embeddings
         with mod._lock:

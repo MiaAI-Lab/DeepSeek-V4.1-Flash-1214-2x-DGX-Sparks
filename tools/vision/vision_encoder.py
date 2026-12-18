@@ -327,6 +327,7 @@ def row_limit(req):
 
 
 def handle(req):
+    """Return image metadata and a matching list of BF16 buffers in request order."""
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
@@ -376,7 +377,7 @@ def handle(req):
             if did_cuda:
                 gc.collect()
                 torch.cuda.empty_cache()
-    return out, b"".join(blobs)
+    return out, blobs
 
 
 def recv_exact(s, n):
@@ -391,7 +392,6 @@ def recv_exact(s, n):
 
 class H(socketserver.BaseRequestHandler):
     def handle(self):
-        global _last
         s = self.request
         while True:
             try:
@@ -400,32 +400,43 @@ class H(socketserver.BaseRequestHandler):
                 return
             if n > (256 << 20):
                 return
-            try:
-                req = json.loads(recv_exact(s, n))
-                if req == {"ping": True}:
-                    # Never take the encoder or decoder locks or extend the idle unload timer.
-                    pong = b'{"ok":true}'
-                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
-                    continue
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+            # Drop request and reply buffers before waiting for another frame.
+            self._reply(n)
+
+    def _reply(self, n):
+        global _last
+        s = self.request
+        blobs = ()
+        try:
+            req = json.loads(recv_exact(s, n))
+            if req == {"ping": True}:
+                # Never take the encoder or decoder locks or extend the idle unload timer.
+                pong = b'{"ok":true}'
+                s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                return
+            if "videos" in req:
+                try:
+                    hdr = {"ok": True, "videos": decode_videos(req)}
+                except MediaError:
+                    raise
+                except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                    log("video error:", repr(e))
+                    raise MediaError("the video could not be processed") from e
+            else:
+                imgs, blobs = handle(req)
+                hdr = {"ok": True, "images": imgs}
+        except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+            log("error:", repr(e))
+            hdr = {"ok": False, "error": str(e)[:500]}
+            if isinstance(e, TooManyRows):
+                hdr["code"] = "too_many_rows"
+        _last = time.time()
+        j = json.dumps(hdr).encode()
+        # One length-prefixed payload on the wire, without a second batch-sized
+        # allocation. All images have passed the row limit before the first write.
+        s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", sum(map(len, blobs))))
+        for blob in blobs:
+            s.sendall(blob)
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
