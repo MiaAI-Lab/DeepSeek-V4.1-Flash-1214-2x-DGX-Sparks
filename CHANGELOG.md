@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Patch `0111`**: Recover `<tool_call>NAME{...}</tool_call>` and absorb adjacent `<tool_call>` wrappers around DSML in whole and streamed chat replies without changing tool validation or grammar selection.
+
 ## 2026-12-18 (v1.4.5)
 
 - **Patch `0107`** (PR [#247](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/247)): Reuse an earlier shared system boundary in `kv/marks.zig` when a short user turn places the prompt end mark within `Rules.gap` (default 512 rows) of the last system mark.

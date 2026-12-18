@@ -1,0 +1,692 @@
+server: recover named JSON calls and absorb wrappers around DSML
+
+What: When tools are offered, read a name followed by one JSON object in
+<tool_call> markup. Treat an adjacent wrapper as part of a DSML envelope,
+including an optional or stray closer. Share call validation across whole
+replies and SSE without changing the grammar, inference, or tool limits.
+Switch: none.
+Default: on.
+Measured: Zig 0.17.0 host parser, chat JSON/SSE and streaming regression
+steps. Tests-only baseline: 290/299 passed, 9 failed. With the fix:
+299/299 passed, including per-token and batched chat output. No GPU runs.
+
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index a4e29ed8..cfcf4333 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -280,14 +280,17 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
+             },
+         }
+         try out.appendSlice(a, text[pos..start.?]);
+-        const end = findTag(text, after, o.calls[which][1]) orelse {
++        const dsml = @import("tool_dsml.zig");
++        const opener: ?dsml.Opener = if (which == 0) dsml.openerAfter(text, after) else if (dsml.openedBy(text[start.?..])) |sp| .{ .at = start.?, .spelling = sp } else null;
++        const closed = if (opener) |block| dsml.blockEnd(text, block) else if (findTag(text, after, o.calls[which][1])) |end| end + o.calls[which][1].len else null;
++        const end = closed orelse {
+             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
+             if (finished) try out.appendSlice(a, text[start.?..]);
+             return out.items;
+         };
+         // Final parsing may retain this envelope, so later prose must not overtake it.
+         if (defer_closed) return out.items;
+-        pos = end + o.calls[which][1].len;
++        pos = if (opener != null) dsml.wrapperEnd(text, end) else end;
+         search = pos;
+         code.jumpTo(pos);
+     }
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 0e5ac470..74a5cb6b 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -261,6 +261,7 @@ test {
+     _ = @import("loop_stop_test.zig");
+     _ = @import("late_system_test.zig");
+     _ = @import("tool_prose_code_http_test.zig");
++    _ = @import("tool_call_wrapper_http_test.zig");
+     _ = @import("compact.zig");
+     _ = @import("compact_test.zig");
+     _ = @import("private_files_test.zig");
+diff --git a/zig/src/server/tool_call_wrapper_http_test.zig b/zig/src/server/tool_call_wrapper_http_test.zig
+new file mode 100644
+index 00000000..5741064f
+--- /dev/null
++++ b/zig/src/server/tool_call_wrapper_http_test.zig
+@@ -0,0 +1,176 @@
++//! Chat JSON and SSE agree on tool-call wrappers, including when the tags are split across token rounds.
++const std = @import("std");
++const json = @import("json");
++const server = @import("root.zig");
++const openai = @import("openai.zig");
++const http = @import("http_conn.zig");
++const pre = @import("stream_preflight_test.zig");
++const Wire = @import("image_test_harness.zig").Wire;
++const t = std.testing;
++const Allocator = std.mem.Allocator;
++
++const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
++const args = "{\"city\":\"Paris\"}";
++const named = "<tool_call>get_weather" ++ args ++ "</tool_call>";
++const dsml = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++
++const Seen = struct {
++    content: std.ArrayList(u8) = .empty,
++    calls: std.ArrayList(Call) = .empty,
++    finish: []const u8 = "",
++    unoffered: i64 = 0,
++    malformed: i64 = 0,
++
++    const Call = struct { name: []const u8, arguments: std.ArrayList(u8) = .empty };
++
++    fn collect(s: *Seen, a: Allocator, payload: json.Value, stream: bool) !void {
++        if (payload.get("tensorfold")) |tf| if (tf.get("kept_tool_calls")) |kept| {
++            s.unoffered = kept.get("unoffered").?.int64().?;
++            s.malformed = kept.get("malformed").?.int64().?;
++        };
++        const choices = payload.get("choices").?.array;
++        if (choices.len == 0) return;
++        const choice = choices[0];
++        if (choice.strField("finish_reason")) |reason| s.finish = reason;
++        const piece = choice.get(if (stream) "delta" else "message").?;
++        if (piece.strField("content")) |text| try s.content.appendSlice(a, text);
++        if (piece.get("tool_calls")) |field| for (field.array) |call| {
++            const f = call.get("function").?;
++            const index = if (stream) std.math.cast(usize, call.get("index").?.int64().?).? else s.calls.items.len;
++            if (call.strField("id")) |id| {
++                try t.expect(id.len > 0);
++                try t.expectEqualStrings("function", call.strField("type").?);
++                try t.expectEqual(s.calls.items.len, index);
++                try s.calls.append(a, .{ .name = f.strField("name").? });
++            }
++            try t.expect(index < s.calls.items.len);
++            try s.calls.items[index].arguments.appendSlice(a, f.strField("arguments").?);
++        };
++    }
++};
++
++fn send(a: Allocator, srv: *server.Server, body: []const u8, stream: bool) !Seen {
++    var wire: Wire = .{ .a = a };
++    var headers = [_]http.Header{.{ .name = "Content-Length", .value = try std.fmt.allocPrint(a, "{d}", .{body.len}) }};
++    var conn: http.Conn = .{ .fd = -1, .peer = "", .buf = try a.dupe(u8, body), .end = body.len, .gpa = a, .version = "HTTP/1.1", .method = "POST", .path = "/v1/chat/completions", .headers = &headers, .write_hooks = .{ .ctx = &wire, .write = Wire.write } };
++    openai.post(srv, &conn, a, true);
++    const raw = wire.bytes.items;
++    try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 "));
++    const at = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHttpHead;
++    var seen: Seen = .{};
++    if (stream) {
++        try t.expect(std.mem.indexOf(u8, raw[0..at], "text/event-stream") != null);
++        var lines = std.mem.splitScalar(u8, raw[at + 4 ..], '\n');
++        var done = false;
++        while (lines.next()) |line| {
++            if (!std.mem.startsWith(u8, line, "data: ")) continue;
++            const event = std.mem.trimEnd(u8, line[6..], "\r");
++            if (std.mem.eql(u8, event, "[DONE]")) {
++                done = true;
++                break;
++            }
++            try seen.collect(a, (try json.parse(a, event)).ok, true);
++        }
++        try t.expect(done);
++    } else try seen.collect(a, (try json.parse(a, raw[at + 4 ..])).ok, false);
++    return seen;
++}
++
++const Case = struct {
++    reply: []const u8,
++    content: []const u8 = "",
++    arguments: []const []const u8 = &.{args},
++    offer: bool = true,
++    single: bool = false,
++    unoffered: i64 = 0,
++    malformed: i64 = 0,
++};
++
++fn expectReply(c: Case) !void {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: pre.TestText = .{};
++    var backend: pre.CallEngine = .{ .tokens = try pre.TestText.encode(undefined, a, c.reply, false) };
++    const srv = try server.Server.init(t.allocator, t.io, backend.engine(), text.text(), .{
++        .served_name = "test-model",
++        .model_ids = &.{"test-model"},
++        .enable_thinking = false,
++        .use_drafts = false,
++    }, null);
++    defer srv.deinit();
++    const body = try std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":1024", if (c.offer) tools else "", if (c.single) ",\"parallel_tool_calls\":false" else "" });
++    const whole = try send(a, srv, try std.mem.concat(a, u8, &.{ body, "}" }), false);
++    var matched = true;
++    for ([_]bool{ false, true }) |batched| {
++        backend.batched = batched;
++        const live = try send(a, srv, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), true);
++        check(c, live) catch {
++            matched = false;
++        };
++    }
++    try check(c, whole);
++    try t.expect(matched);
++}
++
++fn check(c: Case, seen: Seen) !void {
++    try t.expectEqualStrings(c.content, seen.content.items); // also catches a control tag split across deltas
++    try t.expectEqual(c.arguments.len, seen.calls.items.len);
++    for (c.arguments, seen.calls.items) |want, call| {
++        try t.expectEqualStrings("get_weather", call.name);
++        try t.expectEqualStrings(want, call.arguments.items);
++    }
++    try t.expectEqualStrings(if (c.arguments.len == 0) "stop" else "tool_calls", seen.finish);
++    try t.expectEqual(c.unoffered, seen.unoffered);
++    try t.expectEqual(c.malformed, seen.malformed);
++}
++
++test "tool visibility HTTP: S1 name plus object" {
++    try expectReply(.{ .reply = named });
++}
++
++test "tool visibility HTTP: S2 DSML wrapper without a closer" {
++    try expectReply(.{ .reply = "<tool_call>\n" ++ dsml });
++}
++
++test "tool visibility HTTP: S3 DSML wrapper with a closer" {
++    try expectReply(.{ .reply = "<tool_call>\n" ++ dsml ++ "\n</tool_call>" });
++}
++
++test "tool visibility HTTP: S4 stray closer after DSML" {
++    try expectReply(.{ .reply = dsml ++ "\n</tool_call>" });
++}
++
++test "tool visibility HTTP: S5 prose before name plus object" {
++    try expectReply(.{ .reply = "I'll check." ++ named, .content = "I'll check." });
++}
++
++test "tool visibility HTTP: wrapper calls respect single-call limits and ordered deltas" {
++    const second = "{\"city\":\"Rome\"}";
++    const reply = "Checking.\n<tool_call>\n" ++ dsml ++ "\n</tool_call>\n<tool_call>get_weather" ++ second ++ "</tool_call>";
++    try expectReply(.{ .reply = reply, .content = "Checking.", .arguments = &.{ args, second } });
++    try expectReply(.{ .reply = reply, .content = "Checking.", .single = true });
++}
++
++test "tool visibility HTTP: args only, unoffered, code spans, fences, no tools and replay stay content" {
++    const only = "<tool_call>" ++ args ++ "</tool_call>\n<tool_response>{\"temperature\":18}</tool_response>\nParis is 18°C.";
++    const unknown = "<tool_call>other_tool" ++ args ++ "</tool_call>";
++    const inline_code = "Use `<tool_call>` here.";
++    const fence = "Example:\n```xml\n" ++ named ++ "\n```\nDone.";
++    const replay = "The current temperature in Paris is **19.5°C**.";
++    try expectReply(.{ .reply = only, .content = only, .arguments = &.{}, .malformed = 1 });
++    try expectReply(.{ .reply = inline_code, .content = inline_code, .arguments = &.{} });
++    try expectReply(.{ .reply = fence, .content = fence, .arguments = &.{} });
++    try expectReply(.{ .reply = replay, .content = replay, .arguments = &.{} });
++    try expectReply(.{ .reply = named, .content = named, .arguments = &.{}, .offer = false });
++    try expectReply(.{ .reply = unknown, .content = unknown, .arguments = &.{}, .unoffered = 1 });
++}
++
++test "tool visibility HTTP: existing call formats and required-shaped DSML still agree" {
++    try expectReply(.{ .reply = "<tool_call>{\"name\":\"get_weather\",\"arguments\":" ++ args ++ "}</tool_call>" });
++    try expectReply(.{ .reply = "<tool_call><function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function></tool_call>" });
++    try expectReply(.{ .reply = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>" });
++    try expectReply(.{ .reply = "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>" });
++    try expectReply(.{ .reply = dsml });
++    try expectReply(.{ .reply = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>" });
++}
+diff --git a/zig/src/server/tool_call_wrapper_parse_test.zig b/zig/src/server/tool_call_wrapper_parse_test.zig
+new file mode 100644
+index 00000000..5296de17
+--- /dev/null
++++ b/zig/src/server/tool_call_wrapper_parse_test.zig
+@@ -0,0 +1,66 @@
++//! The wrapper's payload and envelope boundaries in the whole-reply parser.
++const std = @import("std");
++const json = @import("json");
++const parse = @import("tool_parse.zig").parse;
++const dsml = @import("tool_dsml.zig");
++const t = std.testing;
++
++const offered = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}},{\"type\":\"custom\",\"name\":\"raw_input\"}]";
++
++test "tool_parse.wrapper name and one object use ordinary call validation" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, offered)).ok.array;
++    const args = "{\"city\":\"Paris\",\"tag\":\"<tool_call> and </tool_call>\"}";
++    const accepted = try parse(a, "<tool_call> GET_WEATHER \u{3000}" ++ args ++ " </tool_call>", tools, null);
++    try t.expectEqualStrings("", accepted.content);
++    try t.expectEqual(@as(usize, 0), accepted.rejected_envelopes);
++    try t.expect(accepted.calls != null);
++    try t.expectEqual(@as(usize, 1), accepted.calls.?.len);
++    const f = accepted.calls.?[0].get("function").?;
++    try t.expectEqualStrings("get_weather", f.strField("name").?);
++    try t.expectEqualStrings(args, f.strField("arguments").?);
++
++    for ([_][]const u8{ "get_weather{} {}", "get_weather[]", "get_weather{} trailing", "get_weather{\"n\":NaN}", "raw_input{}" }) |payload| {
++        const reply = try std.mem.concat(a, u8, &.{ "<tool_call>", payload, "</tool_call>" });
++        const kept = try parse(a, reply, tools, null);
++        try t.expectEqualStrings(reply, kept.content);
++        try t.expect(kept.calls == null);
++        if (std.mem.eql(u8, payload, "get_weather[]")) {
++            // Not an object lead: the legacy bare-name reader keeps this as an unoffered name.
++            try t.expectEqual(@as(usize, 1), kept.kept_unoffered);
++        } else try t.expectEqual(@as(usize, 1), kept.kept_malformed);
++    }
++    const unknown = "<tool_call>not_offered{}</tool_call>";
++    const kept = try parse(a, unknown, tools, null);
++    try t.expectEqualStrings(unknown, kept.content);
++    try t.expect(kept.calls == null);
++    try t.expectEqual(@as(usize, 1), kept.kept_unoffered);
++    try t.expectEqualStrings("not_offered", kept.unoffered_names[0]);
++    const empty = "<tool_call>get_weather{}</tool_call>";
++    const limited = try parse(a, empty ++ empty, tools, 1);
++    try t.expectEqual(@as(usize, 1), limited.calls.?.len);
++    try t.expectEqualStrings("", limited.content);
++}
++
++test "tool_parse.wrapper DSML boundaries work in every spelling" {
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, offered)).ok.array;
++    for (dsml.spellings) |sp| {
++        const block = try std.mem.concat(a, u8, &.{ sp.open, sp.invoke_open, "get_weather\">", sp.invoke_close, sp.close });
++        for ([_][2][]const u8{ .{ "<tool_call>\u{a0}", "" }, .{ "<tool_call>\n", "\u{3000}</tool_call>" }, .{ "", "\t</tool_call>" } }) |wrap| {
++            const reply = try std.mem.concat(a, u8, &.{ "Before.", wrap[0], block, wrap[1], "After." });
++            const parsed = try parse(a, reply, tools, null);
++            try t.expectEqualStrings("Before.After.", parsed.content);
++            try t.expectEqual(@as(usize, 0), parsed.rejected_envelopes);
++            try t.expectEqual(@as(usize, 1), parsed.calls.?.len);
++            try t.expectEqualStrings("get_weather", parsed.calls.?[0].get("function").?.strField("name").?);
++        }
++        const separated = try std.mem.concat(a, u8, &.{ block, "Not adjacent: </tool_call>" });
++        const parsed = try parse(a, separated, tools, null);
++        try t.expectEqualStrings("Not adjacent: </tool_call>", parsed.content);
++    }
++}
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 296f6269..74156ea5 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -68,6 +68,19 @@ pub fn openedBy(text: []const u8) ?*const Spelling {
+     return null;
+ }
+
++/// A DSML opener immediately following a wrapper, with only whitespace between.
++pub fn openerAfter(text: []const u8, from: usize) ?Opener {
++    const rest = reply_text.pyLstrip(text[from..]);
++    return .{ .at = text.len - rest.len, .spelling = openedBy(rest) orelse return null };
++}
++
++/// A DSML closer may be followed by whitespace and a legacy wrapper closer.
++pub fn wrapperEnd(text: []const u8, end: usize) usize {
++    const tail = reply_text.pyLstrip(text[end..]);
++    const close = reply_text.calls[0][1];
++    return if (std.ascii.startsWithIgnoreCase(tail, close)) text.len - tail.len + close.len else end;
++}
++
+ pub const Block = struct { inner: []const u8, spelling: *const Spelling };
+
+ /// ``payload`` as one whole block, its spelling's opener and closer around it; null for any other payload.
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index e1270f0e..808ec320 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -80,6 +80,23 @@ fn whole(a: Allocator, tools: []const Value, text: []const u8) !struct { args: [
+     return .{ .args = args.items, .names = called.items };
+ }
+
++test "DSML wrapper commits the same calls as plain DSML for every spelling" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = try toolsOf(a);
++    for (spellings) |*sp| {
++        const text = try block(a, sp, &.{try invoke(a, sp, "lookup", &.{.{ "q", true, "Paris" }})});
++        const before = try whole(a, tools, text);
++        for ([_][]const u8{ "", "\n</tool_call>" }) |tail| {
++            const reply = try std.mem.concat(a, u8, &.{ "<tool_call>\u{a0}", text, tail });
++            const deltas = try bytewise(a, tools, reply);
++            try std.testing.expectEqualStrings(before.names, try names(a, deltas));
++            try std.testing.expectEqualStrings(before.args, try joined(a, deltas));
++        }
++    }
++}
++
+ test "a DSML call's two thousand byte value streams while it is written, in every spelling, and joins as the whole's" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/tool_json_close.zig b/zig/src/server/tool_json_close.zig
+index b794a90d..6ecdac5f 100644
+--- a/zig/src/server/tool_json_close.zig
++++ b/zig/src/server/tool_json_close.zig
+@@ -1,27 +1,82 @@
+ //! A legacy envelope closer outside a JSON-led payload's strings, retained between stream feeds.
+ const std = @import("std");
++const reply_text = @import("reply_text.zig");
++const nameByte = @import("tool_closers.zig").nameByte;
+
+ const tag = "</tool_call>";
+
++const Named = struct { start: usize, end: usize, object: usize = 0 };
++
+ pub const Closer = struct {
+     at: usize,
+-    json: ?bool = null, // decided by the payload's first non-blank byte, once one has arrived
++    lead: enum { blank, name, gap, plain, json } = .blank,
++    named: ?Named = null,
+     in_string: bool = false,
+     escaped: bool = false,
+
++    pub fn namedHead(c: Closer) ?Named {
++        return if (c.lead == .json) c.named else null;
++    }
++
++    /// Decide whether quotes protect a closer. A single name followed by a JSON object also does so.
++    fn readLead(c: *Closer, text: []const u8) void {
++        if (c.lead == .plain or c.lead == .json) return;
++        while (c.at < text.len) {
++            const i = c.at;
++            const ch = text[i];
++            const width = std.unicode.utf8ByteSequenceLength(ch) catch 1;
++            if (width > text.len - i) return;
++            const space = reply_text.spaceAt(text, i);
++            switch (c.lead) {
++                .blank => {
++                    if (space != 0) {
++                        c.at += space;
++                        continue;
++                    }
++                    if (ch == '{' or ch == '[') {
++                        c.lead = .json;
++                        return;
++                    }
++                    c.named = .{ .start = i, .end = i };
++                    c.lead = .name;
++                },
++                .name => {
++                    if (space == 0 and nameByte(ch)) {
++                        c.at += width;
++                        c.named.?.end = c.at;
++                        continue;
++                    }
++                    c.lead = .gap;
++                },
++                .gap => {
++                    if (space != 0) {
++                        c.at += space;
++                        continue;
++                    }
++                    if (ch == '{' and c.named.?.start != c.named.?.end) {
++                        c.named.?.object = i;
++                        c.lead = .json;
++                    } else {
++                        c.named = null;
++                        c.lead = .plain;
++                    }
++                    return;
++                },
++                .plain, .json => unreachable,
++            }
++        }
++    }
++
+     /// The closer's start in `text` (the reply so far), or null until it has arrived whole.
+     pub fn next(c: *Closer, text: []const u8) ?usize {
+-        if (c.json == null) {
+-            while (c.at < text.len and (text[c.at] == ' ' or text[c.at] == '\t' or text[c.at] == '\r' or text[c.at] == '\n')) c.at += 1;
+-            if (c.at >= text.len) return null; // nothing to decide on yet
+-            c.json = text[c.at] == '{' or text[c.at] == '[';
+-        }
+-        if (!c.json.?) {
++        c.readLead(text);
++        if (c.lead == .plain) {
+             // not JSON: the first closer anywhere; a feed resumes where a partial closer may begin
+             if (std.ascii.findIgnoreCasePos(text, c.at, tag)) |at| return at;
+             c.at = @max(c.at, text.len -| (tag.len - 1));
+             return null;
+         }
++        if (c.lead != .json) return null;
+         while (c.at < text.len) : (c.at += 1) {
+             const ch = text[c.at];
+             if (c.in_string) {
+@@ -46,6 +101,13 @@ pub const Closer = struct {
+     }
+ };
+
++/// NAME and object offsets in a payload, before its syntax is validated.
++pub fn namedObject(text: []const u8, from: usize) ?Named {
++    var c: Closer = .{ .at = from };
++    c.readLead(text);
++    return c.namedHead();
++}
++
+ pub fn find(text: []const u8, at: usize) ?usize {
+     var closer: Closer = .{ .at = at };
+     return closer.next(text);
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index 5468c340..0318cce3 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -23,7 +23,7 @@ pub const wrapCalls = tool_streaming.wrapCalls;
+
+ const Error = tool_dsml.Error;
+ const Call = tool_dsml.Call;
+-pub const Envelope = struct { start: usize, end: usize, payload: []const u8, complete: bool = true };
++pub const Envelope = struct { start: usize, end: usize, payload: []const u8, complete: bool = true, name: ?[]const u8 = null };
+
+ pub const Parsed = struct {
+     content: []const u8,
+@@ -56,6 +56,12 @@ fn allSpace(s: []const u8) bool {
+     return strip(s).len == 0;
+ }
+
++fn dsmlEnvelope(text: []const u8, start: usize, opener: tool_dsml.Opener) Envelope {
++    const closed = tool_dsml.blockEnd(text, opener);
++    const end = closed orelse text.len;
++    return .{ .start = start, .end = tool_dsml.wrapperEnd(text, end), .payload = text[opener.at..end], .complete = closed != null };
++}
++
+ /// (start, end, payload) of each tool-call block in order; a block inside an earlier one is part of it.
+ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+     var kept: std.ArrayList(Envelope) = .empty;
+@@ -70,19 +76,19 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+             continue;
+         }
+         const env: ?Envelope = blk: {
+-            if (tool_dsml.openedBy(text[s..])) |sp| {
+-                const e = tool_dsml.blockEnd(text, .{ .at = s, .spelling = sp });
+-                const end = e orelse text.len;
+-                break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = e != null };
+-            }
+-            if (!no_tc and std.ascii.startsWithIgnoreCase(text[s..], "<tool_call>")) {
+-                if (tool_json_close.find(text, s + 11)) |e| {
++            if (tool_dsml.openedBy(text[s..])) |sp| break :blk dsmlEnvelope(text, s, .{ .at = s, .spelling = sp });
++            if (std.ascii.startsWithIgnoreCase(text[s..], "<tool_call>")) {
++                if (tool_dsml.openerAfter(text, s + 11)) |opener| break :blk dsmlEnvelope(text, s, opener);
++                var closer: tool_json_close.Closer = .{ .at = s + 11 };
++                if (!no_tc) if (closer.next(text)) |e| {
++                    const named = closer.namedHead();
+                     // the closer a nearer opener claims belongs to it: this one never closed (#6031)
+-                    if (bounds.openedBefore(text, s + 11, e, "<tool_call>", true, &code)) |n| {
++                    if (bounds.openedBefore(text, if (named) |head| head.object else s + 11, e, "<tool_call>", true, &code)) |n| {
+                         break :blk .{ .start = s, .end = n, .payload = "", .complete = false };
+                     }
++                    if (named) |head| break :blk .{ .start = s, .end = e + 12, .payload = strip(text[head.object..e]), .name = text[head.start..head.end] };
+                     break :blk .{ .start = s, .end = e + 12, .payload = strip(text[s + 11 .. e]) };
+-                }
++                };
+                 no_tc = true;
+             }
+             if (!no_gemma and std.mem.startsWith(u8, text[s..], "<|tool_call>")) {
+@@ -157,7 +163,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+                     error.Invalid => null,
+                 };
+             }
+-            const one = payload(a, env.payload, &schemas, max_calls != null, custom, functions) catch |e| switch (e) {
++            const one = (if (env.name) |name| namedPayload(a, name, env.payload, max_calls != null, custom, functions) else payload(a, env.payload, &schemas, max_calls != null, custom, functions)) catch |e| switch (e) {
+                 error.OutOfMemory => return error.OutOfMemory,
+                 error.Invalid => break :blk null,
+             };
+@@ -251,9 +257,16 @@ pub fn openCall(text: []const u8) ?usize {
+             pos = code.skip_end;
+             continue;
+         }
+-        const e = tool_json_close.find(text, s + 11);
++        if (tool_dsml.openerAfter(text, s + 11)) |opener| {
++            pos = tool_dsml.wrapperEnd(text, tool_dsml.blockEnd(text, opener) orelse return null);
++            code.jumpTo(pos);
++            continue;
++        }
++        var closer: tool_json_close.Closer = .{ .at = s + 11 };
++        const e = closer.next(text);
+         // a nearer opener claims the closer (or the tail when none): this opener is its text (#6031)
+-        if (bounds.openedBefore(text, s + 11, e orelse text.len, "<tool_call>", true, &code)) |n| {
++        const object = if (closer.namedHead()) |head| head.object else s + 11;
++        if (bounds.openedBefore(text, object, e orelse text.len, "<tool_call>", true, &code)) |n| {
+             pos = n;
+             code.jumpTo(pos);
+             continue;
+@@ -329,6 +342,19 @@ fn stripFence(text: []const u8) []const u8 {
+     return text;
+ }
+
++/// The legacy wrapper's NAME followed by exactly one JSON object, with no markup conversion.
++fn namedPayload(a: Allocator, name: []const u8, block: []const u8, complete: bool, custom: []const []const u8, functions: []const []const u8) Error!?Call {
++    if (!tool_params.finiteJson(block)) return error.Invalid;
++    const args = try tool_params.parseObject(a, block) orelse return error.Invalid;
++    return try jsonCall(a, name, args, complete, custom, functions);
++}
++
++fn jsonCall(a: Allocator, name: []const u8, args: Value, complete: bool, custom: []const []const u8, functions: []const []const u8) Error!Call {
++    const object = try tool_custom.arguments(a, name, args, custom, functions, complete);
++    if (!tool_params.finiteDecoded(object)) return error.Invalid;
++    return .{ .name = name, .arguments = object };
++}
++
+ /// ``_parse_tool_call_payload``: one call from a block; null when it is not one, Invalid where Python raises.
+ fn payload(a: Allocator, block: []const u8, schemas: ?*const tool_params.Schemas, complete: bool, custom: []const []const u8, functions: []const []const u8) Error!?Call {
+     if (std.mem.startsWith(u8, block, "call:") or std.mem.startsWith(u8, block, ":")) {
+@@ -368,9 +394,7 @@ fn payload(a: Allocator, block: []const u8, schemas: ?*const tool_params.Schemas
+                 break :blk Value{ .object = loose };
+             };
+             if (name.len == 0) return error.Invalid;
+-            const object = try tool_custom.arguments(a, name, args, custom, functions, complete);
+-            if (!tool_params.finiteDecoded(object)) return error.Invalid;
+-            return .{ .name = name, .arguments = object };
++            return try jsonCall(a, name, args, complete, custom, functions);
+         }
+     }
+     if (try functionBlock(a, block, schemas, complete)) |c| return c;
+diff --git a/zig/src/server/tool_parse_test.zig b/zig/src/server/tool_parse_test.zig
+index 2186606b..42e9b970 100644
+--- a/zig/src/server/tool_parse_test.zig
++++ b/zig/src/server/tool_parse_test.zig
+@@ -571,4 +571,5 @@ test "GLM pairs from the cached key and value ends are the pairs each key's own
+
+ test {
+     _ = @import("tool_parse_visibility_test.zig");
++    _ = @import("tool_call_wrapper_parse_test.zig");
+ }
+diff --git a/zig/src/server/tool_stream.zig b/zig/src/server/tool_stream.zig
+index b721b566..f1032fc3 100644
+--- a/zig/src/server/tool_stream.zig
++++ b/zig/src/server/tool_stream.zig
+@@ -78,6 +78,7 @@ pub const Streamer = struct {
+     dsml_seen: bool = false,
+     buffered_start: usize = 0,
+     buffered_close: []const u8 = "",
++    wrapper_probe: ?usize = null, // next byte to check for whitespace before a DSML opener
+     glm: tool_glm_stream.Glm = .{},
+     dsml: tool_dsml_stream.Dsml = .{},
+     json_closer: tool_json_close.Closer = .{ .at = 0 },
+@@ -189,10 +190,7 @@ pub const Streamer = struct {
+                             .outside => {},
+                         }
+                         if (tool_dsml.openedBy(text[start..])) |sp| {
+-                            s.dsml_seen = true;
+-                            s.pos = start + sp.open.len;
+-                            s.dsml = .{ .sp = sp, .start = start, .at = s.pos, .output_start = out.items.len, .index_start = s.index, .streamed_start = s.streamed };
+-                            s.state = .dsml;
++                            s.startDsml(start, sp, out.items.len);
+                             break;
+                         }
+                         const mm = tool_minimax.open[1..];
+@@ -209,6 +207,7 @@ pub const Streamer = struct {
+                         if (std.mem.startsWith(u8, text[start..], "<tool_call>")) {
+                             s.buffered_start = start;
+                             s.pos = start + "<tool_call>".len;
++                            s.wrapper_probe = s.pos;
+                             s.glm = .{ .base = s.pos, .scan = s.pos, .closer = .{ .at = s.pos } };
+                             s.state = .call;
+                             break;
+@@ -244,6 +243,19 @@ pub const Streamer = struct {
+                     }
+                 },
+                 .call => {
++                    if (s.wrapper_probe) |from| {
++                        const body = reply_text.pyLstrip(text[@min(from, text.len)..]);
++                        const at = text.len - body.len;
++                        if (tool_dsml.openedBy(body)) |sp| {
++                            s.startDsml(at, sp, out.items.len);
++                            continue;
++                        }
++                        if (!s.finished and maybeDsml(body)) {
++                            s.wrapper_probe = at;
++                            return;
++                        }
++                        s.wrapper_probe = null;
++                    }
+                     if (opening(rest, "<function=", &s.opening_scanned)) |m| {
+                         const lower = try std.ascii.allocLowerString(s.a, reply_text.pyStrip(m.name));
+                         const name = s.known.get(lower) orelse {
+@@ -419,10 +431,12 @@ pub const Streamer = struct {
+
+     /// One GLM state-machine step: whether ``feed`` goes on with the state the step left.
+     fn glmStep(s: *Streamer, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!bool {
+-        if (!s.cutting and tool_glm_stream.candidate(s.glm, text)) {
++        if (tool_glm_stream.candidate(s.glm, text) and (!s.cutting or tool_json_close.namedObject(text, s.glm.base) != null)) {
+             const end = tool_glm_stream.complete(&s.glm, text) orelse return false;
+             const parsed = try tool_parse.parse(s.a, text[s.buffered_start..end], s.tools, null);
+-            if (parsed.calls != null) {
++            if (parsed.calls) |calls| if (s.glm.closer.namedHead() != null) {
++                try s.emitCalls(calls, out);
++            } else {
+                 const before = out.items.len;
+                 const index = s.index;
+                 const streamed = s.streamed;
+@@ -434,7 +448,7 @@ pub const Streamer = struct {
+                     s.dsml_searched = s.pos;
+                     return s.giveUp();
+                 }
+-                if (!try s.sameArguments(parsed.calls.?, out.items[before..])) {
++                if (!try s.sameArguments(calls, out.items[before..])) {
+                     out.items.len = before;
+                     s.index = index;
+                     s.streamed = streamed;
+@@ -442,7 +456,7 @@ pub const Streamer = struct {
+                     s.state = .abort;
+                     return false;
+                 }
+-            }
++            };
+             s.pos = end;
+             s.searched = end;
+             s.state = .outside;
+@@ -482,6 +496,20 @@ pub const Streamer = struct {
+         s.state = .outside;
+     }
+
++    fn startDsml(s: *Streamer, at: usize, sp: *const tool_dsml.Spelling, output_start: usize) void {
++        s.dsml_seen = true;
++        s.pos = at + sp.open.len;
++        s.dsml = .{ .sp = sp, .start = at, .at = s.pos, .output_start = output_start, .index_start = s.index, .streamed_start = s.streamed };
++        s.state = .dsml;
++    }
++
++    /// A wrapped DSML opener may still be arriving, including a split whitespace character.
++    fn maybeDsml(body: []const u8) bool {
++        if (body.len > 0 and body.len < (std.unicode.utf8ByteSequenceLength(body[0]) catch 1)) return true;
++        for (tool_dsml.spellings) |sp| if (std.mem.startsWith(u8, sp.open, body)) return true;
++        return false;
++    }
++
+     /// One DSML state-machine step: whether ``feed`` goes on; a block it cannot stream parses whole at its closer.
+     fn dsmlStep(s: *Streamer, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!bool {
+         switch (try tool_dsml_stream.feed(s, text, out)) {
