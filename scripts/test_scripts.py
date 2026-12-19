@@ -44,6 +44,7 @@ echo "$host $*" >> "$SIM/ssh.log"
 grep -qxF "$host" "$SIM/unreachable" 2>/dev/null && { echo "ssh: connect to host $host: No route to host" >&2; exit 255; }
 grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true && "$*" != "bash -c true" ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 mkdir -p "$SIM/home/$host"
+[[ -e "$SIM/worker_mem_gb" && "$*" == *mem_available_gib* ]] && { cat "$SIM/worker_mem_gb"; exit 0; }
 SIM_HOST=$host HOME="$SIM/home/$host" exec BASH -c "$*"
 """
 
@@ -67,7 +68,8 @@ last=${!#}
 case "$1" in
   ps) [[ ! -e "$d/ps_fails" ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; cat "$d/containers" ;;
   inspect) has "$last" || { echo "Error: No such object: $last" >&2; exit 1; }
-           [[ "$*" != *State.Running* ]] || echo true ;;
+           [[ "$*" != *State.Running* ]] || echo true
+           [[ "$*" != *Config.Env* || ! -e "$d/env" ]] || cat "$d/env" ;;
   stop) stuck "$last" && { echo "Error response from daemon: cannot stop container: $last" >&2; exit 1; }; true ;;
   rm) stuck "$last" && { echo "Error response from daemon: cannot remove container: $last" >&2; exit 1; }
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
@@ -408,6 +410,10 @@ detect_links() {
             ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "maybe"}, "VISION_ON_WORKER must be 0, 1, or auto"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_AUTO_MARGIN_GIB": "-1"}, "VISION_AUTO_MARGIN_GIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_ADDR": "10.0.0.2:18950"}, "cannot be combined with VISION_ADDR"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_HOST": "127.0.0.1"}, "cannot be combined with VISION_HOST"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
             ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
@@ -509,6 +515,50 @@ detect_links() {
         self.assertEqual(code, 0, out)
         self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
         self.assertIn("cache_mib=256", out)
+
+    def test_vision_on_worker_auto_balances_head_and_worker_memory(self):
+        code, raw_gb = self.bash("mem_available_gib")
+        self.assertEqual(code, 0, raw_gb)
+        host_gb = float(raw_gb.strip())
+        base = {"VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+                "VISION_ON_WORKER": "auto", "DRY_RUN": "1", "PREPARE": "0"}
+        for label, worker_gb, extra, expected_host in [
+            ("worker freer by 3 GiB -> worker", host_gb + 3.0, {}, "192.0.2.11"),
+            ("worker freer by 0.2 GiB (< 1.0 margin) -> head", host_gb + 0.2, {}, "127.0.0.1"),
+            ("worker freer by 0.5 GiB (custom 0.5 margin) -> worker", host_gb + 0.5, {"VISION_AUTO_MARGIN_GIB": "0.5"}, "192.0.2.11"),
+            ("head freer -> head", max(0.0, host_gb - 2.0), {}, "127.0.0.1"),
+        ]:
+            with self.subTest(case=label):
+                (self.sim / "worker_mem_gb").write_text(f"{worker_gb:.1f}\n")
+                code, out = self.run_script(["start.sh"], {**base, **extra})
+                self.assertEqual(code, 0, out)
+                address = expected_host + ":18951"
+                sidecar = [s for s in out.splitlines() if "[dry-run] vision sidecar" in s]
+                self.assertEqual(len(sidecar), 1, out)
+                self.assertIn(address, sidecar[0])
+                self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
+
+    def test_vision_on_worker_auto_falls_back_to_head_when_worker_unreachable_in_dry_run(self):
+        (self.sim / "unreachable").write_text("w1\n")
+        code, out = self.run_script(["start.sh"], {
+            "VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+            "VISION_ON_WORKER": "auto", "DRY_RUN": "1", "PREPARE": "0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("Vision placement (auto): head", out)
+        self.assertIn("127.0.0.1:18951", out)
+
+    def test_vision_restart_auto_follows_running_rank_0_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_WAIT": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)
+        (self.sim / "hosts" / "head" / "env").write_text("TF_DSV41_VISION_ADDR=192.0.2.11:18950\n")
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_WAIT": "1"})
+        # Reaches worker sidecar launch (fails at protocol health check since no real sidecar listens)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("on w1", out)
+        self.assertIn("192.0.2.11:18950", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
