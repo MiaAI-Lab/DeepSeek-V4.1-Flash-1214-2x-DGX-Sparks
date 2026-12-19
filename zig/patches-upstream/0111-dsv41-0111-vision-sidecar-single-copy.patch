@@ -1,0 +1,52 @@
+From 26a2f102b33e60275050df5e88112262bbc877f3 Mon Sep 17 00:00:00 2001
+From: Nguyen Phan <nguyen@nguyenphan.org>
+Date: Sat, 19 Dec 2026 12:48:18 +0700
+Subject: [PATCH] dsv41: 0111 single-copy vision sidecar image rows
+
+Receive the BF16 image-row blob in `vision_sidecar.zig` directly into an
+f32-aligned buffer and hand that same buffer to `PreparedImage.pixels`,
+instead of allocating a second f32 buffer and `@memcpy`ing the rows after
+the sidecar reply.
+
+The request arena already owns the blob for the life of the request, so
+the second copy is unnecessary. Also reject a row blob whose expected
+byte length is not divisible by 4 so the f32 slice is exact.
+
+No kernel, arithmetic, or wire-protocol change.
+---
+ zig/src/families/deepseek_v41/vision_sidecar.zig | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index 883e294b..f885dce9 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -173,7 +173,10 @@ pub const Sidecar = struct {
+         try readExact(fd, &blob_len_buf, until, op == .ping);
+         const blob_len = std.mem.readInt(u64, &blob_len_buf, .little);
+         if (blob_len > (512 << 20) or (op != .images and blob_len != 0)) return error.VisionProtocol;
+-        const blob = try a.alloc(u8, @intCast(blob_len));
++        // The blob is BF16 rows: allocate it as f32 words so `prepare` can hand the same buffer to the
++        // request as PreparedImage.pixels without a second copy (the request arena holds it to the end).
++        const words = try a.alloc(f32, @intCast((blob_len + 3) / 4));
++        const blob = std.mem.sliceAsBytes(words)[0..@intCast(blob_len)];
+         if (blob_len > 0) try readExact(fd, blob, until, op == .ping);
+ 
+         return .{ .hdr = hdr_bytes, .blob = blob };
+@@ -222,10 +225,10 @@ pub const Sidecar = struct {
+         const hash: u64 = std.fmt.parseInt(u64, hash_v.int, 10) catch return error.VisionProtocol;
+ 
+         const expected_bytes: usize = @as(usize, rows) * self.dim * 2;
+-        if (res.blob.len != expected_bytes) return error.VisionProtocol;
++        if (res.blob.len != expected_bytes or expected_bytes % 4 != 0) return error.VisionProtocol;
+         const f32_len = expected_bytes / 4;
+-        const pixels = try a.alloc(f32, f32_len);
+-        @memcpy(std.mem.sliceAsBytes(pixels), res.blob);
++        // rpc read the rows into an f32-aligned buffer: hand that buffer out as-is, no copy.
++        const pixels: []f32 = @as([*]f32, @ptrCast(@alignCast(res.blob.ptr)))[0..f32_len];
+         return .{
+             .pixels = pixels,
+             .gh = rows,
+-- 
+2.56.1
+
