@@ -272,6 +272,8 @@ ASSETS_DIR="${ASSETS_DIR:-$CACHE_ROOT/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
+PREPARED_ONLY="${PREPARED_ONLY:-0}" # 1: boot from verified prepared images + manifest.json without raw checkpoint shards
+PREPARED_KEY="${PREPARED_KEY:-}"    # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
@@ -391,7 +393,7 @@ dsv41_engine_env() {
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
     "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
+    $( [[ "$PREPARED_ONLY" == 1 ]] && echo "TF_DSV41_PREPARED_ONLY=1" || echo "TF_DSV41_PREPARED_WRITE=1" )
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -477,6 +479,7 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  [[ -z "$PREPARED_KEY" ]] || _out+=("TF_DSV41_PREPARED_KEY=$PREPARED_KEY")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
@@ -612,9 +615,17 @@ hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
 
+check_prepared_knobs() {
+  [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+  [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
+    die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+}
+
 model_fingerprint() {
   if [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]]; then
     sha256sum "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" | sha256sum | cut -c1-16
+  elif [[ "$PREPARED_ONLY" == 1 && -f "$MODEL_DIR/config.json" ]]; then
+    sha256sum "$MODEL_DIR/config.json" | cut -c1-16
   else
     echo "missing"
   fi

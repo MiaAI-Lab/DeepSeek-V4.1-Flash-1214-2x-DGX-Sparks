@@ -1260,5 +1260,50 @@ exit 0
         self.assertIn("TF_DSV41_L2PF_SKIP_IX=0", out2)
 
 
+class PreparedOnlyKnobs(StartRestart):
+    """PREPARED_ONLY and PREPARED_KEY forwarding, validation, and model_fingerprint fallback (#264)."""
+
+    def env_map(self, extra=None):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_default_keeps_prepared_write_and_omits_prepared_only(self):
+        m = self.env_map()
+        self.assertEqual(m.get("TF_DSV41_PREPARED"), "/prepared")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_WRITE"), "1")
+        self.assertNotIn("TF_DSV41_PREPARED_ONLY", m)
+        self.assertNotIn("TF_DSV41_PREPARED_KEY", m)
+
+    def test_prepared_only_and_key_forward_and_omit_write(self):
+        key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        m = self.env_map({"PREPARED_ONLY": "1", "PREPARED_KEY": key})
+        self.assertEqual(m.get("TF_DSV41_PREPARED"), "/prepared")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_ONLY"), "1")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_KEY"), key)
+        self.assertNotIn("TF_DSV41_PREPARED_WRITE", m)
+
+    def test_validation_rejects_bad_prepared_only_and_key(self):
+        for bad in ("2", "yes", "true", "-1"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARED_ONLY": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("PREPARED_ONLY must be 0 or 1", out)
+        for bad in ("short", "g" * 64, "0" * 63):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARED_ONLY": "1", "PREPARED_KEY": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("PREPARED_KEY must be a 64-character hex digest", out)
+
+    def test_model_fingerprint_works_without_index_when_prepared_only(self):
+        mdir = self.sim / "model_only_cfg"
+        mdir.mkdir(parents=True, exist_ok=True)
+        (mdir / "config.json").write_text('{"model_type":"deepseek_v41"}')
+        code0, out0 = self.bash("model_fingerprint", {"MODEL_DIR": str(mdir), "PREPARED_ONLY": "0"})
+        self.assertEqual(code0, 0, out0)
+        self.assertEqual(out0.strip(), "missing")
+        code1, out1 = self.bash("model_fingerprint", {"MODEL_DIR": str(mdir), "PREPARED_ONLY": "1"})
+        self.assertEqual(code1, 0, out1)
+        self.assertRegex(out1.strip(), r"^[0-9a-f]{16}$")
+
+
 if __name__ == "__main__":
     unittest.main()
