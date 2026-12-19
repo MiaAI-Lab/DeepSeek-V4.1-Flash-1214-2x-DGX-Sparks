@@ -241,6 +241,7 @@ done
 [[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
+check_prepared_knobs
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
 done
@@ -282,7 +283,7 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -668,7 +669,7 @@ if (( ATTIC_ACTIVE[1] == 1 )); then
 fi
 
 cmd1="tf-dsv41 follow /model /assets"
-remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
+remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
@@ -677,6 +678,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
     -v $WORKER_PREPARED_DIR:/prepared \
     -v $WORKER_SESSIONS_DIR:/sessions \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
+    -v $WORKER_RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests \
     ${ATTIC_VOL_R1} \
     $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
@@ -696,7 +698,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$RANK_SECRET_FILE:/run/secrets/rank-secret:ro"
       -v "$PREPARED_DIR:/prepared"
       -v "$SESSIONS_DIR:/sessions"
-      -v "$RUNTIME_CACHE_DIR:/cache")
+      -v "$RUNTIME_CACHE_DIR:/cache"
+      -v "$RUNTIME_CACHE_DIR/file-digests:/root/.cache/tensorfold/file-digests")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
