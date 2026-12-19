@@ -120,6 +120,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `WORKER`, `FABRIC_PEER` | *(set in `local.sh`)* | Worker SSH target and ConnectX-7 IPv4 address |
 | `DERISKED` | `0` | `0`: [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw); `1`: [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (isolated caches + `SERVED_NAME=...-DERISKED`, reuses packed Engram shards) |
 | `MODEL_DIR`, `WORKER_MODEL_DIR` | `~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` | Local EXL3 `mul1` checkpoint directory on each Spark (`...-DERISKED-EXL3-v3-2.9bpw` when `DERISKED=1`) |
+| `PREPARED_ONLY`, `PREPARED_KEY` | `0`, unset | Opt-in prepared-only boot (`TF_DSV41_PREPARED_ONLY=1`): boot from verified `/prepared` images and `manifest.json` without raw checkpoint shards; set `PREPARED_KEY` (64 hex chars) if `/prepared` holds multiple keys |
 | `CONTEXT` | `1048576` | Max context window per stream (**native 1M**; independent of `POOL_TOKENS` — lowering `CONTEXT` alone does not free KV pool RAM) |
 | `POOL_TOKENS` | `1572864` | **Total shared FP8 MLA KV pool (1.5M tokens**, `1,790 B/token`, `2.62 GiB/rank`, `KV_SPLIT=0`); lower this explicitly (e.g. `1048576` or `786432`) to reclaim KV memory |
 | `PARALLEL` | `4` | Concurrent streams sharing the 1.5M KV pool |
@@ -147,6 +148,14 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `POST_BOOT_GIB` | unset (`0`) | Optional reserve (`TF_DSV41_POST_BOOT_GIB`) for post-boot memory growth (CUDA graphs, host programs, Engram cache, held sessions); checked in the post-boot admission check (`idle - POST_BOOT_GIB - SERVE_DIP_GIB >= FLOOR_HARD_GIB`) |
 | `SPARK_ATTIC`, `SPARK_ATTIC_MIB` | `auto`, `auto` | Optional [spark-attic](https://github.com/bertholomus/spark-attic) GB10 display carveout (`auto` borrows unused display memory per rank whenever `atticd` is ready; `1` requires it on both ranks; `0` disables it) |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
+
+### Prepared-Only Boot (`PREPARED_ONLY=1`)
+
+After the first boot writes prepared images, you can reclaim ~199 GiB of raw checkpoint disk space per Spark:
+
+1. Start once with the full checkpoint present and `PREPARED_ONLY=0` (default) so each rank writes its prepared images and `manifest.json` into `PREPARED_DIR` / `WORKER_PREPARED_DIR`. Repeat this step after any engine or patch update.
+2. Keep `config.json` and the tokenizer files in `MODEL_DIR` on rank 0 (the HTTP frontend still reads them). If `VISION=1`, keep `model.safetensors.index.json` and the vision weight shard(s) on the node hosting `dsv41-vision` (or set `VISION=0` for fully checkpoint-free serving on both Sparks).
+3. Set `PREPARED_ONLY=1` in `scripts/local.sh` (and optionally `PREPARED_KEY=<64-hex>` when `PREPARED_DIR` contains more than one prepared key). `prepare.sh` skips syncing raw checkpoint shards to the worker, and any manifest or image mismatch fails closed.
 
 ### Single-Stream (`C=1`) Low-Latency Profile
 
