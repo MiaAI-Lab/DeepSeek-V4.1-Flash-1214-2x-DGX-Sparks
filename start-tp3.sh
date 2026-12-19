@@ -6,10 +6,12 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export COMM_BACKEND="${COMM_BACKEND:-nccl}" VISION="${VISION:-0}"
-# PARALLEL=6 + SESSION_SLOTS=1 (2026-12-16): without SESSION_SLOTS, >1 slot turns sessions (prefix reuse) OFF
+# PARALLEL=8 + SESSION_SLOTS=1 (2026-12-18): without SESSION_SLOTS, >1 slot turns sessions (prefix reuse) OFF
 # (cuda_model.zig:403) and every agent turn re-prefills its whole history. With it, sessions stay on in every
 # slot: test_session_slots.py 8 convs x 4 turns 32/32 PASS, turns>1 cached ~22.4k/22.5k, 0.3-2 s.
-export PARALLEL="${PARALLEL:-6}" SESSION_SLOTS="${SESSION_SLOTS:-1}"
+# PARALLEL=8: "slots: 8 live", max_batch_size 8, k_codo=8 (patch 0076); bench k=8 (8 secciones) = 128.4 tok/s agg
+# mediana (k=4 106.5, k=6 100.7) — 2026-12-18.
+export PARALLEL="${PARALLEL:-8}" SESSION_SLOTS="${SESSION_SLOTS:-1}"
 source ./scripts/config.sh
 
 H=("" "${WORKER1_TP3:-admin@192.168.100.11}" "${WORKER2_TP3:-spark-2b26@192.168.100.12}")

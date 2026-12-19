@@ -1,0 +1,1738 @@
+diff --git a/zig/build/cuda_server_host.zig b/zig/build/cuda_server_host.zig
+index e1275d24..a4e3f144 100644
+--- a/zig/build/cuda_server_host.zig
++++ b/zig/build/cuda_server_host.zig
+@@ -25,6 +25,11 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
+     b.step("test-pair-health-host", "Pair failure status, public health and follower owner shutdown without sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pair_server, .filters = &.{"pair failure:"} })).step);
+     const server_json = @import("server.zig").addTo(b, server_tests, host, .debug);
+     b.step("test-cache-why-host", "Cache miss metadata, metrics and unchanged replies with diagnostics off").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"cache why:"} })).step);
++    // RAIDFLASH port: a focused root (raidflash_tests_root.zig) keeps the suite compiling
++    // where root.zig's full test block hits the pre-existing aarch64 speech_encode variadic test.
++    const raidflash_tests = @import("server.zig").plain(b, "zig/src/server/raidflash_tests_root.zig", host, .debug, mods.lanes);
++    raidflash_tests.addOptions("build_options", build_options);
++    b.step("test-raidflash-host", "In-engine RAIDFLASH occupancy packer: HTTP envelope and lanes on the CPU fake engine").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = raidflash_tests, .filters = &.{"RAIDFLASH"} })).step);
+     // the server tests compile the real server's module, build_options included, so a route's release analyzes too
+     server_tests.addOptions("build_options", build_options);
+     // the plan shape is pure host arithmetic: its own step, so it runs on Windows too (the native root is POSIX)
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 93a127af..92f59794 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -1,6 +1,7 @@
+ //! The engine a server drives (``Engine``), and ``LaneHost``: the lane core served on one thread, rounds left to it.
+ const std = @import("std");
+ const lanes = @import("lanes");
++pub const occupancy = lanes.occupancy;
+ const Allocator = std.mem.Allocator;
+ pub const profile = @import("profile");
+ /// Memory-paced reads share the prompt cache's module owner.
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index 06ce6346..c035e812 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -1,6 +1,8 @@
+ //! The lane engine's host core (Python lane_engine.py); backends run forwards and draws behind `backend.Backend`.
+ const std = @import("std");
+ 
++pub const occupancy = @import("occupancy.zig");
++
+ pub const proposal_score = @import("proposal_score.zig");
+ pub const proposal_head = @import("proposal_head.zig");
+ pub const table = @import("table.zig");
+diff --git a/zig/src/core/lanes/occupancy.zig b/zig/src/core/lanes/occupancy.zig
+new file mode 100644
+index 00000000..a2439887
+--- /dev/null
++++ b/zig/src/core/lanes/occupancy.zig
+@@ -0,0 +1,561 @@
++//! RAIDFLASH occupancy for TensorFold 1.4.2 (DeepSeek-V4.1 port, from p1b-v2-hook).
++//! k lanes of one job until the knee. --parallel is the seat cap: DSV4.1 TP3 serves
++//! --parallel 6 (seats = srv.info.lanes = 6; /health.max_batch_size = 6).
++//! No GPU, no TFKV/NIXL here: the seed lane warms the shared document prefix.
++
++const std = @import("std");
++
++pub const default_parallel: u32 = 8;
++pub const default_window: u32 = 32;
++pub const default_d_most: u32 = 7;
++pub const seed_min_tokens: u32 = 16;
++pub const short_think_tokens: u32 = 80;
++pub const short_think_k: u32 = 4;
++/// Auto packer (sin k explícito): codo 8 = asientos del DSV4.1 TP3 con --parallel 8
++/// (2026-12-18: se relanzó con PARALLEL=8 y el motor abrió "slots: 8 live");
++/// con 2+ usuarios los asientos se reparten.
++pub const k_codo_packer: u32 = 8;
++/// n_sections * stripe_tokens below this: TTFT of k lanes costs more than C1.
++pub const min_raid_decode: u32 = 200;
++/// Bytes of shared ENCARGO before synthetic stripes are worth it (~100 tok).
++pub const min_prefix_bytes: u32 = 400;
++/// DSV4.1 marca el corte de shared_prefixes solo si el system prompt llega a 512 tokens
++/// (chat.prepare: cut >= 512). ~4 chars/token en prosa es-EN -> 2048 B quedaba al filo
++/// (~450-500 tok); 3072 B garantiza el corte del ENCARGO para que las hermanas lo reanuden.
++pub const min_shared_prefix_bytes: u32 = 3072;
++pub const parteN: [8][]const u8 = .{
++    "parte-1", "parte-2", "parte-3", "parte-4",
++    "parte-5", "parte-6", "parte-7", "parte-8",
++};
++
++/// Opt-in width formula (`kind=functions`). Default RAID-0 is byte stripes.
++pub const FUNCTIONS = [_][]const u8{ "facts", "gaps", "counter", "shortest", "check", "units", "neighbor", "close" };
++
++pub const Stripe = struct {
++    index: u32,
++    start: u32,
++    end: u32,
++    span: []const u8,
++};
++
++/// Per-box EFI. Missing file → seats from --parallel, k_codo_job = k_codo_packer, probed=false.
++pub const Efi = struct {
++    seats: u32 = 8,
++    k_codo_d: u32 = 8,
++    k_codo_p_hot: u32 = 8,
++    k_codo_p_cold: u32 = 1,
++    k_codo_job: u32 = 6,
++    stripe_tokens: u32 = 256,
++    sister_k: u32 = 6,
++    short_think_k: u32 = 4,
++    seed_tokens: u32 = 16,
++    probed: bool = false,
++};
++
++pub fn efiEmpty(seats: u32) Efi {
++    const s = @max(@as(u32, 1), seats);
++    return .{
++        .seats = s,
++        .k_codo_d = s,
++        .k_codo_p_hot = s,
++        .k_codo_p_cold = 1,
++        .k_codo_job = @min(k_codo_packer, s),
++        .stripe_tokens = 256,
++        .sister_k = @min(k_codo_packer, s),
++        .short_think_k = @min(short_think_k, s),
++        .seed_tokens = seed_min_tokens,
++        .probed = false,
++    };
++}
++
++pub fn functionItems(k: u32, out: []Stripe) u32 {
++    const want = @max(@as(u32, 1), @min(k, @as(u32, @intCast(out.len))));
++    var i: u32 = 0;
++    while (i < want) : (i += 1) {
++        out[i] = .{ .index = i, .start = i, .end = i + 1, .span = FUNCTIONS[i % FUNCTIONS.len] };
++    }
++    return want;
++}
++
++fn snapCut(src: []const u8, ideal: usize, lo: usize, hi: usize) usize {
++    const n = src.len;
++    const lo_i = @min(lo, n);
++    const hi_i = @min(@max(lo_i, hi), n);
++    var id = ideal;
++    if (id < lo_i) id = lo_i;
++    if (id > hi_i) id = hi_i;
++    const window = @max(@as(usize, 8), @min(@as(usize, 96), (hi_i - lo_i) / 8 + 8));
++    const a = if (id > window) @max(lo_i, id - window) else lo_i;
++    const b = @min(hi_i, id + window);
++    if (std.mem.lastIndexOf(u8, src[a..b], "\n\n")) |rel| {
++        const at = a + rel + 2;
++        if (at >= lo_i and at <= hi_i) return at;
++    }
++    if (std.mem.lastIndexOfScalar(u8, src[a..b], '\n')) |rel| {
++        const at = a + rel + 1;
++        if (at >= lo_i and at <= hi_i) return at;
++    }
++    return id;
++}
++
++/// Map a written superblock into k addressed ranges covering [0, n) without overlap.
++pub fn splitSuperblock(text: []const u8, k: u32, min_span: u32, out: []Stripe) u32 {
++    const n = text.len;
++    if (out.len == 0) return 0;
++    const floor: usize = @max(@as(usize, 1), min_span);
++    if (n < floor * 2) {
++        out[0] = .{ .index = 0, .start = 0, .end = @intCast(n), .span = text };
++        return 1;
++    }
++    var want: usize = @max(@as(usize, 1), k);
++    want = @min(want, @max(@as(usize, 1), n / floor));
++    want = @min(want, out.len);
++    var cuts: [9]usize = undefined;
++    cuts[0] = 0;
++    var c: usize = 1;
++    var i: usize = 1;
++    while (i < want and c < cuts.len - 1) : (i += 1) {
++        const ideal = (i * n) / want;
++        const lo = cuts[c - 1] + floor;
++        const remain = want - i;
++        const hi = n - floor * remain;
++        if (lo >= hi) break;
++        var cut = snapCut(text, ideal, lo, hi);
++        if (cut <= cuts[c - 1]) cut = @min(hi, cuts[c - 1] + floor);
++        if (cut >= hi) break;
++        cuts[c] = cut;
++        c += 1;
++    }
++    cuts[c] = n;
++    c += 1;
++    var out_n: u32 = 0;
++    var j: usize = 0;
++    while (j + 1 < c and out_n < out.len) : (j += 1) {
++        const a = cuts[j];
++        const b = cuts[j + 1];
++        if (b > a) {
++            out[out_n] = .{ .index = out_n, .start = @intCast(a), .end = @intCast(b), .span = text[a..b] };
++            out_n += 1;
++        }
++    }
++    if (out_n == 0) {
++        out[0] = .{ .index = 0, .start = 0, .end = @intCast(n), .span = text };
++        return 1;
++    }
++    return out_n;
++}
++
++/// How the ENCARGO was split. All except `none` may RAID if decode is enough.
++pub const Spine = enum {
++    none,
++    /// Client passed sections[] (N files, N sources, N agent tasks).
++    explicit,
++    template,
++    enum_list,
++    list,
++    questions,
++    /// Long blob, no outline: parte-1..k with the SAME document as prefix.
++    synthetic,
++    /// N independent ReAct tools in one turn (grep + read + glob). Causal chain stays k=1.
++    tools,
++};
++
++pub fn spineCanRaid(s: Spine) bool {
++    return s != .none;
++}
++
++pub const Kind = enum { decode, prefill_one, prefill_many, packer };
++
++pub fn splitLanes(n_users: u32, parallel: u32, k_codo: u32) [8]u32 {
++    var out: [8]u32 = @splat(0);
++    const n = @max(@as(u32, 1), n_users);
++    const cap = @max(@as(u32, 1), parallel);
++    const codo = @max(@as(u32, 1), k_codo);
++    var active = @min(n, cap);
++    const usable = @min(cap, active * codo);
++    if (usable < active) active = usable;
++    if (active == 0) return out;
++    const base = usable / active;
++    const rem = usable % active;
++    var i: u32 = 0;
++    while (i < n and i < 8) : (i += 1) {
++        if (i < active) {
++            out[i] = base + @as(u32, if (i < rem) 1 else 0);
++        }
++    }
++    return out;
++}
++
++/// Draft depth that still fits the shared verify window.
++/// WINDOW=32 / 8 streams → 4 rows/stream. most=7 does not fit.
++pub fn mostForLanes(n: u32, window: u32, d_most: u32) u32 {
++    const nn = @max(@as(u32, 1), n);
++    const rows = @max(@as(u32, 1), window / nn);
++    const m = @min(d_most, rows);
++    return @max(@as(u32, 1), m);
++}
++
++pub fn kCodo(kind: Kind, parallel: u32, thinking: bool, max_tokens: u32) u32 {
++    if (kind == .prefill_one) return 1;
++    const cap = @max(@as(u32, 1), parallel);
++    if (kind == .decode and thinking and max_tokens <= short_think_tokens) {
++        return @min(short_think_k, cap);
++    }
++    if (kind == .packer) return @min(k_codo_packer, cap);
++    return cap;
++}
++
++pub fn chooseK(kind: Kind, n_users: u32, user_index: u32, parallel: u32, thinking: bool, max_tokens: u32, n_work: u32) u32 {
++    const cap = @max(@as(u32, 1), parallel);
++    const codo = kCodo(kind, cap, thinking, max_tokens);
++    const ks = splitLanes(n_users, cap, codo);
++    const ui = user_index;
++    var mine: u32 = if (ui < 8) ks[ui] else 0;
++    if (mine == 0) mine = 1;
++    if (n_work > 0) mine = @min(mine, n_work);
++    return @min(@min(mine, cap), codo);
++}
++
++pub const SeedPlan = struct { seed_k: u32, sister_k: u32, seed_tokens: u32 };
++
++/// How many oleadas to cover n_sections at `width` seats. Width is k_codo (6), not n_sections.
++pub fn wavePlan(n_sections: u32, width: u32) struct { waves: u32, width: u32 } {
++    const w = @max(@as(u32, 1), width);
++    const n = @max(@as(u32, 1), n_sections);
++    return .{ .waves = (n + w - 1) / w, .width = w };
++}
++
++pub fn seedThenSisters(n_users: u32, user_index: u32, parallel: u32, n_sections: u32) SeedPlan {
++    return .{
++        .seed_k = chooseK(.prefill_one, n_users, user_index, parallel, false, 0, 0),
++        .sister_k = chooseK(.packer, n_users, user_index, parallel, false, 0, n_sections),
++        .seed_tokens = seed_min_tokens,
++    };
++}
++
++pub const PackerDecision = struct {
++    raid: bool,
++    k: u32,
++    seed_tokens: u32,
++    why: []const u8,
++};
++
++/// RAIDFLASH occupancy: long identical prefix + k seats. Outline is one spine, not the only one.
++pub fn decidePacker(
++    n_sections: u32,
++    spine: Spine,
++    prefix_bytes: u32,
++    stripe_tokens: u32,
++    thinking: bool,
++    parallel: u32,
++    n_users: u32,
++    user_index: u32,
++    k_explicit: ?u32,
++) PackerDecision {
++    // Short think / ping: 1 seat. Long-horizon agent (mt largo o N subtareas): RAID.
++    if (thinking and n_sections < 2 and stripe_tokens <= short_think_tokens)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "thinking_vanilla" };
++    if (!spineCanRaid(spine)) {
++        if (prefix_bytes >= min_prefix_bytes and stripe_tokens >= 256) {
++            const k0 = chooseK(.packer, n_users, user_index, parallel, false, 0, 0);
++            if (k0 >= 2) return .{ .raid = true, .k = k0, .seed_tokens = seed_min_tokens, .why = "raid_horizon" };
++            return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = if (n_users > 1) "no_seats" else "chat_short" };
++        }
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "chat_short" };
++    }
++    if (spine == .synthetic and prefix_bytes < min_prefix_bytes)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "prefix_short" };
++    if (n_sections < 2) return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "single_section" };
++    const total = n_sections * @max(@as(u32, 1), stripe_tokens);
++    if (total < min_raid_decode) return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "short_decode" };
++    if (k_explicit) |ex| {
++        if (ex <= 1) return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "k_explicit_1" };
++    }
++    var k = chooseK(.packer, n_users, user_index, parallel, false, 0, n_sections);
++    if (k_explicit) |ex| k = @min(k, @min(ex, @max(@as(u32, 1), n_sections)));
++    if (k < 2) return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "no_seats" };
++    const why: []const u8 = blk: {
++        if (n_users > 1) break :blk "raid_team";
++        if (stripe_tokens >= 256 and (spine == .synthetic or spine == .explicit))
++            break :blk "raid_horizon";
++        break :blk switch (spine) {
++            .explicit => "raid_files",
++            .template => "raid_outline",
++            .enum_list => "raid_enum",
++            .list => "raid_list",
++            .questions => "raid_questions",
++            .synthetic => "raid_blob",
++            .tools => "raid_tools",
++            .none => "raid_horizon",
++        };
++    };
++    return .{ .raid = true, .k = k, .seed_tokens = seed_min_tokens, .why = why };
++}
++
++fn toolNameEq(a: []const u8, b: []const u8) bool {
++    return std.ascii.eqlIgnoreCase(a, b);
++}
++
++/// Distinct tool names in one ReAct turn. Same name twice is still one tool.
++pub fn uniqueToolCount(names: []const []const u8) u32 {
++    var n: u32 = 0;
++    var i: usize = 0;
++    while (i < names.len) : (i += 1) {
++        var seen = false;
++        var j: usize = 0;
++        while (j < i) : (j += 1) {
++            if (toolNameEq(names[i], names[j])) {
++                seen = true;
++                break;
++            }
++        }
++        if (!seen) n += 1;
++    }
++    return n;
++}
++
++/// ReAct fan-out: other tools in the same turn, no data dependency.
++/// causal=true (call → result → next call) stays k=1 even if N names.
++/// Unique names < 2 (same tool twice) stays k=1.
++/// Independent grep+read+glob: k = min(unique, codo, parallel). Short JSON; no min_raid_decode.
++pub fn decideReAct(
++    names: []const []const u8,
++    causal: bool,
++    prefix_bytes: u32,
++    parallel: u32,
++) PackerDecision {
++    if (causal)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "tools_causal" };
++    const n = uniqueToolCount(names);
++    if (n < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "tools_same" };
++    if (prefix_bytes < min_prefix_bytes)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "prefix_short" };
++    const k = @min(n, @min(k_codo_packer, @max(@as(u32, 1), parallel)));
++    if (k < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "no_seats" };
++    return .{ .raid = true, .k = k, .seed_tokens = seed_min_tokens, .why = "raid_tools" };
++}
++
++/// Debug Plan-Then-Act: seed = plan, k sisters = hipótesis/then independientes, 1 act = juez.
++/// linear=true (paso 2 usa el output del 1) stays k=1.
++/// n_hyp < 2 stays k=1. El act no es una hermana más: corre después, con el digest.
++pub fn decideDebug(
++    n_hyp: u32,
++    linear: bool,
++    prefix_bytes: u32,
++    parallel: u32,
++) PackerDecision {
++    if (linear)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "debug_causal" };
++    if (n_hyp < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "debug_single" };
++    if (prefix_bytes < min_prefix_bytes)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "prefix_short" };
++    const k = @min(n_hyp, @min(k_codo_packer, @max(@as(u32, 1), parallel)));
++    if (k < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "no_seats" };
++    return .{ .raid = true, .k = k, .seed_tokens = seed_min_tokens, .why = "raid_debug" };
++}
++
++/// CoT best-of-k: k pensamientos cortos (content, thinking off) + 1 juez que los cita y elige.
++/// Concat de k traces NO es la respuesta. vote=false → una cadena, k=1.
++pub fn decideCoT(
++    n_thoughts: u32,
++    vote: bool,
++    prefix_bytes: u32,
++    parallel: u32,
++) PackerDecision {
++    if (!vote)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "thinking_vanilla" };
++    if (n_thoughts < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "thinking_vanilla" };
++    if (prefix_bytes < min_prefix_bytes)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "prefix_short" };
++    const k = @min(n_thoughts, @min(k_codo_packer, @max(@as(u32, 1), parallel)));
++    if (k < 2)
++        return .{ .raid = false, .k = 1, .seed_tokens = 0, .why = "no_seats" };
++    return .{ .raid = true, .k = k, .seed_tokens = seed_min_tokens, .why = "raid_cot_vote" };
++}
++
++/// RAIDFLASH-D turbo: acceptance rate → depth, then cap to the window.
++pub fn depthNext(most: u32, rate: f64, window: u32, n: u32) u32 {
++    const cap = mostForLanes(n, window, most);
++    if (rate < 0.8) return 1;
++    if (rate < 0.9) return @max(@as(u32, 2), @min(cap, (cap + 1) / 2));
++    return cap;
++}
++
++test "split three users" {
++    const ks = splitLanes(3, 8, 8);
++    try std.testing.expectEqual(@as(u32, 3), ks[0]);
++    try std.testing.expectEqual(@as(u32, 3), ks[1]);
++    try std.testing.expectEqual(@as(u32, 2), ks[2]);
++}
++
++test "switcher reparte seats: varios usuarios comparten; sin seat -> cola (k=1)" {
++    // PARALLEL=1: un solo seat; el primero lo toma, el segundo espera (share 0 -> chooseK lo deja en k=1)
++    const one = splitLanes(2, 1, 6);
++    try std.testing.expectEqual(@as(u32, 1), one[0]);
++    try std.testing.expectEqual(@as(u32, 0), one[1]);
++    try std.testing.expectEqual(@as(u32, 1), chooseK(.packer, 2, 1, 1, false, 0, 4));
++    // PARALLEL=6 con 2 usuarios: 3 y 3
++    const two = splitLanes(2, 6, 6);
++    try std.testing.expectEqual(@as(u32, 3), two[0]);
++    try std.testing.expectEqual(@as(u32, 3), two[1]);
++    // 4 usuarios en 6 seats: 2,2,1,1
++    const four = splitLanes(4, 6, 6);
++    try std.testing.expectEqual(@as(u32, 2), four[0]);
++    try std.testing.expectEqual(@as(u32, 1), four[3]);
++    // 9 usuarios en 8 seats: el que llega de 9no no tiene seat (share 0 -> k=1)
++    try std.testing.expectEqual(@as(u32, 1), chooseK(.packer, 9, 7, 8, false, 0, 4));
++    try std.testing.expectEqual(@as(u32, 1), chooseK(.packer, 9, 8, 8, false, 0, 4));
++    // con 2 usuarios el horizonte (blob sin secciones) reparte: 8 seats -> k=4 (no k_codo 6)
++    const h2 = decidePacker(0, .none, 800, 256, false, 8, 2, 0, null);
++    try std.testing.expect(h2.raid);
++    try std.testing.expectEqual(@as(u32, 4), h2.k);
++    // 8 usuarios en 8 seats: 1 cada uno, sin stripe (vanilla, va a la cola del engine)
++    try std.testing.expect(!decidePacker(0, .none, 800, 256, false, 8, 8, 7, null).raid);
++    // k explicito no puede pisar el share justo: 2 usuarios comparten 8 -> max 4
++    try std.testing.expectEqual(@as(u32, 4), decidePacker(6, .explicit, 800, 256, false, 8, 2, 0, 8).k);
++}
++
++test "most window" {
++    try std.testing.expectEqual(@as(u32, 7), mostForLanes(1, 32, 7));
++    try std.testing.expectEqual(@as(u32, 7), mostForLanes(4, 32, 7));
++    try std.testing.expectEqual(@as(u32, 4), mostForLanes(8, 32, 7));
++}
++
++test "thinking short k" {
++    try std.testing.expectEqual(@as(u32, 4), chooseK(.decode, 1, 0, 8, true, 80, 0));
++    try std.testing.expectEqual(@as(u32, 8), chooseK(.decode, 1, 0, 8, true, 256, 0));
++}
++
++test "seed then sisters" {
++    const p = seedThenSisters(1, 0, 8, 8);
++    try std.testing.expectEqual(@as(u32, 1), p.seed_k);
++    try std.testing.expectEqual(@as(u32, 8), p.sister_k);
++    try std.testing.expectEqual(@as(u32, 16), p.seed_tokens);
++}
++
++test "packer codo 8" {
++    try std.testing.expectEqual(@as(u32, 8), chooseK(.packer, 1, 0, 8, false, 0, 8));
++    try std.testing.expectEqual(@as(u32, 4), chooseK(.packer, 1, 0, 8, false, 0, 4));
++    try std.testing.expectEqual(@as(u32, 4), chooseK(.packer, 1, 0, 4, false, 0, 8));
++}
++
++test "decidePacker: RAID con outline, blob, preguntas; hola no" {
++    const raid = decidePacker(6, .template, 800, 256, false, 8, 1, 0, null);
++    try std.testing.expect(raid.raid);
++    try std.testing.expectEqual(@as(u32, 6), raid.k);
++    try std.testing.expectEqualStrings("raid_outline", raid.why);
++
++    try std.testing.expectEqualStrings("raid_horizon", decidePacker(6, .synthetic, 800, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("raid_blob", decidePacker(6, .synthetic, 800, 80, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("raid_questions", decidePacker(4, .questions, 800, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("raid_files", decidePacker(6, .explicit, 800, 200, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("raid_horizon", decidePacker(6, .explicit, 800, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("raid_team", decidePacker(6, .explicit, 800, 256, false, 8, 3, 0, null).why);
++    try std.testing.expectEqualStrings("raid_horizon", decidePacker(0, .none, 800, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("chat_short", decidePacker(0, .none, 20, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("chat_short", decidePacker(0, .none, 800, 80, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("prefix_short", decidePacker(6, .synthetic, 40, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("single_section", decidePacker(1, .template, 800, 256, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("thinking_vanilla", decidePacker(1, .none, 40, 80, true, 8, 1, 0, null).why);
++    try std.testing.expect(decidePacker(6, .template, 800, 256, true, 8, 1, 0, null).raid);
++    try std.testing.expectEqualStrings("raid_horizon", decidePacker(6, .explicit, 800, 512, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("short_decode", decidePacker(6, .template, 800, 20, false, 8, 1, 0, null).why);
++    try std.testing.expectEqualStrings("k_explicit_1", decidePacker(6, .template, 800, 256, false, 8, 1, 0, 1).why);
++    const k4 = decidePacker(4, .list, 800, 256, false, 8, 1, 0, 4);
++    try std.testing.expect(k4.raid);
++    try std.testing.expectEqual(@as(u32, 4), k4.k);
++    try std.testing.expectEqualStrings("raid_tools", decidePacker(4, .tools, 800, 80, false, 8, 1, 0, null).why);
++}
++
++test "decideReAct: other tools parallel; same tool / causal stay k=1" {
++    const fan = [_][]const u8{ "grep", "read_file", "glob", "web_search" };
++    const raid = decideReAct(&fan, false, 800, 8);
++    try std.testing.expect(raid.raid);
++    try std.testing.expectEqual(@as(u32, 4), raid.k);
++    try std.testing.expectEqualStrings("raid_tools", raid.why);
++
++    try std.testing.expectEqualStrings("tools_causal", decideReAct(&fan, true, 800, 8).why);
++    try std.testing.expectEqual(@as(u32, 1), decideReAct(&fan, true, 800, 8).k);
++
++    const same = [_][]const u8{ "get_weather", "Get_Weather" };
++    try std.testing.expectEqualStrings("tools_same", decideReAct(&same, false, 800, 8).why);
++
++    const one = [_][]const u8{"grep"};
++    try std.testing.expectEqualStrings("tools_same", decideReAct(&one, false, 800, 8).why);
++
++    try std.testing.expectEqual(@as(u32, 3), uniqueToolCount(&[_][]const u8{ "grep", "read_file", "grep", "Glob" }));
++    const k2 = decideReAct(&fan, false, 800, 2);
++    try std.testing.expectEqual(@as(u32, 2), k2.k);
++}
++
++test "decideDebug: plan+N then parallel; linear chain k=1" {
++    const raid = decideDebug(4, false, 800, 8);
++    try std.testing.expect(raid.raid);
++    try std.testing.expectEqual(@as(u32, 4), raid.k);
++    try std.testing.expectEqualStrings("raid_debug", raid.why);
++    try std.testing.expectEqual(@as(u32, 16), raid.seed_tokens);
++    try std.testing.expectEqualStrings("debug_causal", decideDebug(4, true, 800, 8).why);
++    try std.testing.expectEqualStrings("debug_single", decideDebug(1, false, 800, 8).why);
++}
++
++test "decideCoT: vote cites k thoughts; vanilla chain k=1" {
++    const vote = decideCoT(4, true, 800, 8);
++    try std.testing.expect(vote.raid);
++    try std.testing.expectEqual(@as(u32, 4), vote.k);
++    try std.testing.expectEqualStrings("raid_cot_vote", vote.why);
++    try std.testing.expectEqualStrings("thinking_vanilla", decideCoT(4, false, 800, 8).why);
++    try std.testing.expectEqualStrings("thinking_vanilla", decideCoT(1, true, 800, 8).why);
++}
++
++test "wavePlan: 24 secciones a ancho 6 son 4 oleadas" {
++    const p = wavePlan(24, 6);
++    try std.testing.expectEqual(@as(u32, 4), p.waves);
++    try std.testing.expectEqual(@as(u32, 6), p.width);
++    try std.testing.expectEqual(@as(u32, 1), wavePlan(6, 6).waves);
++    try std.testing.expectEqual(@as(u32, 2), wavePlan(7, 6).waves);
++    try std.testing.expectEqual(@as(u32, 1), wavePlan(1, 6).waves);
++}
++
++test "depth turbo vs window" {
++    try std.testing.expectEqual(@as(u32, 1), depthNext(7, 0.7, 32, 1));
++    try std.testing.expectEqual(@as(u32, 7), depthNext(7, 0.95, 32, 1));
++    try std.testing.expectEqual(@as(u32, 4), depthNext(7, 0.95, 32, 8));
++}
++
++test "functionItems: k roles, no pad fake" {
++    var buf: [8]Stripe = undefined;
++    const n = functionItems(3, &buf);
++    try std.testing.expectEqual(@as(u32, 3), n);
++    try std.testing.expectEqualStrings("facts", buf[0].span);
++    try std.testing.expectEqualStrings("gaps", buf[1].span);
++    try std.testing.expectEqualStrings("counter", buf[2].span);
++    try std.testing.expectEqual(@as(u32, 8), functionItems(8, &buf));
++    try std.testing.expectEqualStrings("close", buf[7].span);
++}
++
++test "splitSuperblock: cubre [0,n) sin overlap" {
++    const src = "aaaa\n\nbbbb\n\ncccc\n\ndddd\n\neeee\n\nffff";
++    var buf: [8]Stripe = undefined;
++    const n = splitSuperblock(src, 3, 4, &buf);
++    try std.testing.expect(n >= 2);
++    try std.testing.expectEqual(@as(u32, 0), buf[0].start);
++    try std.testing.expectEqual(@as(u32, @intCast(src.len)), buf[n - 1].end);
++    var i: u32 = 1;
++    while (i < n) : (i += 1) {
++        try std.testing.expectEqual(buf[i - 1].end, buf[i].start);
++    }
++    const tiny = splitSuperblock("hola", 6, 64, &buf);
++    try std.testing.expectEqual(@as(u32, 1), tiny);
++}
++
++test "efiEmpty: k_codo_job es codo 8" {
++    const e = efiEmpty(8);
++    try std.testing.expectEqual(@as(u32, 8), e.seats);
++    try std.testing.expectEqual(@as(u32, 8), e.k_codo_job);
++    try std.testing.expect(!e.probed);
++}
+diff --git a/zig/src/server/auth_scope.zig b/zig/src/server/auth_scope.zig
+index be32f175..78351e40 100644
+--- a/zig/src/server/auth_scope.zig
++++ b/zig/src/server/auth_scope.zig
+@@ -74,7 +74,7 @@ fn validLabel(label: []const u8) bool {
+ }
+ 
+ const listing = [_][]const u8{ "/models", "/v1/models", "/v1/voices", "/v1/audio/controls", "/v1/audio/decoders", "/api/tags", "/api/ps", "/api/version" };
+-const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness" };
++const reading = [_][]const u8{ "/memory", "/v1/memory", "/metrics", "/v1/metrics", "/v1/load", "/stats", "/dashboard", "/myelin", "/v1/myelin/status", "/v1/myelin/events", "/v1/myelin/source", "/v1/myelin/receipts", "/v1/myelin/graph", "/v1/myelin/export-pckg", "/v1/benchmark/manifest", "/api/show", "/v1/execution/witness", "/health.raidflash", "/v1/health/raidflash" };
+ const inferring = [_][]const u8{
+     "/chat/completions",    "/v1/chat/completions",    "/completions",               "/v1/completions",
+     "/messages",            "/v1/messages",            "/messages/count_tokens",     "/v1/messages/count_tokens",
+@@ -86,6 +86,7 @@ const inferring = [_][]const u8{
+     "/score",               "/v1/score",               "/api/chat",                  "/api/generate",
+     "/api/embed",           "/api/embeddings",         "/api/show",                  "/apply-template",
+     "/v1/apply-template",   "/responses/input_tokens", "/v1/responses/input_tokens",
++    "/v1/raidflash/complete", "/raidflash/complete",
+ };
+ 
+ /// A gated request a key may make: the route as the dispatcher reads it, matched exactly, never by suffix.
+diff --git a/zig/src/server/auth_scope_test.zig b/zig/src/server/auth_scope_test.zig
+index 5c000203..c2e347a3 100644
+--- a/zig/src/server/auth_scope_test.zig
++++ b/zig/src/server/auth_scope_test.zig
+@@ -79,8 +79,8 @@ const inference_routes = [_][]const u8{
+     "/responses",      "/v1/messages", "/messages",            "/messages/count_tokens", "/v1/messages/count_tokens",
+     "/v1/tokenize",    "/tokenize",    "/v1/detokenize",       "/detokenize",            "/v1/audio/speech",
+     "/v1/embeddings",  "/decisions",   "/v1/decisions",        "/systemone",             "/v1/systemone",
+-} ++ [_][]const u8{ "/apply-template", "/v1/apply-template", "/rerank", "/v1/rerank", "/v2/rerank", "/score", "/v1/score" };
+-const read_routes = [_][]const u8{ "/metrics", "/v1/metrics", "/v1/load", "/memory", "/v1/memory", "/stats", "/dashboard", "/v1/benchmark/manifest" };
++} ++ [_][]const u8{ "/apply-template", "/v1/apply-template", "/rerank", "/v1/rerank", "/v2/rerank", "/score", "/v1/score", "/v1/raidflash/complete", "/raidflash/complete" };
++const read_routes = [_][]const u8{ "/metrics", "/v1/metrics", "/v1/load", "/memory", "/v1/memory", "/stats", "/dashboard", "/v1/benchmark/manifest", "/health.raidflash", "/v1/health/raidflash" };
+ const private_routes = [_][]const u8{
+     "/v1/slide/learn",   "/v1/slide/graph",     "/v1/slide/fact/1",  "/v1/recall",           "/v1/imprint",
+     "/v1/imprint/load",  "/v1/imprint/resume",  "/v1/responses/id",  "/responses/id",        "/x/models",
+diff --git a/zig/src/server/raidflash.zig b/zig/src/server/raidflash.zig
+new file mode 100644
+index 00000000..23e57d71
+--- /dev/null
++++ b/zig/src/server/raidflash.zig
+@@ -0,0 +1,607 @@
++//! In-engine RAIDFLASH occupancy packer for TensorFold 1.4.2 (DeepSeek-V4.1 port).
++//! Seed, sister lanes, judge and concat are engine.submit in this process (shared GPU/KV).
++//! HTTP is only the client door: POST /v1/raidflash/complete and GET /health.raidflash.
++//! Chat /v1/chat/completions stays k=1. No /reason, inject, ForceHub, or sister HTTP.
++//! 1.4.2 has no tfkv.zig: the health block reports seats and k_codo only.
++const std = @import("std");
++const json = @import("json");
++const errors = @import("errors.zig");
++const http_body = @import("http_body.zig");
++const routes = @import("routes.zig");
++const chat = @import("chat.zig");
++const messages = @import("messages.zig");
++const openai = @import("openai.zig");
++const occupancy = @import("engine_api").occupancy;
++const clock = @import("clock.zig");
++const Server = @import("server.zig").Server;
++const Conn = @import("http_conn.zig").Conn;
++const Value = json.Value;
++const Cx = errors.Cx;
++const Allocator = std.mem.Allocator;
++
++pub const path = "/v1/raidflash/complete";
++const stripe_cap: u32 = 8192;
++
++/// Switcher seats: reparto justo de los lanes del engine entre los jobs de /v1/raidflash/complete en vuelo.
++/// Seats = seatsOf(srv) (--parallel). Busy = lo que ve el ledger del engine (requests.running + requests.waiting:
++/// todas las rutas, chat incluido). free = seats - max(granted por el switcher, busy del ledger).
++/// Los jobs en espera (claimants: held con granted == 0) se reparten free con occupancy.splitLanes.
++/// Sin seat libre -> espera en esta cola (como la del prefill) hasta que se libere uno o el cliente se vaya.
++pub const Seats = struct {
++    pub const capacity = 64;
++    const Slot = struct { held: bool = false, granted: u32 = 0 };
++
++    mutex: std.Io.Mutex = .init,
++    slots: [capacity]Slot = @splat(.{}),
++
++    pub const Lease = struct { slot: usize, granted: u32, n_users: u32, user_index: u32 };
++
++    /// Con el mutex tomado: reparte los seats libres entre los claimants (los que esperan, granted == 0).
++    /// null = a `me` le toca esperar (no hay seat libre o mi indice de claimant queda fuera del reparto).
++    fn grantLocked(s: *Seats, me: usize, parallel: u32, busy: u32, codo: u32) ?Lease {
++        if (me >= capacity or !s.slots[me].held or s.slots[me].granted != 0) return null;
++        var committed: u32 = 0;
++        for (s.slots) |x| committed += x.granted;
++        const occupied = @max(committed, busy);
++        const free: u32 = if (parallel > occupied) parallel - occupied else 0;
++        if (free == 0) return null;
++        var claimants: u32 = 0;
++        var my_index: u32 = 0;
++        var active: u32 = 0;
++        var my_active: u32 = 0;
++        for (s.slots, 0..) |x, i| {
++            if (!x.held) continue;
++            if (i == me) my_active = active;
++            active += 1;
++            if (x.granted == 0) {
++                if (i == me) my_index = claimants;
++                claimants += 1;
++            }
++        }
++        if (claimants == 0) return null;
++        const ks = occupancy.splitLanes(claimants, free, codo);
++        const mine: u32 = if (my_index < ks.len) ks[my_index] else 0;
++        if (mine == 0) return null;
++        s.slots[me].granted = mine;
++        return .{ .slot = me, .granted = mine, .n_users = active, .user_index = my_active };
++    }
++
++    /// Toma lugar en la cola del switcher y espera hasta que haya seats para mi (cola como el prefill).
++    /// Sin disponibilidad (free == 0) duerme y reintenta; si el cliente se fue (gone), sale con Cancelled.
++    pub fn acquire(s: *Seats, srv: *Server, gone: Cancel) error{Cancelled}!Lease {
++        const io = srv.io;
++        const codo: u32 = occupancy.k_codo_packer;
++        while (true) {
++            s.mutex.lockUncancelable(io);
++            var slot: usize = 0;
++            while (slot < capacity and s.slots[slot].held) slot += 1;
++            if (slot < capacity) {
++                s.slots[slot] = .{ .held = true, .granted = 0 };
++                while (true) {
++                    const parallel = seatsOf(srv);
++                    const snap = srv.load.read();
++                    const busy: u32 = if (snap.requests) |q| q.running + q.waiting else 0;
++                    if (s.grantLocked(slot, parallel, busy, codo)) |lease| {
++                        s.mutex.unlock(io);
++                        return lease;
++                    }
++                    s.mutex.unlock(io);
++                    if (gone.check()) {
++                        s.mutex.lockUncancelable(io);
++                        s.slots[slot] = .{};
++                        s.mutex.unlock(io);
++                        return error.Cancelled;
++                    }
++                    io.sleep(.fromMilliseconds(50), .awake) catch {};
++                    s.mutex.lockUncancelable(io);
++                }
++            }
++            s.mutex.unlock(io);
++            if (gone.check()) return error.Cancelled;
++            io.sleep(.fromMilliseconds(50), .awake) catch {};
++        }
++    }
++
++    pub fn release(s: *Seats, io: std.Io, lease: Lease) void {
++        s.mutex.lockUncancelable(io);
++        s.slots[lease.slot] = .{};
++        s.mutex.unlock(io);
++    }
++};
++
++pub var seats: Seats = .{};
++
++pub fn isRoute(route: []const u8) bool {
++    return std.mem.eql(u8, route, path) or std.mem.eql(u8, route, "/raidflash/complete");
++}
++
++pub fn isHealthRoute(route: []const u8) bool {
++    return std.mem.eql(u8, route, "/health.raidflash") or std.mem.eql(u8, route, "/v1/health/raidflash");
++}
++
++pub fn health(srv: *Server, conn: *Conn, a: Allocator) void {
++    const o = json.newObject(a) catch return;
++    o.put(a, "raidflash", .{ .bool = true }) catch return;
++    o.put(a, "k_codo", json.intValue(a, occupancy.k_codo_packer) catch return) catch return;
++    o.put(a, "parallel", json.intValue(a, seatsOf(srv)) catch return) catch return;
++    o.put(a, "protocol", .{ .string = "lanes-occupancy-1.4.2" }) catch return;
++    routes.sendValue(conn, a, 200, .{ .object = o });
++}
++
++pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
++    var cx: Cx = .{ .a = a };
++    const body = http_body.readJson(conn, &cx) catch {
++        const err = openai.errorBody(a, &cx, "document") catch return;
++        return routes.sendValue(conn, a, cx.status(), openai.wrapError(a, err) catch return);
++    };
++    const out = run(srv, a, body, .{ .conn = conn }, &cx) catch |e| {
++        if (e == error.Cancelled) return;
++        if (e == error.OutOfMemory) cx.message = "out of memory";
++        if (cx.message.len == 0) cx.message = "raidflash failed";
++        const err = openai.errorBody(a, &cx, "document") catch return;
++        return routes.sendValue(conn, a, cx.status(), openai.wrapError(a, err) catch return);
++    };
++    routes.sendValue(conn, a, 200, out);
++}
++
++const LaneOut = struct {
++    content: []const u8,
++    prompt_tokens: usize = 0,
++    cached_tokens: usize = 0,
++    completion_tokens: usize = 0,
++    // Speculative counters of this lane (reply.speculative): phases to say whether sisters draft.
++    drafted: u32 = 0,
++    accepted: u32 = 0,
++    rounds: u32 = 0,
++};
++
++/// reply.speculative is an object with rounds/drafted/accepted (counters, may be absent on fakes).
++fn specCount(v: Value, key: []const u8) u32 {
++    if (v.get(key)) |x| if (x.int64()) |n| {
++        if (n > 0) return @intCast(@min(n, std.math.maxInt(u32)));
++    };
++    return 0;
++}
++
++/// Client-left check for occupancy lanes. Sisters never speak HTTP.
++pub const Cancel = struct {
++    conn: ?*Conn = null,
++    pub fn check(self: Cancel) bool {
++        return if (self.conn) |c| c.peerGone() else false;
++    }
++    pub fn beat(_: Cancel, _: i96) error{Closed}!bool {
++        return false;
++    }
++};
++
++fn seatsOf(srv: *const Server) u32 {
++    return if (srv.info.lanes > 0) srv.info.lanes else occupancy.default_parallel;
++}
++
++fn clampU32(n: i64, lo: u32, hi: u32) u32 {
++    const top = if (hi < lo) lo else hi;
++    if (n <= lo) return lo;
++    if (n >= top) return top;
++    return @intCast(n);
++}
++
++fn intOr(v: Value, key: []const u8, d: i64) i64 {
++    if (v.get(key)) |x| if (x.int64()) |n| return n;
++    return d;
++}
++
++fn pickStr(rf: Value, raw: Value, key: []const u8) ?[]const u8 {
++    return rf.strField(key) orelse raw.strField(key);
++}
++
++fn prefixBytes(n: usize) u32 {
++    return @intCast(@min(n, std.math.maxInt(u32)));
++}
++
++fn sectionsOf(a: Allocator, rf: Value, raw: Value) ![]const []const u8 {
++    const src = rf.get("sections") orelse raw.get("sections") orelse return &.{};
++    if (src != .array or src.array.len == 0) return &.{};
++    const out = try a.alloc([]const u8, src.array.len);
++    for (src.array, out, 0..) |item, *slot, i| {
++        slot.* = if (item == .string) item.string else try std.fmt.allocPrint(a, "parte-{d}", .{i + 1});
++    }
++    return out;
++}
++
++const shared_pad: []const u8 = " RAIDFLASH shared-prefix pad.";
++
++fn sisterSystem(a: Allocator, document: []const u8) ![]const u8 {
++    const need: usize = occupancy.min_shared_prefix_bytes;
++    if (document.len >= need) return document;
++    const out = try a.alloc(u8, need);
++    @memcpy(out[0..document.len], document);
++    var i = document.len;
++    if (i < out.len) {
++        out[i] = '\n';
++        i += 1;
++    }
++    while (i < out.len) {
++        const n = @min(shared_pad.len, out.len - i);
++        @memcpy(out[i .. i + n], shared_pad[0..n]);
++        i += n;
++    }
++    return out;
++}
++
++fn sisterPrompt(a: Allocator, i: u32, k: u32, section: []const u8) ![]const u8 {
++    return std.fmt.allocPrint(a, "<<{d}/{d} {s}>>\nSolo esta tira. End with FIN{d}.", .{ i + 1, k, section, i });
++}
++
++fn stripFin(text: []const u8, i: u32) []const u8 {
++    var body = std.mem.trim(u8, text, " \t\r\n");
++    var buf: [16]u8 = undefined;
++    const mark = std.fmt.bufPrint(&buf, "FIN{d}", .{i}) catch return body;
++    if (std.mem.endsWith(u8, body, mark)) body = std.mem.trimEnd(u8, body[0 .. body.len - mark.len], " \t\r\n");
++    return body;
++}
++
++fn utf8Floor(s: []const u8, cap: usize) []const u8 {
++    if (s.len <= cap) return s;
++    var i = cap;
++    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
++    return s[0..i];
++}
++
++fn oneLane(srv: *Server, cx: *Cx, sys: ?[]const u8, text: []const u8, max_tokens: u32, thinking: bool, gone: Cancel) error{ Refused, OutOfMemory, Failed, Cancelled }!LaneOut {
++    const a = cx.a;
++    const user = try json.newObject(a);
++    try user.put(a, "role", .{ .string = "user" });
++    try user.put(a, "content", .{ .string = text });
++    var msgs: []Value = undefined;
++    if (sys) |s| {
++        const syso = try json.newObject(a);
++        try syso.put(a, "role", .{ .string = "system" });
++        try syso.put(a, "content", .{ .string = s });
++        msgs = try a.alloc(Value, 2);
++        msgs[0] = .{ .object = syso };
++        msgs[1] = .{ .object = user };
++    } else {
++        msgs = try a.alloc(Value, 1);
++        msgs[0] = .{ .object = user };
++    }
++    const fields = try json.newObject(a);
++    try fields.put(a, "enable_thinking", .{ .bool = thinking });
++    try fields.put(a, "draft", .{ .bool = true });
++    const input: chat.Input = .{
++        .messages = try messages.normalize(cx, .{ .array = msgs }, "system", srv.needs_user_after_tool),
++        .max_tokens = @as(i64, max_tokens),
++        .temperature = 0,
++        .fields = .{ .object = fields },
++        .own = true,
++    };
++    const prepared = chat.prepare(srv, cx, input, gone) catch |e| {
++        if (e == error.Cancelled) return error.Cancelled;
++        if (e == error.OutOfMemory) return error.OutOfMemory;
++        return if (cx.message.len > 0) error.Refused else error.Failed;
++    };
++    const reply = chat.generate(srv, cx, prepared, null, gone) catch |e| {
++        if (e == error.Cancelled) return error.Cancelled;
++        if (e == error.OutOfMemory) return error.OutOfMemory;
++        return if (cx.message.len > 0) error.Refused else error.Failed;
++    };
++    return .{
++        .content = reply.content,
++        .prompt_tokens = reply.prompt_tokens,
++        .cached_tokens = reply.cached_tokens,
++        .completion_tokens = reply.completion_tokens,
++        .drafted = specCount(reply.speculative, "drafted"),
++        .accepted = specCount(reply.speculative, "accepted"),
++        .rounds = specCount(reply.speculative, "rounds"),
++    };
++}
++
++const Worker = struct {
++    srv: *Server,
++    sys: []const u8,
++    text: []const u8,
++    max_tokens: u32,
++    gone: Cancel,
++    out: ?LaneOut = null,
++    err: bool = false,
++    cancelled: bool = false,
++
++    fn run(self: *Worker) void {
++        var arena = std.heap.ArenaAllocator.init(self.srv.gpa);
++        defer arena.deinit();
++        var cx: Cx = .{ .a = arena.allocator() };
++        const got = oneLane(self.srv, &cx, self.sys, self.text, self.max_tokens, false, self.gone) catch |e| {
++            self.cancelled = e == error.Cancelled;
++            self.err = true;
++            return;
++        };
++        const c = self.srv.gpa.dupe(u8, got.content) catch {
++            self.err = true;
++            return;
++        };
++        self.out = .{
++            .content = c,
++            .prompt_tokens = got.prompt_tokens,
++            .cached_tokens = got.cached_tokens,
++            .completion_tokens = got.completion_tokens,
++            .drafted = got.drafted,
++            .accepted = got.accepted,
++            .rounds = got.rounds,
++        };
++    }
++};
++
++/// sys and prompts stay on the request arena; workers join before that arena dies.
++fn parallelLanes(srv: *Server, a: Allocator, sys: []const u8, prompts: []const []const u8, max_tokens: u32, gone: Cancel) error{ OutOfMemory, Failed, Cancelled }![]LaneOut {
++    const n = prompts.len;
++    if (n == 0) return &.{};
++    const workers = try a.alloc(Worker, n);
++    const threads = try a.alloc(std.Thread, n);
++    var spawned: usize = 0;
++    var joined = false;
++    // Join BEFORE freeing: a worker still running writes w.out and its gpa copy.
++    defer {
++        if (!joined) for (threads[0..spawned]) |t| t.join();
++        for (workers[0..spawned]) |w| {
++            if (w.out) |o| srv.gpa.free(o.content);
++        }
++    }
++    for (workers, threads, prompts) |*w, *th, prompt| {
++        w.* = .{ .srv = srv, .sys = sys, .text = prompt, .max_tokens = max_tokens, .gone = gone };
++        th.* = std.Thread.spawn(.{ .stack_size = 8 << 20 }, Worker.run, .{w}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Failed;
++        spawned += 1;
++    }
++    for (threads[0..spawned]) |t| t.join();
++    joined = true;
++    var cancelled: usize = 0;
++    var bag: std.ArrayList(LaneOut) = .empty;
++    try bag.ensureTotalCapacity(a, n);
++    for (workers[0..spawned]) |*w| {
++        if (w.cancelled) cancelled += 1;
++        if (w.err) continue;
++        const got = w.out orelse continue;
++        const content = try a.dupe(u8, got.content);
++        srv.gpa.free(got.content);
++        w.out = null;
++        bag.appendAssumeCapacity(.{
++            .content = content,
++            .prompt_tokens = got.prompt_tokens,
++            .cached_tokens = got.cached_tokens,
++            .completion_tokens = got.completion_tokens,
++            .drafted = got.drafted,
++            .accepted = got.accepted,
++            .rounds = got.rounds,
++        });
++    }
++    if (cancelled == n) return error.Cancelled;
++    if (bag.items.len != n) return error.Failed;
++    return bag.items;
++}
++
++fn decideOf(
++    kind: []const u8,
++    sections: []const []const u8,
++    document_len: u32,
++    stripe: u32,
++    causal: bool,
++    vote: bool,
++    parallel: u32,
++    k_explicit: ?u32,
++    n_users: u32,
++    user_index: u32,
++) occupancy.PackerDecision {
++    if (std.ascii.eqlIgnoreCase(kind, "tools"))
++        return occupancy.decideReAct(sections, causal, document_len, parallel);
++    if (std.ascii.eqlIgnoreCase(kind, "debug"))
++        return occupancy.decideDebug(prefixBytes(sections.len), causal, document_len, parallel);
++    if (std.ascii.eqlIgnoreCase(kind, "cot")) {
++        const n: u32 = if (sections.len >= 2) @intCast(sections.len) else (k_explicit orelse 4);
++        return occupancy.decideCoT(n, vote, document_len, parallel);
++    }
++    const spine: occupancy.Spine = if (sections.len > 0) .explicit else .none;
++    return occupancy.decidePacker(prefixBytes(sections.len), spine, document_len, stripe, false, parallel, n_users, user_index, k_explicit);
++}
++
++fn needsJudge(why: []const u8) bool {
++    return std.mem.eql(u8, why, "raid_debug") or std.mem.eql(u8, why, "raid_cot_vote");
++}
++
++fn judgePrompt(a: Allocator, why: []const u8, sections: []const []const u8, lanes: []const LaneOut) ![]const u8 {
++    var buf: std.ArrayList(u8) = .empty;
++    const head: []const u8 = if (std.mem.eql(u8, why, "raid_cot_vote"))
++        "Cita cada pensamiento por numero y elige UNO. La respuesta es tu veredicto, no el pegote.\n\n"
++    else
++        "Cita cada hipotesis por numero y elige UN acto. La respuesta es el act, no el concat.\n\n";
++    try buf.appendSlice(a, head);
++    for (lanes, 0..) |la, i| {
++        const title = if (i < sections.len) sections[i] else "lane";
++        const body = utf8Floor(stripFin(la.content, @intCast(i)), 220);
++        try buf.appendSlice(a, try std.fmt.allocPrint(a, "## {d}. {s}: {s}\n", .{ i + 1, title, body }));
++    }
++    return buf.items;
++}
++
++fn propagate(cx: *Cx, e: anyerror, msg: []const u8) error{ Refused, OutOfMemory, Failed, Cancelled } {
++    return switch (e) {
++        error.Cancelled => error.Cancelled,
++        error.OutOfMemory => error.OutOfMemory,
++        else => cx.refuse(msg),
++    };
++}
++
++pub fn run(srv: *Server, a: Allocator, raw: Value, gone: Cancel, cx: *Cx) error{ Refused, OutOfMemory, Failed, Cancelled }!Value {
++    const rf = raw.get("raidflash") orelse raw;
++    const document = pickStr(rf, raw, "document") orelse "";
++    if (document.len == 0) return cx.refuse("raidflash: document required");
++    const kind = pickStr(rf, raw, "kind") orelse "files";
++    const causal = json.truthyField(rf, "causal") or json.truthyField(raw, "causal");
++    const vote_field = rf.get("vote") orelse raw.get("vote");
++    const vote = if (vote_field) |v| v.truthy() else std.ascii.eqlIgnoreCase(kind, "cot");
++    const stripe = clampU32(intOr(rf, "stripe_tokens", intOr(raw, "max_tokens", 256)), 1, stripe_cap);
++    const k_ask = intOr(rf, "k", intOr(raw, "k", 0));
++    const sections = try sectionsOf(a, rf, raw);
++    // Switcher: cola + reparto justo. Espera hasta que haya seats libres (ledger: running+waiting de todos
++    // los usuarios, chat incluido) y se queda con el share que le toca entre los claimants.
++    const lease = try seats.acquire(srv, gone);
++    defer seats.release(srv.io, lease);
++    const mine = lease.granted;
++    const k_explicit: ?u32 = if (k_ask > 0) clampU32(k_ask, 1, mine) else null;
++    const decision = decideOf(kind, sections, prefixBytes(document.len), stripe, causal, vote, mine, k_explicit, 1, 0);
++    var live = sections;
++    if (decision.raid and live.len < 2) {
++        const n = @min(@max(decision.k, 2), occupancy.parteN.len);
++        live = occupancy.parteN[0..n];
++    }
++
++    const t0 = clock.nowNs(srv.io);
++    var seed: LaneOut = .{ .content = "" };
++    var sisters: []LaneOut = &.{};
++    var merged: []const u8 = "";
++    var judged = false;
++    if (!decision.raid) {
++        const thinking = json.truthyField(rf, "thinking") or json.truthyField(raw, "enable_thinking");
++        const lane = oneLane(srv, cx, null, document, stripe, thinking, gone) catch |e| return propagate(cx, e, "raidflash lane failed");
++        sisters = try a.alloc(LaneOut, 1);
++        sisters[0] = lane;
++        merged = lane.content;
++    } else {
++        const sys = try sisterSystem(a, document);
++        // DSV4.1 1.4.2: aquí NO hay NIXL/TFKV. El seed (una lane corta con el ENCARGO como
++        // system) calienta el prefijo compartido — la sesión marca los cortes de
++        // shared_prefixes — y las hermanas lo reanudan desde la cache de prompt.
++        // skip_seed: no lanzar el seed (las hermanas pagan su propio prefill).
++        // nixl: flag heredado de Qwen4; se acepta y se devuelve tal cual, sin efecto en 1.4.2.
++        const skip_seed = json.truthyField(rf, "skip_seed") or json.truthyField(raw, "skip_seed");
++        if (decision.seed_tokens > 0 and !skip_seed) {
++            seed = oneLane(srv, cx, sys, "Prepara el ENCARGO. No escribas secciones.", decision.seed_tokens, false, gone) catch |e| return propagate(cx, e, "raidflash seed failed");
++        }
++        const n_sec: u32 = prefixBytes(live.len);
++        const width = @max(decision.k, 1);
++        var bag: std.ArrayList(LaneOut) = .empty;
++        try bag.ensureTotalCapacity(a, n_sec);
++        var offset: u32 = 0;
++        while (offset < n_sec) {
++            const end = @min(offset + width, n_sec);
++            const chunk = live[offset..end];
++            const prompts = try a.alloc([]const u8, chunk.len);
++            for (prompts, chunk, 0..) |*slot, sec, i| {
++                slot.* = try sisterPrompt(a, offset + @as(u32, @intCast(i)), n_sec, sec);
++            }
++            try bag.appendSlice(a, try parallelLanes(srv, a, sys, prompts, stripe, gone));
++            offset = end;
++        }
++        sisters = bag.items;
++        var texts: std.ArrayList([]const u8) = .empty;
++        try texts.ensureTotalCapacity(a, sisters.len);
++        for (sisters, 0..) |s, i| texts.appendAssumeCapacity(stripFin(s.content, @intCast(i)));
++        merged = try std.mem.join(a, "\n\n", texts.items);
++        if (needsJudge(decision.why)) {
++            const jp = try judgePrompt(a, decision.why, live, sisters);
++            const judge = oneLane(srv, cx, sys, jp, stripe, false, gone) catch |e| return propagate(cx, e, "raidflash judge failed");
++            seed.prompt_tokens += judge.prompt_tokens;
++            seed.cached_tokens += judge.cached_tokens;
++            seed.completion_tokens += judge.completion_tokens;
++            merged = judge.content;
++            judged = true;
++        }
++    }
++    const skip_seed = json.truthyField(rf, "skip_seed") or json.truthyField(raw, "skip_seed");
++    const nixl = json.truthyField(rf, "nixl") or json.truthyField(raw, "nixl");
++    return finish(srv, a, raw, decision, kind, live, seed, sisters, merged, judged, t0, skip_seed, nixl, lease.n_users, lease.user_index);
++}
++
++fn finish(
++    srv: *Server,
++    a: Allocator,
++    raw: Value,
++    decision: occupancy.PackerDecision,
++    kind: []const u8,
++    live: []const []const u8,
++    seed: LaneOut,
++    sisters: []const LaneOut,
++    merged: []const u8,
++    judged: bool,
++    t0: i96,
++    skip_seed: bool,
++    nixl: bool,
++    n_users: u32,
++    user_index: u32,
++) Allocator.Error!Value {
++    var prompt_tokens: usize = seed.prompt_tokens;
++    var completion_tokens: usize = seed.completion_tokens;
++    var cached_tokens: usize = seed.cached_tokens;
++    var drafted: u32 = 0;
++    var accepted: u32 = 0;
++    var rounds: u32 = 0;
++    for (sisters) |s| {
++        prompt_tokens += s.prompt_tokens;
++        completion_tokens += s.completion_tokens;
++        cached_tokens += s.cached_tokens;
++        drafted += s.drafted;
++        accepted += s.accepted;
++        rounds += s.rounds;
++    }
++    const wall_s = clock.seconds(@max(@as(i96, 1), clock.nowNs(srv.io) - t0));
++    const agg: f64 = @as(f64, @floatFromInt(completion_tokens)) / wall_s;
++    const waves = occupancy.wavePlan(@max(prefixBytes(live.len), 1), @max(decision.k, 1)).waves;
++
++    const usage = try json.newObject(a);
++    try usage.put(a, "prompt_tokens", try json.intValue(a, prompt_tokens));
++    try usage.put(a, "completion_tokens", try json.intValue(a, completion_tokens));
++    try usage.put(a, "total_tokens", try json.intValue(a, prompt_tokens + completion_tokens));
++    const details = try json.newObject(a);
++    try details.put(a, "cached_tokens", try json.intValue(a, cached_tokens));
++    try usage.put(a, "prompt_tokens_details", .{ .object = details });
++
++    const msg = try json.newObject(a);
++    try msg.put(a, "role", .{ .string = "assistant" });
++    try msg.put(a, "content", .{ .string = merged });
++    const choice = try json.newObject(a);
++    try choice.put(a, "index", try json.intValue(a, 0));
++    try choice.put(a, "message", .{ .object = msg });
++    try choice.put(a, "finish_reason", .{ .string = "stop" });
++    const choices = try a.alloc(Value, 1);
++    choices[0] = .{ .object = choice };
++
++    const block = try json.newObject(a);
++    try block.put(a, "k", try json.intValue(a, decision.k));
++    try block.put(a, "n_sections", try json.intValue(a, live.len));
++    try block.put(a, "waves", try json.intValue(a, waves));
++    try block.put(a, "mode", .{ .string = if (decision.raid) "raid" else "vanilla" });
++    try block.put(a, "why", .{ .string = decision.why });
++    try block.put(a, "kind", .{ .string = kind });
++    try block.put(a, "judged", .{ .bool = judged });
++    try block.put(a, "packed", .{ .bool = decision.raid });
++    try block.put(a, "skip_seed", .{ .bool = skip_seed });
++    try block.put(a, "nixl", .{ .bool = nixl });
++    try block.put(a, "n_users", try json.intValue(a, n_users));
++    try block.put(a, "user_index", try json.intValue(a, user_index));
++    try block.put(a, "agg_tok_s", .{ .float = agg });
++    // Draft de las hermanas (suma de lanes): drafted/accepted/rounds del target por lane.
++    try block.put(a, "drafted", try json.intValue(a, drafted));
++    try block.put(a, "accepted", try json.intValue(a, accepted));
++    try block.put(a, "rounds", try json.intValue(a, rounds));
++    const lanes_arr = try a.alloc(Value, sisters.len);
++    for (sisters, 0..) |s, i| {
++        const lo = try json.newObject(a);
++        try lo.put(a, "i", try json.intValue(a, i));
++        try lo.put(a, "content", .{ .string = s.content });
++        try lo.put(a, "prompt_tokens", try json.intValue(a, s.prompt_tokens));
++        try lo.put(a, "cached_tokens", try json.intValue(a, s.cached_tokens));
++        try lo.put(a, "completion_tokens", try json.intValue(a, s.completion_tokens));
++        try lo.put(a, "drafted", try json.intValue(a, s.drafted));
++        try lo.put(a, "accepted", try json.intValue(a, s.accepted));
++        try lo.put(a, "rounds", try json.intValue(a, s.rounds));
++        lanes_arr[i] = .{ .object = lo };
++    }
++    try block.put(a, "lanes", .{ .array = lanes_arr });
++
++    const o = try json.newObject(a);
++    try o.put(a, "id", .{ .string = "chatcmpl-rf-native" });
++    try o.put(a, "object", .{ .string = "chat.completion" });
++    try o.put(a, "created", try json.intValue(a, std.Io.Clock.real.now(srv.io).toSeconds()));
++    try o.put(a, "model", .{ .string = openai.replyModel(srv, raw) });
++    try o.put(a, "choices", .{ .array = choices });
++    try o.put(a, "usage", .{ .object = usage });
++    try o.put(a, "raidflash", .{ .object = block });
++    return .{ .object = o };
++}
+diff --git a/zig/src/server/raidflash_engine_test.zig b/zig/src/server/raidflash_engine_test.zig
+new file mode 100644
+index 00000000..ca13cee4
+--- /dev/null
++++ b/zig/src/server/raidflash_engine_test.zig
+@@ -0,0 +1,238 @@
++//! Occupancy packer in-engine: raidflash.run → chat.generate → engine.submit.
++//! No TCP, no sister HTTP. Fake engine, 8 seats, no GPU.
++const std = @import("std");
++const api = @import("engine_api");
++const json = @import("json");
++const server = @import("server.zig");
++const raidflash = @import("raidflash.zig");
++const ByteText = @import("embedding_protocol_test.zig").ByteText;
++const model_text = @import("model_text.zig");
++const Cx = @import("errors.zig").Cx;
++const t = std.testing;
++const Allocator = std.mem.Allocator;
++
++const Text = struct {
++    const table = blk: {
++        var base = ByteText.model().vtable.*;
++        base.render = render;
++        base.decode = decode;
++        break :blk base;
++    };
++    fn model() model_text.Text {
++        return .{ .ctx = undefined, .vtable = &table };
++    }
++    fn render(_: *anyopaque, a: Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
++        return .{ .text = try a.dupe(u8, "prompt") };
++    }
++    fn decode(_: *anyopaque, a: Allocator, ids: []const u32) ![]u8 {
++        const bytes = try a.alloc(u8, ids.len);
++        for (bytes, ids) |*out, id| out.* = @intCast(id);
++        return bytes;
++    }
++};
++
++const Engine = struct {
++    calls: std.atomic.Value(u32) = .init(0),
++    fn engine(e: *Engine) api.Engine {
++        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++    fn cast(ptr: *anyopaque) *Engine {
++        return @ptrCast(@alignCast(ptr));
++    }
++    fn info(_: *anyopaque) api.Info {
++        return .{ .context_window = 4096, .lanes = 8, .name = "raidflash-cpu" };
++    }
++    fn submit(ptr: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        _ = cast(ptr).calls.fetchAdd(1, .monotonic);
++        const n: u32 = @max(@as(u32, 1), @min(req.max_tokens, 4));
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        var i: u32 = 0;
++        while (i < n) : (i += 1) sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
++    }
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++
++fn parse(a: Allocator, bytes: []const u8) !json.Value {
++    return switch (try json.parse(a, bytes)) {
++        .ok => |v| v,
++        .err => error.InvalidJson,
++    };
++}
++
++fn padDoc(a: Allocator, head: []const u8) ![]const u8 {
++    var pad: [800]u8 = undefined;
++    @memset(&pad, 'x');
++    return std.fmt.allocPrint(a, "{s} {s}", .{ head, pad });
++}
++
++fn complete(srv: *server.Server, a: Allocator, body: []const u8) !json.Value {
++    var cx: Cx = .{ .a = a };
++    return raidflash.run(srv, a, try parse(a, body), .{}, &cx);
++}
++
++test "RAIDFLASH engine: document required, hola k=1, N files RAID, judge debug/cot" {
++    var engine: Engine = .{};
++    const srv = try server.Server.init(t.allocator, t.io, engine.engine(), Text.model(), .{
++        .served_name = "m",
++        .model_ids = &.{"m"},
++        .enable_thinking = false,
++        .use_drafts = false,
++        .keep_warm_s = 0,
++    }, null);
++    defer srv.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    var cx: Cx = .{ .a = a };
++    try t.expectError(error.Refused, raidflash.run(srv, a, try parse(a, "{}"), .{}, &cx));
++    try t.expectEqualStrings("raidflash: document required", cx.message);
++
++    const chat = try complete(srv, a, "{\"document\":\"hola\"}");
++    const chat_rf = chat.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("vanilla", chat_rf.strField("mode") orelse "");
++    try t.expectEqualStrings("chat_short", chat_rf.strField("why") orelse "");
++    try t.expectEqual(@as(i64, 1), chat_rf.get("k").?.int64().?);
++    try t.expectEqual(@as(u32, 1), engine.calls.load(.monotonic));
++
++    engine.calls.store(0, .monotonic);
++    const blob_doc = try padDoc(a, "ENCARGO blob largo sin secciones");
++    const blob_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"stripe_tokens\":256}}", .{blob_doc});
++    const horizon = try complete(srv, a, blob_body);
++    const hz = horizon.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("raid", hz.strField("mode") orelse "");
++    try t.expectEqualStrings("raid_horizon", hz.strField("why") orelse "");
++    try t.expectEqual(@as(i64, 8), hz.get("k").?.int64().?);
++    try t.expectEqual(@as(i64, 8), hz.get("n_sections").?.int64().?);
++    try t.expect(engine.calls.load(.monotonic) >= 9);
++
++    engine.calls.store(0, .monotonic);
++    const files_doc = try padDoc(a, "ENCARGO informe solar compartido");
++    const files_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"sections\":[\"Sol\",\"Viento\",\"Agua\"],\"stripe_tokens\":200,\"thinking\":false}}", .{files_doc});
++    const raid = try complete(srv, a, files_body);
++    const rf = raid.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("raid", rf.strField("mode") orelse "");
++    try t.expectEqualStrings("raid_files", rf.strField("why") orelse "");
++    try t.expectEqual(@as(i64, 3), rf.get("k").?.int64().?);
++    try t.expect(engine.calls.load(.monotonic) >= 4);
++    try t.expect(!rf.get("judged").?.truthy());
++    // Draft por lane: cada hermana trae sus contadores speculative (accepted <= drafted).
++    const lanes_arr = rf.get("lanes").?.array;
++    try t.expectEqual(@as(usize, 3), lanes_arr.len);
++    for (lanes_arr) |lv| {
++        const dr = lv.get("drafted").?.int64().?;
++        const ac = lv.get("accepted").?.int64().?;
++        try t.expect(dr >= 0 and ac >= 0 and ac <= dr);
++        try t.expect(lv.get("rounds").?.int64().? >= 0);
++    }
++    try t.expect(rf.get("drafted").?.int64().? >= 0);
++    try t.expect(rf.get("accepted").?.int64().? >= 0);
++
++    engine.calls.store(0, .monotonic);
++    const tools_doc = try padDoc(a, "ENCARGO lab tools independientes para el agente");
++    const tools_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"kind\":\"tools\",\"causal\":false,\"sections\":[\"grep\",\"read_file\",\"glob\"],\"stripe_tokens\":48}}", .{tools_doc});
++    const tools = try complete(srv, a, tools_body);
++    const tools_rf = tools.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("raid_tools", tools_rf.strField("why") orelse "");
++    try t.expectEqual(@as(i64, 3), tools_rf.get("k").?.int64().?);
++    try t.expect(engine.calls.load(.monotonic) >= 4);
++
++    const causal_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"kind\":\"tools\",\"causal\":true,\"sections\":[\"grep\",\"read_file\"],\"stripe_tokens\":48}}", .{tools_doc});
++    const causal = try complete(srv, a, causal_body);
++    const causal_rf = causal.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("tools_causal", causal_rf.strField("why") orelse "");
++    try t.expectEqual(@as(i64, 1), causal_rf.get("k").?.int64().?);
++
++    engine.calls.store(0, .monotonic);
++    const debug_doc = try padDoc(a, "ENCARGO debug SnapshotOutOfStep en TFKV adopt del decode");
++    const debug_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"kind\":\"debug\",\"causal\":false,\"sections\":[\"kv\",\"nccl\",\"uma\",\"dflash\"],\"stripe_tokens\":48}}", .{debug_doc});
++    const debug = try complete(srv, a, debug_body);
++    const debug_rf = debug.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("raid_debug", debug_rf.strField("why") orelse "");
++    try t.expect(debug_rf.get("judged").?.truthy());
++    try t.expect(engine.calls.load(.monotonic) >= 6);
++
++    engine.calls.store(0, .monotonic);
++    const cot_doc = try padDoc(a, "ENCARGO cot vote elige el mejor argumento del lab GB10");
++    const cot_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"kind\":\"cot\",\"vote\":true,\"k\":4,\"stripe_tokens\":48}}", .{cot_doc});
++    const cot = try complete(srv, a, cot_body);
++    const cot_rf = cot.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("raid_cot_vote", cot_rf.strField("why") orelse "");
++    try t.expect(cot_rf.get("judged").?.truthy());
++    try t.expect(engine.calls.load(.monotonic) >= 6);
++}
++
++test "RAIDFLASH switcher: seats repartidos entre jobs; ledger busy -> espera en la cola del switcher" {
++    var engine: Engine = .{};
++    const srv = try server.Server.init(t.allocator, t.io, engine.engine(), Text.model(), .{
++        .served_name = "m",
++        .model_ids = &.{"m"},
++        .enable_thinking = false,
++        .use_drafts = false,
++        .keep_warm_s = 0,
++    }, null);
++    defer srv.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    const blob_doc = try padDoc(a, "ENCARGO blob largo sin secciones");
++    const blob_body = try std.fmt.allocPrint(a, "{{\"document\":\"{s}\",\"stripe_tokens\":256}}", .{blob_doc});
++
++    // solo: 1 job, k = k_codo (8) de los 8 seats
++    const solo = try complete(srv, a, blob_body);
++    const rf1 = solo.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqual(@as(i64, 1), rf1.get("n_users").?.int64().?);
++    try t.expectEqual(@as(i64, 0), rf1.get("user_index").?.int64().?);
++    try t.expectEqual(@as(i64, 8), rf1.get("k").?.int64().?);
++
++    // otro job en vuelo (ledger busy=4 de 8): al mio le quedan los 4 libres -> share de 4
++    srv.load.cur.requests = api.load_ledger.Requests{ .running = 4 };
++    const held = try raidflash.seats.acquire(srv, .{});
++    defer raidflash.seats.release(t.io, held);
++    try t.expectEqual(@as(u32, 4), held.granted);
++    const rest = try complete(srv, a, blob_body);
++    const rf2 = rest.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqual(@as(i64, 2), rf2.get("n_users").?.int64().?);
++    try t.expectEqual(@as(i64, 1), rf2.get("user_index").?.int64().?);
++    try t.expectEqual(@as(i64, 4), rf2.get("k").?.int64().?);
++
++    // ledger marcado busy (otros usuarios del engine: running+waiting = 8) -> sin seats: espera en la cola
++    srv.load.cur.requests = api.load_ledger.Requests{ .running = 8 };
++    defer srv.load.cur.requests = null;
++    var done = std.atomic.Value(bool).init(false);
++    const Waiter = struct {
++        fn run(s: *server.Server, body: []const u8, finished: *std.atomic.Value(bool)) void {
++            var arena2 = std.heap.ArenaAllocator.init(std.testing.allocator);
++            defer arena2.deinit();
++            const a2 = arena2.allocator();
++            var cx: Cx = .{ .a = a2 };
++            const parsed = json.parse(a2, body) catch return;
++            const val = switch (parsed) {
++                .ok => |v| v,
++                .err => return,
++            };
++            _ = raidflash.run(s, a2, val, .{}, &cx) catch return;
++            finished.store(true, .release);
++        }
++    };
++    const th = try std.Thread.spawn(.{}, Waiter.run, .{ srv, blob_body, &done });
++    defer th.join();
++
++    var waited: usize = 0;
++    while (waited < 6) : (waited += 1) std.Io.sleep(t.io, .fromMilliseconds(50), .awake) catch {};
++    try t.expect(!done.load(.acquire)); // sigue en la cola: no hay seats
++
++    // se libera el engine (busy = 0) -> la cola lo despierta y corre con su share (4 seats libres)
++    srv.load.cur.requests = api.load_ledger.Requests{ .running = 0 };
++    var w2: usize = 0;
++    while (!done.load(.acquire) and w2 < 300) : (w2 += 1) std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
++    try t.expect(done.load(.acquire));
++}
+diff --git a/zig/src/server/raidflash_http_test.zig b/zig/src/server/raidflash_http_test.zig
+new file mode 100644
+index 00000000..9a0734d6
+--- /dev/null
++++ b/zig/src/server/raidflash_http_test.zig
+@@ -0,0 +1,184 @@
++//! Thin HTTP envelope only: POST /v1/raidflash/complete and GET /health.raidflash.
++//! Occupancy cases live in raidflash_engine_test.zig (engine.submit, no TCP).
++const std = @import("std");
++const api = @import("engine_api");
++const json = @import("json");
++const server = @import("server.zig");
++const listener = @import("listener.zig");
++const posix = @import("sys").posix;
++const ByteText = @import("embedding_protocol_test.zig").ByteText;
++const model_text = @import("model_text.zig");
++const t = std.testing;
++const Allocator = std.mem.Allocator;
++
++const Text = struct {
++    const table = blk: {
++        var base = ByteText.model().vtable.*;
++        base.render = render;
++        base.decode = decode;
++        break :blk base;
++    };
++    fn model() model_text.Text {
++        return .{ .ctx = undefined, .vtable = &table };
++    }
++    fn render(_: *anyopaque, a: Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error!model_text.Rendered {
++        return .{ .text = try a.dupe(u8, "prompt") };
++    }
++    fn decode(_: *anyopaque, a: Allocator, ids: []const u32) ![]u8 {
++        const bytes = try a.alloc(u8, ids.len);
++        for (bytes, ids) |*out, id| out.* = @intCast(id);
++        return bytes;
++    }
++};
++
++const Engine = struct {
++    fn engine(e: *Engine) api.Engine {
++        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++    fn info(_: *anyopaque) api.Info {
++        return .{ .context_window = 4096, .lanes = 8, .name = "raidflash-cpu" };
++    }
++    fn submit(_: *anyopaque, id: api.Id, req: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        const n: u32 = @max(@as(u32, 1), @min(req.max_tokens, 4));
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        var i: u32 = 0;
++        while (i < n) : (i += 1) sink.event(sink.ctx, id, &.{ .tokens = &.{'x'} });
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
++    }
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++
++const Harness = struct {
++    srv: *server.Server = undefined,
++    listener: listener.Listener = undefined,
++    accept: std.Thread = undefined,
++    stop: std.atomic.Value(bool) = .init(false),
++
++    fn start(h: *Harness, engine: *Engine) !void {
++        h.srv = try server.Server.init(t.allocator, t.io, engine.engine(), Text.model(), .{
++            .served_name = "m",
++            .model_ids = &.{"m"},
++            .enable_thinking = false,
++            .use_drafts = false,
++            .keep_warm_s = 0,
++        }, null);
++        errdefer h.srv.deinit();
++        h.listener = try listener.Listener.open(.{ .ip4 = .loopback(0) });
++        errdefer h.listener.close();
++        h.accept = try std.Thread.spawn(.{}, server.Server.serve, .{ h.srv, h.listener, &h.stop });
++    }
++    fn deinit(h: *Harness) void {
++        h.stop.store(true, .release);
++        h.accept.join();
++        var waited: usize = 0;
++        while (h.srv.open_connections.load(.acquire) > 0) : (waited += 1) {
++            if (waited == 5000) @panic("raidflash HTTP fixture did not quiesce");
++            std.Io.sleep(t.io, .fromMilliseconds(1), .awake) catch {};
++        }
++        h.listener.close();
++        h.srv.deinit();
++    }
++    fn request(h: *Harness, a: Allocator, path: []const u8, body: []const u8) ![]const u8 {
++        return h.send(a, "POST", path, body);
++    }
++    fn get(h: *Harness, a: Allocator, path: []const u8) ![]const u8 {
++        return h.send(a, "GET", path, "");
++    }
++    fn send(h: *Harness, a: Allocator, method: []const u8, path: []const u8, body: []const u8) ![]const u8 {
++        const raw = if (body.len == 0)
++            try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{ method, path })
++        else
++            try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ method, path, body.len, body });
++        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(h.listener.port()) };
++        var storage: std.Io.Threaded.PosixAddress = undefined;
++        const len = std.Io.Threaded.addressToPosix(&address, &storage);
++        const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
++        if (posix.errno(rc) != .SUCCESS) return error.Socket;
++        const fd: posix.socket_t = @intCast(rc);
++        defer _ = posix.system.close(fd);
++        if (posix.errno(posix.system.connect(fd, &storage.any, len)) != .SUCCESS) return error.Connect;
++        var sent: usize = 0;
++        while (sent < raw.len) {
++            const n = posix.system.write(fd, raw[sent..].ptr, raw.len - sent);
++            if (posix.errno(n) != .SUCCESS or n == 0) return error.Write;
++            sent += @intCast(n);
++        }
++        var out: std.ArrayList(u8) = .empty;
++        var buffer: [8192]u8 = undefined;
++        while (true) {
++            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
++            if (try posix.poll(&fds, 8000) == 0) return error.Timeout;
++            const n = posix.system.read(fd, &buffer, buffer.len);
++            if (posix.errno(n) != .SUCCESS) return error.Read;
++            if (n == 0) return out.items;
++            try out.appendSlice(a, buffer[0..@intCast(n)]);
++        }
++    }
++};
++
++fn expectStatus(reply: []const u8, code: u16) !void {
++    var prefix: [32]u8 = undefined;
++    const expected = try std.fmt.bufPrint(&prefix, "HTTP/1.1 {d} ", .{code});
++    if (!std.mem.startsWith(u8, reply, expected)) {
++        std.debug.print("expected {d}, got: {s}\n", .{ code, reply[0..@min(reply.len, 400)] });
++        return error.UnexpectedStatus;
++    }
++}
++
++fn jsonBody(a: Allocator, reply: []const u8) !json.Value {
++    const split = std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.NoBody;
++    return switch (try json.parse(a, reply[split + 4 ..])) {
++        .ok => |v| v,
++        .err => error.InvalidJson,
++    };
++}
++
++test "RAIDFLASH HTTP: envelope only — 400, health, one POST" {
++    var engine: Engine = .{};
++    var h: Harness = .{};
++    try h.start(&engine);
++    defer h.deinit();
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    const missing = try h.request(a, "/v1/raidflash/complete", "{}");
++    try expectStatus(missing, 400);
++
++    const health = try h.get(a, "/health.raidflash");
++    try expectStatus(health, 200);
++
++    const chat = try h.request(a, "/v1/raidflash/complete", "{\"document\":\"hola\"}");
++    try expectStatus(chat, 200);
++    const chat_j = try jsonBody(a, chat);
++    const chat_rf = chat_j.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expectEqualStrings("vanilla", chat_rf.strField("mode") orelse "");
++    try t.expectEqual(@as(i64, 1), chat_rf.get("k").?.int64().?);
++    try t.expect(!(chat_rf.get("skip_seed") orelse json.Value{ .bool = true }).truthy());
++    try t.expect(!(chat_rf.get("nixl") orelse json.Value{ .bool = true }).truthy());
++
++    const suffix = try h.request(a, "/raidflash/complete", "{\"document\":\"hola\"}");
++    try expectStatus(suffix, 200);
++
++    const health_j = try jsonBody(a, health);
++    try t.expect(health_j.get("raidflash").?.truthy());
++    try t.expectEqualStrings("lanes-occupancy-1.4.2", health_j.strField("protocol") orelse "");
++    try t.expectEqual(@as(i64, 8), health_j.get("parallel").?.int64().?);
++    try t.expectEqual(@as(i64, 8), health_j.get("k_codo").?.int64().?);
++
++    const nixl_body =
++        \\{"document":"ENCARGO solar GB10 TensorFold pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad","k":2,"sections":["parte-1","parte-2"],"stripe_tokens":256,"skip_seed":true,"nixl":true}
++    ;
++    const nixl = try h.request(a, "/v1/raidflash/complete", nixl_body);
++    try expectStatus(nixl, 200);
++    const nixl_j = try jsonBody(a, nixl);
++    const nixl_rf = nixl_j.get("raidflash") orelse return error.NoRaidflashBlock;
++    try t.expect(nixl_rf.get("skip_seed").?.truthy());
++    try t.expect(nixl_rf.get("nixl").?.truthy());
++}
+diff --git a/zig/src/server/raidflash_tests_root.zig b/zig/src/server/raidflash_tests_root.zig
+new file mode 100644
+index 00000000..d9efc560
+--- /dev/null
++++ b/zig/src/server/raidflash_tests_root.zig
+@@ -0,0 +1,8 @@
++//! Focused host tests for the RAIDFLASH port (no model, no GPU): the occupancy packer
++//! through the real server module plus the HTTP envelope. Kept apart from root.zig so an
++//! unrelated upstream test that Zig 0.17 cannot compile on aarch64 (speech_encode opus
++//! variadic) does not block this port's suite.
++test {
++    _ = @import("raidflash_engine_test.zig");
++    _ = @import("raidflash_http_test.zig");
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 2f8f2adb..54344540 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -18,6 +18,8 @@ pub const Server = server.Server;
+ pub const Config = server.Config;
+ 
+ test {
++    _ = @import("raidflash_engine_test.zig");
++    _ = @import("raidflash_http_test.zig");
+     _ = @import("cache_flush.zig");
+     _ = @import("qwen4_release_assets_test.zig");
+     _ = @import("qwen4_release_assets.zig");
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index 1a289e4c..f5bebb8f 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -195,6 +195,7 @@ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
+     if (std.mem.eql(u8, route, "/v1/benchmark/manifest")) return status.manifestRoute(srv, conn, a) catch {};
+     if (std.mem.eql(u8, route, witness.path)) return witness.route(srv, conn, a);
+     if (route.len == 0 or std.mem.eql(u8, route, "/health")) return status.health(srv, conn, a) catch {};
++    if (@import("raidflash.zig").isHealthRoute(route)) return @import("raidflash.zig").health(srv, conn, a);
+     if (videos.looksLike(conn.path)) {
+         if (videos.path(conn.path)) |node| return videos.get(srv, conn, a, node);
+         return videos.reject(conn, a);
+@@ -230,6 +231,7 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     if (std.mem.eql(u8, route, flush.path)) { // an admin action outside admission: it waits for requests, holding no slot
+         return flush.post(srv, conn, a);
+     }
++    if (@import("raidflash.zig").isRoute(route)) return @import("raidflash.zig").post(srv, conn, a);
+     if (media_jobs.cancelPath(route)) |id| {
+         discardBody(conn, a);
+         return media_jobs.post(srv, conn, a, id);
