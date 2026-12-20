@@ -752,6 +752,67 @@ class OldestPrefill(ScriptTest):
                 self.assertIn("PREFILL_OLDEST_PCT must be", out)
 
 
+class AssetNeeds(ScriptTest):
+    """generate_assets.sh checks which kernels are missing for both ranks at once, then compiles rank by rank."""
+
+    def setUp(self):
+        super().setUp()
+        self.assets = self.tmp / "assets"
+        (self.assets / "aot").mkdir(parents=True)
+        for name in ("engram-token-map.bin", "sigs.json", "aot/aot.json"):
+            (self.assets / name).write_text("x")
+        with open(self.assets / "rope.bin", "wb") as f:  # sparse: CONTEXT 4096 + 2048 rows
+            f.truncate(16 + 2 * (4096 + 2048) * 64 * 4)
+        cache = self.tmp / "cache"
+        env = {"ASSETS_DIR": str(self.assets), "CACHE_ROOT": str(cache), "STATE_DIR": str(self.tmp / "state"), "CONTEXT": "4096"}
+        code, out = self.bash('echo "$CACHE_ROOT/triton-ref-${REF_TF_REV:0:8} $CACHE_ROOT/triton-tools-${REF_RECIPE_REV:0:8}"', env)
+        self.assertEqual(code, 0, out)
+        ref, tools = map(Path, out.split()[-2:])
+        rope = ref / "src/tensorfold/families/deepseek_v41/cuda/rope.py"
+        rope.parent.mkdir(parents=True)
+        rope.write_text("")
+        tools.mkdir(parents=True)
+        for name in ("triton_fill.py", "dsv41_rope_tables.py"):
+            (tools / name).write_text("")
+        self.assets_env = env
+
+    def docker(self, needs):
+        p = self.tmp / "bin" / "docker"
+        p.write_text(f"""#!{BASH}
+a=" $* "
+case "$a" in
+  *" aot-needs "*) r=${{a##*TF_TP_RANK=}}; r=${{r%% *}}; echo "start $r" >> "$SIM/order"
+{needs}
+    echo "needs $r" >> "$SIM/order" ;;
+  *" compile "*) r=${{a##*needs-r}}; echo "compile ${{r%%.*}}" >> "$SIM/order" ;;
+esac
+""")
+        p.chmod(0o755)
+
+    def order(self):
+        return (self.sim / "order").read_text().splitlines()
+
+    def test_both_ranks_are_checked_at_once_before_compiling(self):
+        # a rank's check ends only when the other one has started too: one after the other would time out
+        self.docker('for _ in {1..100}; do [[ $(grep -c start "$SIM/order") != 2 ]] || break; sleep 0.1; done\n'
+                    '[[ $(grep -c start "$SIM/order") == 2 ]] || exit 1')
+        code, out = self.run_script(["scripts/generate_assets.sh"], self.assets_env)
+        self.assertEqual(code, 0, out)
+        self.assertNoTraceback(out)
+        self.assertEqual(sorted(self.order()[2:4]), ["needs 0", "needs 1"])
+        self.assertEqual(self.order()[4:], ["compile 0", "compile 1"])
+
+    def test_a_failed_check_stops_the_script(self):
+        for bad in ("0", "1"):
+            with self.subTest(rank=bad):
+                (self.sim / "order").unlink(missing_ok=True)
+                self.docker(f'    [[ $r != {bad} ]] || exit 3')
+                code, out = self.run_script(["scripts/generate_assets.sh"], self.assets_env)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(f"needs of rank {bad} failed", out)
+                self.assertFalse([x for x in self.order() if x.startswith("compile")])
+
+
 class EffortBudgets(StartRestart):
     """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
 
