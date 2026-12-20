@@ -6,12 +6,12 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 export COMM_BACKEND="${COMM_BACKEND:-nccl}" VISION="${VISION:-0}"
-# PARALLEL=8 + SESSION_SLOTS=1 (2026-12-18): without SESSION_SLOTS, >1 slot turns sessions (prefix reuse) OFF
-# (cuda_model.zig:403) and every agent turn re-prefills its whole history. With it, sessions stay on in every
-# slot: test_session_slots.py 8 convs x 4 turns 32/32 PASS, turns>1 cached ~22.4k/22.5k, 0.3-2 s.
-# PARALLEL=8: "slots: 8 live", max_batch_size 8, k_codo=8 (patch 0076); bench k=8 (8 secciones) = 128.4 tok/s agg
-# mediana (k=4 106.5, k=6 100.7) — 2026-12-18.
-export PARALLEL="${PARALLEL:-8}" SESSION_SLOTS="${SESSION_SLOTS:-1}"
+# PARALLEL=16 + SESSION_SLOTS=1 (2026-12-19): seats = 16 (info.lanes=slots, TF_DSV41_SLOTS), misma memoria
+# activa (79.5 GB) que con 8. Bench t=512 (v9 f6062c5d): k=8 ~178-189 tok/s (igual que PARALLEL=8: mismos 8 lanes
+# por raid, k_codo=8). La ganancia es concurrencia: 2 usuarios x k=8 corren a la vez (~95-100 tok/s c/u,
+# agg ~190) vs PARALLEL=8 que comparten 8 sillas (agg ~112, el 2o raid queda hambriento).
+# SESSION_SLOTS=1: sin el, >1 slot apaga sessions (prefix reuse) en cuda_model.zig:403.
+export PARALLEL="${PARALLEL:-16}" SESSION_SLOTS="${SESSION_SLOTS:-1}"
 source ./scripts/config.sh
 
 H=("" "${WORKER1_TP3:-admin@192.168.100.11}" "${WORKER2_TP3:-spark-2b26@192.168.100.12}")
