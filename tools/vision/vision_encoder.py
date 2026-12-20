@@ -151,6 +151,23 @@ def _drop_page_cache(path):
         pass
 
 
+def _open_shard(safe_open_fn, shard_path):
+    """Open a safetensors shard with `backend="pread"` when supported to avoid file-backed mmap.
+
+    On GB10 64 KiB-page hosts running PyTorch 2.13 / CUDA 13.3 forward-compat, copying directly
+    from read-only file-backed mmap pages into CUDA (`dst.copy_(t)`) can stall seconds per
+    multi-MiB tensor (>90 s total, tripping VisionIo). `safetensors >= 0.8` `backend="pread"`
+    reads tensors into anonymous CPU memory with zero mmap VMAs; older safetensors without
+    `backend=` fall back to mmap + `.clone()`.
+    """
+    try:
+        return safe_open_fn(shard_path, framework="pt", device="cpu", backend="pread"), False
+    except TypeError as e:
+        if "backend" not in str(e):
+            raise
+        return safe_open_fn(shard_path, framework="pt", device="cpu"), True
+
+
 def load():
     """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes).
 
@@ -182,11 +199,19 @@ def load():
     loaded = 0
     for f in sorted({idx[k] for k in want}):
         shard_path = os.path.join(a.model, f)
-        with safe_open(shard_path, framework="pt", device="cpu") as h:
-            for k in want:
-                if idx[k] != f:
-                    continue
-                t = h.get_tensor(k)
+        shard_ctx, needs_clone = _open_shard(safe_open, shard_path)
+        with shard_ctx as h:
+            shard_keys = [k for k in want if idx[k] == f]
+            if hasattr(h, "offset_keys"):
+                wanted = set(shard_keys)
+                ordered = [k for k in h.offset_keys() if k in wanted]
+                if len(ordered) == len(shard_keys):
+                    shard_keys = ordered
+            for k in shard_keys:
+                with torch.device("cpu"):
+                    t = h.get_tensor(k)
+                    if needs_clone:
+                        t = t.clone()
                 if k in targets:
                     dst = targets[k]
                     if tuple(t.shape) != tuple(dst.shape):
