@@ -752,6 +752,30 @@ class OldestPrefill(ScriptTest):
                 self.assertIn("PREFILL_OLDEST_PCT must be", out)
 
 
+class PrefillShare(ScriptTest):
+    """PREFILL_SHARE forwards TF_DSV41_PREFILL_SHARE and validates a share above 0 and at most 1."""
+
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_SHARE": ""}, []),
+            ({"PREFILL_SHARE": "0.65"}, ["TF_DSV41_PREFILL_SHARE=0.65"]),
+            ({"TF_DSV41_PREFILL_SHARE": "1"}, ["TF_DSV41_PREFILL_SHARE=1"]),
+            ({"TF_DSV41_PREFILL_SHARE": "1", "PREFILL_SHARE": "0.5"}, ["TF_DSV41_PREFILL_SHARE=0.5"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_SHARE=")], want)
+
+    def test_invalid_share_fails_before_restart(self):
+        for bad in ("0", "0.0", "1.5", "-0.5", "50", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_SHARE": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_SHARE must be", out)
+
+
 class EffortBudgets(StartRestart):
     """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
 
