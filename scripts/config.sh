@@ -9,6 +9,11 @@ if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   source "$_cfg_root/scripts/local.sh"
   for _n in "${!_cfg_env[@]}"; do [[ "${!_n-}" == "${_cfg_env[$_n]}" ]] || export "$_n=${_cfg_env[$_n]}"; done
   unset _cfg_env
+  # Plain local.sh assignments suppress the trim defaults. Export them so
+  # nccl_extra_collect validates and forwards the overrides to both ranks.
+  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO; do
+    [[ -z "${!_n:-}" ]] || export "$_n"
+  done
 fi
 if [[ -f "$_cfg_root/.env" ]]; then
   while IFS= read -r _line || [[ -n "$_line" ]]; do
