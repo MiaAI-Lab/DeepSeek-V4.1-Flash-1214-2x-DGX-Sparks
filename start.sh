@@ -50,6 +50,9 @@ vision_preflight() {
   [[ -r tools/vision/vision_encoder.py ]] || die "missing tools/vision/vision_encoder.py"
   vision_args=(-e "VISION_PRELOAD=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 ))")
   [[ "$VISION_WARMUP" != 1 ]] || vision_args+=(-e VISION_WARMUP=1)
+  if [[ "$VISION_WARMUP" == 1 && "$VISION_IDLE_UNLOAD_S" -gt 0 ]]; then
+    warn "VISION_WARMUP=1 has no effect while VISION_IDLE_UNLOAD_S>0; set VISION_IDLE_UNLOAD_S=0 to keep the warm-up"
+  fi
   [[ "$VISION_MALLOC_TUNING" != 1 ]] || vision_args+=(-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=131072 -e MALLOC_TRIM_THRESHOLD_=131072)
   if [[ "$VISION_ON_WORKER" == 1 ]]; then
     if [[ -n "$VISION_ADDR" ]]; then

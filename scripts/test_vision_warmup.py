@@ -144,6 +144,26 @@ export -f docker ss tar ssh scp
         vlines_h60 = [l for l in res_h60.stderr.splitlines() if "vision_encoder.py" in l]
         self.assertIn("-e VISION_PRELOAD=0", vlines_h60[0])
 
+    def test_warmup_idle_unload_warning(self):
+        msg = "VISION_WARMUP=1 has no effect while VISION_IDLE_UNLOAD_S>0; set VISION_IDLE_UNLOAD_S=0 to keep the warm-up"
+        for env in (
+            {"VISION_ON_WORKER": "1", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "0", "VISION_IDLE_UNLOAD_S": "60", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+        ):
+            with self.subTest(warn=True, env=env):
+                res = self.launch(**env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(msg, res.stderr)
+        for env in (
+            {"VISION_ON_WORKER": "1", "VISION_IDLE_UNLOAD_S": "0", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "0", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "1", "VISION_WARMUP": "0", "DRY_RUN": "1"},
+        ):
+            with self.subTest(warn=False, env=env):
+                res = self.launch(**env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn(msg, res.stderr)
+
     def test_invalid_setting_and_vision_off(self):
         bad = self.launch(VISION_WARMUP="yes")
         self.assertNotEqual(bad.returncode, 0)
