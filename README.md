@@ -230,6 +230,21 @@ Example:
 
 ## Troubleshooting
 
+- **Raw DSML in chat replies** ([#296](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/296)). A generated call can appear in `message.content` or streamed `delta.content` when `tool_choice` is `"none"` or the name is absent from the offered tools. Only dispatch validated native `tool_calls`. Never execute markup copied from text.
+
+  Python clients can optionally use [tools/dsml_guard.py](tools/dsml_guard.py) before displaying a single-choice Chat Completions reply with tools. From the repository root, pass your request dictionary and a function that sends it and returns decoded JSON.
+
+  ```python
+  from tools.dsml_guard import guarded_chat
+
+  reply = guarded_chat(body, send, retry=True)
+  if reply.suppressed:
+      print("Tool markup suppressed. Check any native calls before continuing.")
+  # Process reply.data through your usual content and tool validation path.
+  ```
+
+  For streaming, `send` returns decoded data chunks without `[DONE]` and must raise on transport failure. The helper buffers one turn before display and returns a list of chunks. It removes visible content from the first DSML marker onward, including literal examples. Leave it off when discussing DSML itself. The optional retry costs one extra generation and only runs when there is no native call or preceding non-whitespace text. It keeps `tool_choice` unchanged. See [offline tests](tools/test_dsml_guard.py) for both response formats.
+
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
 - **Repeated sentence markers in replies** ([#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173), [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210)) — on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2` (or with `--distinct`, `--stream`, `--tool --thinking --tokens 512`). Validates tool calls locally without executing them.
