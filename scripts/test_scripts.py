@@ -412,6 +412,7 @@ detect_links() {
             self.containers(h, NAME)
         for extra, msg in [
             ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
+            ({"VISION": "1", "VISION_ADAPTIVE_TOKENS": "2"}, "VISION_ADAPTIVE_TOKENS must be 0 or 1"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
@@ -511,10 +512,12 @@ detect_links() {
         code, out = self.run_script(["start.sh", "vision"], {
             "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
             "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+            "VISION_ADAPTIVE_TOKENS": "1",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
         self.assertIn("cache_mib=256", out)
+        self.assertIn("adaptive_tokens=1", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
