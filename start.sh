@@ -22,6 +22,7 @@ esac
 
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
+[[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
@@ -282,7 +283,8 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$RUNTIME_CACHE_DIR"
+[[ "$SESSION_DISK" != 1 ]] || mkdir -p "$SESSIONS_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -667,15 +669,21 @@ if (( ATTIC_ACTIVE[1] == 1 )); then
   )
 fi
 
+SESSION_MKDIR_R1=""
+SESSION_VOL_R1=""
+if [[ "$SESSION_DISK" == 1 ]]; then
+  SESSION_MKDIR_R1=" $WORKER_SESSIONS_DIR"
+  SESSION_VOL_R1="-v $WORKER_SESSIONS_DIR:/sessions"
+fi
 cmd1="tf-dsv41 follow /model /assets"
-remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
+remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_DIR && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
     -v $WORKER_ASSETS_DIR:/assets:ro \
     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
     -v $WORKER_PREPARED_DIR:/prepared \
-    -v $WORKER_SESSIONS_DIR:/sessions \
+    ${SESSION_VOL_R1} \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
     ${ATTIC_VOL_R1} \
     $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
@@ -695,8 +703,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$ASSETS_DIR:/assets:ro"
       -v "$RANK_SECRET_FILE:/run/secrets/rank-secret:ro"
       -v "$PREPARED_DIR:/prepared"
-      -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+[[ "$SESSION_DISK" != 1 ]] || here+=(-v "$SESSIONS_DIR:/sessions")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then

@@ -42,6 +42,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_DISK=1                 # 0: RAM-only sessions (leaves TF_DSV41_SESSION_DISK unset and skips /sessions mount; default 1 writes unencrypted token IDs under /sessions that persist across ./stop.sh)
 # SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 

@@ -1356,5 +1356,36 @@ class VisionStartupFailure(StartRestart):
         self.assertIn("vision sidecar failed health check", out)
         self.assertIn("loading vision weights...", out)
 
+
+class SessionDiskToggle(StartRestart):
+    """SESSION_DISK=0 keeps sessions RAM-only without setting TF_DSV41_SESSION_DISK or mounting /sessions."""
+
+    def test_default_enables_session_disk_env_and_mounts(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_DISK=/sessions", out)
+        self.assertIn("TF_DSV41_SESSION_DISK_GIB=64", out)
+        self.assertIn("TF_DSV41_SESSION_DISK_MIN=1024", out)
+        self.assertIn(":/sessions", out)
+
+    def test_zero_omits_session_disk_env_and_mounts_on_both_ranks(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSIONS=1", out)
+        self.assertIn("TF_DSV41_SESSION_RAM_MIB=256", out)
+        self.assertNotIn("TF_DSV41_SESSION_DISK", out)
+        self.assertNotIn(":/sessions", out)
+        self.assertFalse((self.home / ".cache/dsv41-tensorfold/sessions-model").exists())
+
+    def test_invalid_session_disk_fails_before_stopping_containers(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "SESSION_DISK": "maybe"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("SESSION_DISK must be 0 or 1", out)
+        self.assertEqual(self.left("head"), [NAME], out)
+        self.assertEqual(self.left("w1"), [NAME], out)
+
+
 if __name__ == "__main__":
     unittest.main()
