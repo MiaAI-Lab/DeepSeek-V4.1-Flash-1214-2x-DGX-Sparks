@@ -1356,5 +1356,59 @@ class VisionStartupFailure(StartRestart):
         self.assertIn("vision sidecar failed health check", out)
         self.assertIn("loading vision weights...", out)
 
+
+class ToolGrammarAndSampling(StartRestart):
+    """TOOL_GRAMMAR and TEMPERATURE/TOP_P/TOP_K/MIN_P forward cleanly and fail fast on invalid values."""
+
+    def test_defaults_keep_tool_grammar_off_and_omit_sampling_flags(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
+        for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
+            self.assertNotIn(flag, out)
+
+    def test_tool_grammar_precedence_and_sampling_flags(self):
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TENSORFOLD_TOOL_GRAMMAR": "1",
+            "TEMPERATURE": "0.6", "TOP_P": "0.95", "TOP_K": "20", "MIN_P": "0.05",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=1", out)
+        self.assertIn("--temperature 0.6", out)
+        self.assertIn("--top-p 0.95", out)
+        self.assertIn("--top-k 20", out)
+        self.assertIn("--min-p 0.05", out)
+
+        code2, out2 = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TENSORFOLD_TOOL_GRAMMAR": "1", "TOOL_GRAMMAR": "0",
+        })
+        self.assertEqual(code2, 0, out2)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out2)
+
+    def test_invalid_tool_grammar_or_sampling_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for extra, msg in [
+            ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
+            ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
+            ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),
+            ({"TOP_P": "0"}, "TOP_P must be"),
+            ({"TOP_P": "0.0"}, "TOP_P must be"),
+            ({"TOP_P": "1.5"}, "TOP_P must be"),
+            ({"TOP_K": "-1"}, "TOP_K must be"),
+            ({"TOP_K": "1.5"}, "TOP_K must be"),
+            ({"MIN_P": "1.2"}, "MIN_P must be"),
+            ({"MIN_P": "-0.1"}, "MIN_P must be"),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
+
 if __name__ == "__main__":
     unittest.main()
