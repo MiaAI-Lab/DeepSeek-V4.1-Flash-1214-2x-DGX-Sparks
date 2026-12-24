@@ -41,6 +41,8 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
 # EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
 # STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
+# PREPARED_READERS=4             # threads that read one prepared file, straight from the drive (1, 2, 4, 8, 16; default 1: through the page cache)
+# ADMIT_READERS=16               # threads that check every quantized group's codebook mark at a start (1, 2, 4, 8, 16; default 1)
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
 # Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
