@@ -79,3 +79,6 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
+
+# Optional: native build parallelism for zig/Dockerfile (default 4; lower to 1 on a serving host, raise on a big builder).
+# BUILD_JOBS=4
