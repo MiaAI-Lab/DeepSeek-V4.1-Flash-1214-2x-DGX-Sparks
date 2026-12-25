@@ -1,0 +1,328 @@
+Subject: [PATCH] dsv41: 0151 extend lin2 lanes2_kernel to multi-tile 17..64 rows
+
+diff --git a/zig/kernels/cuda/exl3_block/lin2.cu b/zig/kernels/cuda/exl3_block/lin2.cu
+index de0a5b4f..6bbf6d87 100644
+--- a/zig/kernels/cuda/exl3_block/lin2.cu
++++ b/zig/kernels/cuda/exl3_block/lin2.cu
+@@ -39,144 +39,153 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes2_kernel(const dsv41_x3seg
+     const size_t gstride = (size_t)G * s.stride_k;
+     const int col0 = nb * 128;
+ 
+-    float acc[2][8][2][4];
++    // Handle M=17..64 in 32-row passes (1 pass for 17..32, 2 passes for 33..64 — cuts DRAM weight reads 33-50% at R=48/64).
++    for (int base_m = 0; base_m < M; base_m += 32) {
++        const int npass = (M - base_m > 16) ? 2 : 1;
++        float acc[2][8][2][4];
+ #pragma unroll
+-    for (int u = 0; u < 2; ++u)
++        for (int u = 0; u < 2; ++u)
+ #pragma unroll
+-        for (int i = 0; i < 8; ++i)
++            for (int i = 0; i < 8; ++i)
+ #pragma unroll
+-            for (int h = 0; h < 2; ++h)
++                for (int h = 0; h < 2; ++h)
+ #pragma unroll
+-                for (int c = 0; c < 4; ++c) acc[u][i][h][c] = 0.f;
++                    for (int c = 0; c < 4; ++c) acc[u][i][h][c] = 0.f;
+ 
+-    // each tile's walk rows (pass u: rows 16 u ..), clamped as the original's
+-    const half* x0[2];
+-    const half* x1[2];
++        // each tile's walk rows (pass u: rows base_m + 16*u ..), clamped as the original's
++        const half* x0[2];
++        const half* x1[2];
+ #pragma unroll
+-    for (int u = 0; u < 2; ++u) {
+-        const int m0 = 16 * u, R = min(16, M - m0);
+-        const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
+-        x0[u] = xh + (size_t)r0 * K;
+-        x1[u] = xh + (size_t)r1 * K;
+-    }
+-    uint32_t cur[GW], nxt[GW];
+-    if (groups > 0) load_group(base, cur);
+-    pdl_wait();                                               // weights above, xh / Z / counters below
+-    uint32_t a[2][4], an[2][4];
+-    if (steps > 0) {
+-        load_a(x0[0], x1[0], kt0, t, a[0]);
+-        load_a(x0[1], x1[1], kt0, t, a[1]);
+-    }
++        for (int u = 0; u < 2; ++u) {
++            const int m0 = (u < npass) ? (base_m + 16 * u) : base_m;
++            const int R = min(16, M - m0);
++            const int r0 = m0 + (g < R ? g : R - 1), r1 = m0 + (g + 8 < R ? g + 8 : R - 1);
++            x0[u] = xh + (size_t)r0 * K;
++            x1[u] = xh + (size_t)r1 * K;
++        }
++        uint32_t cur[GW], nxt[GW];
++        if (groups > 0) load_group(base, cur);
++        if (base_m == 0) pdl_wait();                          // weights above, xh / Z / counters below
++        uint32_t a[2][4], an[2][4];
++        if (steps > 0) {
++            load_a(x0[0], x1[0], kt0, t, a[0]);
++            if (npass == 2) load_a(x0[1], x1[1], kt0, t, a[1]);
++        }
+ #pragma unroll 1
+-    for (int gi = 0; gi < groups; ++gi) {
+-        if (gi + 1 < groups) load_group(base + (size_t)(gi + 1) * gstride, nxt);
++        for (int gi = 0; gi < groups; ++gi) {
++            if (gi + 1 < groups) load_group(base + (size_t)(gi + 1) * gstride, nxt);
++#pragma unroll
++            for (int st = 0; st < G; ++st) {
++                const int i = gi * G + st;
++                if (i + 1 < steps) {
++                    load_a(x0[0], x1[0], kt0 + i + 1, t, an[0]);
++                    if (npass == 2) load_a(x0[1], x1[1], kt0 + i + 1, t, an[1]);
++                }
+ #pragma unroll
+-        for (int st = 0; st < G; ++st) {
+-            const int i = gi * G + st;
+-            if (i + 1 < steps) {
+-                load_a(x0[0], x1[0], kt0 + i + 1, t, an[0]);
+-                load_a(x0[1], x1[1], kt0 + i + 1, t, an[1]);
+-            }
++                for (int j = 0; j < 8; j += 2) {
++                    uint32_t b[2][2][2];
++                    pair_frags<K2, CB>(cur, st, j, lane, b);
++                    mma16816(acc[0][j][0], a[0], b[0][0]);
++                    mma16816(acc[0][j][1], a[0], b[0][1]);
++                    mma16816(acc[0][j + 1][0], a[0], b[1][0]);
++                    mma16816(acc[0][j + 1][1], a[0], b[1][1]);
++                    if (npass == 2) {
++                        mma16816(acc[1][j][0], a[1], b[0][0]);
++                        mma16816(acc[1][j][1], a[1], b[0][1]);
++                        mma16816(acc[1][j + 1][0], a[1], b[1][0]);
++                        mma16816(acc[1][j + 1][1], a[1], b[1][1]);
++                    }
++                }
+ #pragma unroll
+-            for (int j = 0; j < 8; j += 2) {
+-                uint32_t b[2][2][2];
+-                pair_frags<K2, CB>(cur, st, j, lane, b);
++                for (int c = 0; c < 4; ++c) a[0][c] = an[0][c];
++                if (npass == 2) {
+ #pragma unroll
+-                for (int u = 0; u < 2; ++u) {
+-                    mma16816(acc[u][j][0], a[u], b[0][0]);
+-                    mma16816(acc[u][j][1], a[u], b[0][1]);
+-                    mma16816(acc[u][j + 1][0], a[u], b[1][0]);
+-                    mma16816(acc[u][j + 1][1], a[u], b[1][1]);
++                    for (int c = 0; c < 4; ++c) a[1][c] = an[1][c];
+                 }
+             }
+ #pragma unroll
+-            for (int u = 0; u < 2; ++u)
+-#pragma unroll
+-                for (int c = 0; c < 4; ++c) a[u][c] = an[u][c];
++            for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
+         }
+-#pragma unroll
+-        for (int c = 0; c < GW; ++c) cur[c] = nxt[c];
+-    }
+-
+-    pdl_trigger();                                            // every weight is read
+ 
+-    // -- per tile, the original's statements after its k loop (its pass: m0 16 u, its counters) -----------------
+-#pragma unroll
+-    for (int pass = 0; pass < 2; ++pass) {
+-        const int m0 = 16 * pass, R = min(16, M - m0);
+-        for (int rlo = 0; rlo < R; rlo += 8) {
+-            const int rn = min(R - rlo, 8);
+-            __syncthreads();
+-            if (on && g < RH) {
+-#pragma unroll
+-                for (int i = 0; i < 8; ++i)
+-#pragma unroll
+-                    for (int h = 0; h < 2; ++h) {
+-                        const int col = i * 16 + h * 8 + 2 * t;
+-                        *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
+-                            rlo ? make_float2(acc[pass][i][h][2], acc[pass][i][h][3])
+-                                : make_float2(acc[pass][i][h][0], acc[pass][i][h][1]);
+-                    }
+-            }
+-            __syncthreads();
++        // -- per tile, the original's statements after its k loop (its pass: m0 = base_m + 16*pass, its counters) ----
++        for (int pass = 0; pass < npass; ++pass) {
++            const int m0 = base_m + 16 * pass, R = min(16, M - m0);
++            const int pass_idx = (base_m >> 4) + pass;
++            for (int rlo = 0; rlo < R; rlo += 8) {
++                const int rn = min(R - rlo, 8);
++                __syncthreads();
++                if (on && g < RH) {
++#pragma unroll
++                    for (int i = 0; i < 8; ++i)
++#pragma unroll
++                        for (int h = 0; h < 2; ++h) {
++                            const int col = i * 16 + h * 8 + 2 * t;
++                            *reinterpret_cast<float2*>(red + (warp * RH + g) * 128 + col) =
++                                rlo ? make_float2(acc[pass][i][h][2], acc[pass][i][h][3])
++                                    : make_float2(acc[pass][i][h][0], acc[pass][i][h][1]);
++                        }
++                }
++                __syncthreads();
+ 
+-            if (SK == 1) {
+-                for (int r = warp; r < rn; r += WK) {
+-                    float v[4];
+-                    const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
+-                    v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
+-                        v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                if (SK == 1) {
++                    for (int r = warp; r < rn; r += WK) {
++                        float v[4];
++                        const float4 u = *reinterpret_cast<const float4*>(red + r * 128 + 4 * lane);
++                        v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + 4 * lane);
++                            v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
++                        }
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                     }
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+-                }
+-            } else {
+-                for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+-                    const int r = idx >> 5, c = 4 * (idx & 31);
+-                    float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
+-                    for (int w = 1; w < wk; ++w) {
+-                        const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
+-                        sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                } else {
++                    for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
++                        const int r = idx >> 5, c = 4 * (idx & 31);
++                        float4 sm = *reinterpret_cast<const float4*>(red + r * 128 + c);
++                        for (int w = 1; w < wk; ++w) {
++                            const float4 qv = *reinterpret_cast<const float4*>(red + (w * RH + r) * 128 + c);
++                            sm.x += qv.x; sm.y += qv.y; sm.z += qv.z; sm.w += qv.w;
++                        }
++                        *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                     }
+-                    *reinterpret_cast<float4*>(Z + ((size_t)split * M + m0 + rlo + r) * N + col0 + c) = sm;
+                 }
+             }
+-        }
+-        if (SK > 1) {
+-            __threadfence();
+-            __syncthreads();
+-            if (threadIdx.x == 0) last = atomicAdd(counters + pass * NB + nb, 1) == SK - 1;
+-            __syncthreads();
+-            if (last) {
++            if (SK > 1) {
+                 __threadfence();
+-                for (int r = warp; r < R; r += WK) {
+-                    const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
+-                    float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
+-                    for (int qq = 1; qq < SK; ++qq) {
+-                        const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
+-                        sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
+-                    }
+-                    float v[4] = {sm.x, sm.y, sm.z, sm.w};
+-                    dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
++                __syncthreads();
++                if (threadIdx.x == 0) last = atomicAdd(counters + pass_idx * NB + nb, 1) == SK - 1;
++                __syncthreads();
++                if (last) {
++                    __threadfence();
++                    for (int r = warp; r < R; r += WK) {
++                        const size_t at = ((size_t)m0 + r) * N + col0 + 4 * lane;
++                        float4 sm = __ldcg(reinterpret_cast<const float4*>(Z + at));
++                        for (int qq = 1; qq < SK; ++qq) {
++                            const float4 u = __ldcg(reinterpret_cast<const float4*>(Z + (size_t)qq * M * N + at));
++                            sm.x += u.x; sm.y += u.y; sm.z += u.z; sm.w += u.w;
++                        }
++                        float v[4] = {sm.x, sm.y, sm.z, sm.w};
++                        dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
++                        dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-                    __syncwarp();
+-                    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
+-                        for (int ci = lane; ci < 4 * SK; ci += 32) {
+-                            const int qq = ci >> 2, cl = ci & 3;
+-                            const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
+-                            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                        __syncwarp();
++                        if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++                            for (int ci = lane; ci < 4 * SK; ci += 32) {
++                                const int qq = ci >> 2, cl = ci & 3;
++                                const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
++                                asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                            }
+                         }
+-                    }
+ #endif
++                    }
++                    if (threadIdx.x == 0) counters[pass_idx * NB + nb] = 0;
+                 }
+-                if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
++            __syncthreads();
+         }
+-        __syncthreads();
+     }
++    pdl_trigger();                                            // after epilogue / split-K reduction
+ }
+ 
+ // -- linear.cu's linear_kernel (the head, the drafter's projections), two row tiles a pass (M 17-32) -------------
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 5f1c0d94..5d382a62 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -435,8 +435,8 @@ pub const Ops = struct {
+             }
+         };
+         var use_lin2 = false;
+-        if (o.f.lin2) |l2| if (l2.mode.lanes and twoTile(M) and width_ok) {
+-            f = l2.lanes[ki][if (wk == 8) 1 else 0]; // TF_DSV41_LIN2: the same programs, one pass over the weights
++        if (o.f.lin2) |l2| if (l2.mode.lanes and lin2.multiTile(M) and width_ok) {
++            f = l2.lanes[ki][if (wk == 8) 1 else 0]; // TF_DSV41_LIN2: one weight pass per 32 rows (M=17..64)
+             use_lin2 = true;
+         };
+         try o.tableLaunchSmem(f, tab, y_dtype, M, programs, wk, if (use_lin2) redSmem(wk, M) else lanesRedSmem(wk, M), pdl);
+@@ -550,6 +550,13 @@ test "TF_DSV41_LIN2: only the original's two-pass launches (17-32 rows) take the
+     for (33..129) |m| try t.expect(!twoTile(m));
+ }
+ 
++test "TF_DSV41_LIN2: multiTile covers 17-64 rows for lanes2_kernel" {
++    const t = std.testing;
++    for (1..17) |m| try t.expect(!lin2.multiTile(m));
++    for (17..65) |m| try t.expect(lin2.multiTile(m));
++    for (65..129) |m| try t.expect(!lin2.multiTile(m));
++}
++
+ test "TF_DSV41_LIN2_CLUSTER: the reader, and the launches the cluster variant takes" {
+     const t = std.testing;
+     for ([_]?[]const u8{ null, "", "0" }) |v| try t.expect(!try lin2Cluster(v));
+diff --git a/zig/src/cuda/exl3_block_lin2.zig b/zig/src/cuda/exl3_block_lin2.zig
+index e08fd11f..7e0e4107 100644
+--- a/zig/src/cuda/exl3_block_lin2.zig
++++ b/zig/src/cuda/exl3_block_lin2.zig
+@@ -59,6 +59,11 @@ pub fn twoTile(m: usize) bool {
+     return m > 16 and m <= 32;
+ }
+ 
++/// lanes2_kernel handles rows 17-64 in 32-row passes (cuts DRAM weight reads 33-50% at R=48/64).
++pub fn multiTile(m: usize) bool {
++    return m > 16 and m <= 64;
++}
++
+ /// lin2.cu's instances: lanes2 at dense3's widths (4- and 8-warp CTAs); linear2 with or without k-step prefetch.
+ pub const Lin2 = struct {
+     module: cuda.Module,
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..83f450e4 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -237,7 +237,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v13-p0070\x00");
++        h.update("dsv41-calib-v14-lin2-m64\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
