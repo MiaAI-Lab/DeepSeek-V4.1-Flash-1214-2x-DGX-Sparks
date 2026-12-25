@@ -201,7 +201,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `ARENA` | `pack` | `TF_DSV41_ARENA=pack` (default) packs all permanent boot GPU buffers into 1 contiguous mapping (`0.9–2.1 MiB` slack); set `0` to disable |
 | `EX_STACKS` | `1` | `TF_DSV41_EX_STACKS=1` (default) reads 258 routed+shared expert `suh`/`svh` stacks in place, saving `0.55 GiB` GPU RAM/Spark (`0` disables) |
 | `STREAM_LAZY` | `1` | `TF_DSV41_STREAM_LAZY=1` (default) allocates the `256 MiB` 1M-context stream top-k scratch only while streaming prefills run and releases it afterward (`0` disables) |
-| `STREAM_SEARCH` | `1` | `1` (default) serves the context search of long prompts with `tools/stream_search/stream_search.cu` instead of the compiled Triton `_stream_rb2` (`STREAM_RB=2`, the default). `prepare.sh` compares both on your GPU and swaps only if no list differs in keys or scores; `0` puts the Triton kernels back. Changing it reruns `prepare.sh` at the next start |
+| `STREAM_SEARCH` | `0` | Opt-in (`0` default): `1` serves the context search of long prompts with `tools/stream_search/stream_search.cu` instead of the compiled Triton `_stream_rb2` (`STREAM_RB=2`, the default). `prepare.sh` compares both on your GPU and swaps only if no list differs in keys or scores; `0` puts the Triton kernels back. Changing it reruns `prepare.sh` at the next start |
 | `SPARK_ATTIC`, `SPARK_ATTIC_MIB` | `auto`, `auto` | Optional [spark-attic](https://github.com/bertholomus/spark-attic) GB10 display carveout (`auto` borrows unused display memory per rank whenever `atticd` is ready; `1` requires it on both ranks; `0` disables it) |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 

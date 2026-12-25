@@ -7,6 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./scripts/config.sh
+check_prepared_knobs
 check_prefill_rows
 
 mkdir -p "$ASSETS_DIR/aot" "$STATE_DIR"

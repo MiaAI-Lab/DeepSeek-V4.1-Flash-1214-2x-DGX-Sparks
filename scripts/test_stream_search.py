@@ -111,6 +111,30 @@ class StreamSearch(unittest.TestCase):
         self.assertEqual(self.files(), before)
         shutil.rmtree(self.assets / "aot")
 
+    def test_config_validates_stream_search(self):
+        import os
+        import subprocess
+
+        def run(val=None):
+            env = {k: v for k, v in os.environ.items() if k != "STREAM_SEARCH"}
+            if val is not None:
+                env["STREAM_SEARCH"] = val
+            return subprocess.run(
+                ["bash", "-c", 'source ./scripts/config.sh && check_prepared_knobs && echo "$STREAM_SEARCH"'],
+                cwd=ROOT, env=env, text=True, capture_output=True,
+            )
+
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "0")
+        for ok in ("0", "1"):
+            r = run(ok)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), ok)
+        r = run("yes")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("STREAM_SEARCH", r.stderr + r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
