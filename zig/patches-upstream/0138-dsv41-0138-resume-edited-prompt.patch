@@ -1,4 +1,4 @@
-From ea5628291b209860bb90477d8052715ca1f98d37 Mon Sep 17 00:00:00 2001
+From bc347309b10fbde022edee67323efce4a9a7c950 Mon Sep 17 00:00:00 2001
 From: hackenschere <118071223+hackenschere@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 14:24:01 +0100
 Subject: [PATCH] dsv41: 0138 an edited prompt resumes where it changed, not at
@@ -12,23 +12,23 @@ that rebuilds the window rings, the carries, Engram's tail and the stash
 as a full prefill leaves them. Pool rows are read, never written, as other
 entries share them. Needs TF_DSV41_PREFILL=replay.
 ---
- .../families/deepseek_v41/block_prefill.zig   |  7 +-
- .../deepseek_v41/block_prefill_attn.zig       |  9 +-
- zig/src/families/deepseek_v41/ced.zig         |  9 ++
- zig/src/families/deepseek_v41/ced_test.zig    | 93 ++++++++++++++++++
- zig/src/families/deepseek_v41/cuda_model.zig  |  7 ++
- .../deepseek_v41/env_validate_test.zig        |  2 +-
- zig/src/families/deepseek_v41/forward.zig     |  5 +
- .../families/deepseek_v41/forward_follow.zig  | 21 +++-
- .../families/deepseek_v41/forward_glue.zig    |  5 +
- .../families/deepseek_v41/forward_prefill.zig | 43 ++++++++-
- .../families/deepseek_v41/sessions_gpu.zig    | 96 ++++++++++++++++++-
- zig/src/platform/environment_dsv41_rules.zig  |  1 +
- zig/src/sessions/prefix.zig                   | 40 ++++++--
- zig/src/sessions/store.zig                    | 26 +++++
- zig/src/sessions/store_ram.zig                | 13 +++
- zig/src/sessions/store_test.zig               | 71 ++++++++++++++
- 16 files changed, 428 insertions(+), 20 deletions(-)
+ .../families/deepseek_v41/block_prefill.zig   |   7 +-
+ .../deepseek_v41/block_prefill_attn.zig       |   9 +-
+ zig/src/families/deepseek_v41/ced.zig         |   9 ++
+ zig/src/families/deepseek_v41/ced_test.zig    |  93 +++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |   7 ++
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/forward.zig     |   5 +
+ .../families/deepseek_v41/forward_follow.zig  |  23 +++-
+ .../families/deepseek_v41/forward_glue.zig    |   5 +
+ .../families/deepseek_v41/forward_prefill.zig |  43 ++++++-
+ .../families/deepseek_v41/sessions_gpu.zig    |  96 ++++++++++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/sessions/prefix.zig                   |  79 +++++++++++--
+ zig/src/sessions/store.zig                    |  27 +++++
+ zig/src/sessions/store_ram.zig                |  13 +++
+ zig/src/sessions/store_test.zig               | 109 ++++++++++++++++++
+ 16 files changed, 507 insertions(+), 21 deletions(-)
 
 diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
 index e4c1cbd5..bb45a407 100644
@@ -279,12 +279,15 @@ index bfbd0bf8..16c0000e 100644
      pub const sendSessAdmit = fwd_follow.sendSessAdmit;
  
 diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
-index 14a5da87..02d99713 100644
+index 14a5da87..17e09442 100644
 --- a/zig/src/families/deepseek_v41/forward_follow.zig
 +++ b/zig/src/families/deepseek_v41/forward_follow.zig
-@@ -36,6 +36,8 @@ pub const op_ced_finish: i64 = 44;
+@@ -34,8 +34,10 @@ pub const op_tree_drop: i64 = 20;
+ /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
+ pub const op_ced_finish: i64 = 44;
  pub const op_sess_prompt: i64 = 45;
- /// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+-/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
++/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: multi-slot sessions and rewind)
  pub const op_sess_admit: i64 = 48;
 +/// 49: [op, id, position, key words, ids...] a resume inside entry `id`, whose position is given, after `ids`
 +pub const op_sess_rewind: i64 = 49;
@@ -584,7 +587,7 @@ index cc6cb642..3e622844 100644
      .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
      .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 diff --git a/zig/src/sessions/prefix.zig b/zig/src/sessions/prefix.zig
-index a02b20f7..21ca8806 100644
+index a02b20f7..6a7d7b5e 100644
 --- a/zig/src/sessions/prefix.zig
 +++ b/zig/src/sessions/prefix.zig
 @@ -327,13 +327,8 @@ pub fn Index(comptime Extra: type) type {
@@ -603,7 +606,7 @@ index a02b20f7..21ca8806 100644
              out.shared = lo * x.page;
              var n: u32 = if (lo == 0) r else x.by_digest.get(digests[lo - 1]).?;
              while (n != none) : (n = x.nodes.items[n].parent) {
-@@ -365,6 +360,37 @@ pub fn Index(comptime Extra: type) type {
+@@ -365,6 +360,76 @@ pub fn Index(comptime Extra: type) type {
              return out;
          }
  
@@ -618,34 +621,73 @@ index a02b20f7..21ca8806 100644
 +            return lo;
 +        }
 +
-+        /// The nearest entry at or below the node of `digest`, the shortest one there (tier .ram: in RAM).
-+        pub fn nearest(x: *Self, digest: Digest, tier: Tier) ?u32 {
-+            var n = x.by_digest.get(digest) orelse return null;
-+            while (n != none) {
-+                var best: ?u32 = null;
-+                var e = x.nodes.items[n].first_entry;
-+                while (e != none) : (e = x.entries.items[e].next_at) {
-+                    const en = &x.entries.items[e];
-+                    if (tier == .ram and !en.ram) continue;
-+                    if (best == null or en.pos < x.entries.items[best.?].pos) best = e;
++        /// The shortest entry in the subtree of `digest` (tier .ram: in RAM; `max_pos`: optional upper bound on `pos`).
++        pub fn nearest(x: *Self, digest: Digest, tier: Tier, max_pos: ?u64) ?u32 {
++            const root_n = x.by_digest.get(digest) orelse return null;
++            const sub_count = if (tier == .ram) x.nodes.items[root_n].sub_ram else x.nodes.items[root_n].sub_all;
++            if (sub_count == 0) return null;
++            var best: ?u32 = null;
++            var limit: u64 = max_pos orelse std.math.maxInt(u64);
++            var n = root_n;
++            while (true) {
++                const nd = &x.nodes.items[n];
++                if (@as(u64, nd.depth) * x.page <= limit) {
++                    var e = nd.first_entry;
++                    while (e != none) : (e = x.entries.items[e].next_at) {
++                        const en = &x.entries.items[e];
++                        if (tier == .ram and !en.ram) continue;
++                        if (en.pos > limit) continue;
++                        if (best == null or en.pos < x.entries.items[best.?].pos) {
++                            best = e;
++                            limit = en.pos -| 1;
++                        }
++                    }
 +                }
-+                if (best) |b| return b;
-+                n = x.nodes.items[n].first_child;
-+                while (n != none) : (n = x.nodes.items[n].next_sib) {
-+                    if ((if (tier == .ram) x.nodes.items[n].sub_ram else x.nodes.items[n].sub_all) > 0) break;
++                var next_n: u32 = none;
++                if (@as(u64, nd.depth + 1) * x.page <= limit) {
++                    var c = nd.first_child;
++                    while (c != none) : (c = x.nodes.items[c].next_sib) {
++                        const ch = &x.nodes.items[c];
++                        if ((if (tier == .ram) ch.sub_ram else ch.sub_all) > 0) {
++                            next_n = c;
++                            break;
++                        }
++                    }
 +                }
++                if (next_n != none) {
++                    n = next_n;
++                    continue;
++                }
++                while (n != root_n) {
++                    var sib = x.nodes.items[n].next_sib;
++                    const p_depth = x.nodes.items[x.nodes.items[n].parent].depth;
++                    if (@as(u64, p_depth + 1) * x.page <= limit) {
++                        while (sib != none) : (sib = x.nodes.items[sib].next_sib) {
++                            const ch = &x.nodes.items[sib];
++                            if ((if (tier == .ram) ch.sub_ram else ch.sub_all) > 0) {
++                                n = sib;
++                                break;
++                            }
++                        } else {
++                            n = x.nodes.items[n].parent;
++                            continue;
++                        }
++                        break;
++                    }
++                    n = x.nodes.items[n].parent;
++                } else break;
 +            }
-+            return null;
++            return best;
 +        }
 +
          /// A newer entry of id's chain holds every position it does (tier .ram: in RAM), so id need not be written.
          pub fn covered(x: *Self, id: u32, tier: Tier) bool {
              const e = &x.entries.items[id];
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index 7434d741..d126bd64 100644
+index 7434d741..8a4b8267 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
-@@ -169,6 +169,31 @@ pub const Store = struct {
+@@ -169,6 +169,32 @@ pub const Store = struct {
          return .{ .id = id, .ram = e.ram, .pos = e.pos };
      }
  
@@ -658,7 +700,8 @@ index 7434d741..d126bd64 100644
 +        const depth = s.index.sharedPages(d);
 +        const pos = @as(u64, depth) * page;
 +        if (depth == 0 or pos < least) return null;
-+        const id = s.index.nearest(d[depth - 1], .ram) orelse s.index.nearest(d[depth - 1], .any) orelse return null;
++        const max_nvme = @as(u64, pool_mod.pagesFor(prompt.len, page)) * page;
++        const id = s.index.nearest(d[depth - 1], .ram, null) orelse s.index.nearest(d[depth - 1], .any, max_nvme) orelse return null;
 +        const e = s.index.get(id);
 +        if (!e.ram and (!e.extra.file or pool_mod.pagesFor(e.pos, page) > pool_mod.pagesFor(prompt.len, page))) return null;
 +        return .{ .id = id, .ram = e.ram, .pos = pos };
@@ -677,7 +720,7 @@ index 7434d741..d126bd64 100644
      pub fn link(s: *Store, id: u32) void {
          const x = &s.index.get(id).extra;
          x.older = s.newest;
-@@ -196,6 +221,7 @@ pub const Store = struct {
+@@ -196,6 +222,7 @@ pub const Store = struct {
      // RAM ownership transfers live in a separate module; helpers below also serve disk policy work.
      pub const save = @import("store_ram.zig").save;
      pub const restoreRam = @import("store_ram.zig").restoreRam;
@@ -710,10 +753,10 @@ index cb3e2dd4..76ea623a 100644
  pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
      const e = s.index.get(id);
 diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
-index 03d408d5..9c6261e6 100644
+index 03d408d5..c31a7249 100644
 --- a/zig/src/sessions/store_test.zig
 +++ b/zig/src/sessions/store_test.zig
-@@ -577,3 +577,74 @@ test "find names its miss: a hit under a kept entry that holds the whole prompt
+@@ -577,3 +577,112 @@ test "find names its miss: a hit under a kept entry that holds the whole prompt
      try testing.expectEqual(@as(u64, 300), (try r.store.find(1, a[0..305])).?.pos);
      try testing.expect(last.reason == .ends_inside and last.shared == 305 and last.resumed == 300);
  }
@@ -788,6 +831,41 @@ index 03d408d5..9c6261e6 100644
 +    try r.check(s, 1, cold.pos);
 +    _ = try s.releaseAll();
 +}
--- 
-2.53.0
-
++
++test "findInside searches all sibling branches for the shortest fitting entry" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "siblings");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{});
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const base = try chatIds(gpa, 1, 40 * page);
++    defer gpa.free(base);
++    // Two sibling branches diverging at page 20: short (24 pages) inserted first, long (36 pages) inserted second so long is first_child.
++    const short_ids = try gpa.dupe(i32, base[0 .. 24 * page]);
++    defer gpa.free(short_ids);
++    for (short_ids[20 * page ..]) |*t| t.* += 10_000;
++    const long_ids = try gpa.dupe(i32, base[0 .. 36 * page]);
++    defer gpa.free(long_ids);
++    for (long_ids[20 * page ..]) |*t| t.* += 20_000;
++    const short_id = try state(gpa, &r, s, 1, short_ids, 1);
++    _ = try s.releaseAll();
++    const long_id = try state(gpa, &r, s, 2, long_ids, 1);
++    _ = try s.releaseAll();
++    const q = try gpa.dupe(i32, base[0 .. 26 * page]);
++    defer gpa.free(q);
++    for (q[20 * page ..]) |*t| t.* += 30_000;
++    // RAM: picks the shortest sibling even though long_id is first_child.
++    const ram_hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expectEqual(short_id, ram_hit.id);
++    try testing.expect(ram_hit.ram and ram_hit.pos == 20 * page);
++    // NVMe: skips oversized first_child (36 pages > 26 pages) and finds short_id (24 pages <= 26 pages).
++    _ = try r.store.settle((try r.store.beginPark(short_id)).?);
++    _ = try r.store.settle((try r.store.beginPark(long_id)).?);
++    const nvme_hit = (try r.store.findInside(1, q, q.len - 1, 4 * page)).?;
++    try testing.expectEqual(short_id, nvme_hit.id);
++    try testing.expect(!nvme_hit.ram and nvme_hit.pos == 20 * page);
++}
