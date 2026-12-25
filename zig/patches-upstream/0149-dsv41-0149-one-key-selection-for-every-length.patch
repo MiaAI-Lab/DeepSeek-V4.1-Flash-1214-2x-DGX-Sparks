@@ -1,7 +1,7 @@
 From 643e8b4360ef5b73849f1b5c4ac5f606e2089748 Mon Sep 17 00:00:00 2001
 From: hackenschere <118071223+hackenschere@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 16:48:01 +0100
-Subject: [PATCH] dsv41: 0137 one key selection for every length in bounded
+Subject: [PATCH] dsv41: 0149 one key selection for every length in bounded
  writing rounds
 
 While chats are written, layers 2, 8, 14 and 20 pick 512 keys per row
