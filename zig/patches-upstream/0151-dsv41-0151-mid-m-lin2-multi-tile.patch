@@ -313,16 +313,3 @@ index e08fd11f..7e0e4107 100644
  /// lin2.cu's instances: lanes2 at dense3's widths (4- and 8-warp CTAs); linear2 with or without k-step prefetch.
  pub const Lin2 = struct {
      module: cuda.Module,
-diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb..83f450e4 100644
---- a/zig/src/families/deepseek_v41/serve_engine.zig
-+++ b/zig/src/families/deepseek_v41/serve_engine.zig
-@@ -237,7 +237,7 @@ pub const Served = struct {
- 
-     fn calibConfigId(dir: []const u8) u64 {
-         var h = std.crypto.hash.sha2.Sha256.init(.{});
--        h.update("dsv41-calib-v13-p0070\x00");
-+        h.update("dsv41-calib-v14-lin2-m64\x00");
-         h.update(dir);
-         h.update("\x00buckets=");
-         for (@import("rowtab.zig").buckets) |b| {
