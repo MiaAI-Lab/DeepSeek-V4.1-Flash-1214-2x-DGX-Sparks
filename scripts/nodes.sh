@@ -537,3 +537,92 @@ with socket.create_connection((host, int(port)), timeout=2) as s:
         raise ValueError("unexpected pong")
 PY
 }
+
+# ---------------------------------------------------------------- session cache disk guard
+# SESSION_DISK_GIB caps one identity folder, and every new image or cache-relevant setting starts another without
+# deleting the last one. While both ranks are stopped, start.sh keeps the SESSION_DISK_KEEP newest folders on each
+# Spark, then deletes older ones until a full new folder fits with 8 GiB of headroom. The newest folder always stays,
+# and it warns without blocking start if space is still short.
+
+# session_cache_trim <dir> <keep|all> <want KiB free>: runs as root inside the image (the folders are root's, mode 700),
+# so its definition is sent there. It touches only real folders with a 16-digit hexadecimal name that hold nothing but
+# rank folders. Prints one line per folder and the free space left.
+session_cache_trim() {
+  local dir=$1 keep=$2 want=$3 line d kib i stamp
+  local -a names=()
+  [[ -d "$dir" && -n "$want" ]] || { echo "no session folder at $dir"; return 1; }
+  free_kib() { df -Pk -- "$dir" | awk 'NR == 2 {print $4}'; }
+  gib() { awk -v k="$1" 'BEGIN {printf "%.1f", k / 1048576}'; }
+  drop() {
+    kib=$(du -sk -- "$dir/$1" | cut -f1)
+    if rm -rf --one-file-system -- "${dir:?}/$1"; then echo "removed $1 ($(gib "$kib") GiB)"; else echo "could not remove $1"; return 1; fi
+  }
+  while IFS= read -r line; do names+=("${line#* }"); done < <(
+    for d in "$dir"/*; do
+      [[ -d "$d" && ! -L "$d" && "${d##*/}" =~ ^[0-9a-f]{16}$ ]] || continue
+      [[ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! \( -type d -name 'rank[0-9]*' \) -print -quit)" ]] || continue
+      stamp=$(find "$d" -maxdepth 2 -printf '%T@\n' | LC_ALL=C sort -rn | head -n 1)
+      echo "$stamp ${d##*/}"
+    done | LC_ALL=C sort -rn)
+  if [[ "$keep" != all ]]; then
+    for (( i = ${#names[@]} - 1; i >= keep && i >= 1; i-- )); do
+      drop "${names[i]}" || return 1
+      unset "names[i]"
+    done
+    while (( ${#names[@]} > 1 && $(free_kib) < want )); do
+      i=$(( ${#names[@]} - 1 ))
+      drop "${names[i]}" || return 1
+      unset "names[i]"
+    done
+  fi
+  for d in "${names[@]}"; do echo "kept $d ($(gib "$(du -sk -- "$dir/$d" | cut -f1)") GiB)"; done
+  echo "free $(free_kib)"
+}
+
+# session_cache_state <dir>: "<folders> <KiB free>", readable without root. Runs on the worker too.
+session_cache_state() {
+  local d n=0
+  for d in "$1"/*; do [[ ! -d "$d" || -L "$d" || ! "${d##*/}" =~ ^[0-9a-f]{16}$ ]] || n=$((n + 1)); done
+  echo "$n $(df -Pk -- "$1" | awk 'NR == 2 {print $4}')"
+}
+
+check_session_disk_knobs() {
+  check_nonneg_finite_gib SESSION_DISK_GIB "$SESSION_DISK_GIB"
+  [[ "$SESSION_DISK_KEEP" == all || "$SESSION_DISK_KEEP" =~ ^[1-9][0-9]{0,2}$ ]] || \
+    die "SESSION_DISK_KEEP must be a whole number from 1 to 999, or all, not $SESSION_DISK_KEEP"
+}
+
+# session_cache_check: both Sparks, one after the other. The caller has stopped both ranks.
+session_cache_check() {
+  local r where dir state n free want out line cmd headroom_gib=8
+  [[ "$SESSIONS" == 1 && "$SESSION_DISK" == 1 ]] || return 0
+  want=$(LC_ALL=C awk -v c="$SESSION_DISK_GIB" -v f="$headroom_gib" 'BEGIN {printf "%d", (c + f) * 1048576}')
+  for r in 0 1; do
+    if (( r == 0 )); then where="this Spark"; dir=$SESSIONS_DIR; else where=$(worker_host 1); dir=$WORKER_SESSIONS_DIR; fi
+    if (( r == 0 )); then state=$(session_cache_state "$dir") || state=""
+    else state=$(worker 1 "$(declare -f session_cache_state); mkdir -p $dir && session_cache_state $dir") || state=""; fi
+    if [[ ! "$state" =~ ^[0-9]+\ [0-9]+$ ]]; then warn "cannot read the session cache's disk on $where"; continue; fi
+    n=${state% *}; free=${state#* }
+    if [[ "$SESSION_DISK_KEEP" != all ]] && (( n > SESSION_DISK_KEEP || (n > 1 && free < want) )); then
+      cmd="$(declare -f session_cache_trim); session_cache_trim /sessions $SESSION_DISK_KEEP $want"
+      if (( r == 0 )); then
+        out=$(docker run --rm --network none --entrypoint bash -v "$dir:/sessions" "$IMAGE" -c "$cmd") || out+=$'\n'"failed"
+      else
+        out=$(worker 1 "docker run --rm --network none --entrypoint bash -v $dir:/sessions $(printf '%q' "$IMAGE") -c $(printf '%q' "$cmd")") || out+=$'\n'"failed"
+      fi
+      while IFS= read -r line; do
+        case "$line" in
+          "removed "*|"kept "*) log "Session cache on $where: $line" ;;
+          "free "*) free=${line#free } ;;
+          "") ;;
+          *) warn "session cache on $where: $line" ;;
+        esac
+      done <<<"$out"
+    fi
+    if (( free < want )); then
+      warn "only $(( free / 1048576 )) GiB free on $where for the session cache ($SESSION_DISK_GIB GiB cap + ${headroom_gib} GiB headroom): free some disk or lower SESSION_DISK_GIB"
+    else
+      log "Session cache on $where: $(( free / 1048576 )) GiB free (cap $SESSION_DISK_GIB GiB a folder, keeping $SESSION_DISK_KEEP)"
+    fi
+  done
+}

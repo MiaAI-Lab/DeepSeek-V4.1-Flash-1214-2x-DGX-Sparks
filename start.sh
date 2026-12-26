@@ -320,6 +320,7 @@ done
 [[ -z "$PREFILL_SHARE" || "$PREFILL_SHARE" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "PREFILL_SHARE must be a decimal above 0 and at most 1 (for example 0.65), not $PREFILL_SHARE"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
+check_session_disk_knobs
 check_prepared_knobs
 # Rank 0 reads the draft cost table from its /cache mount. Check it before stopping a live pair.
 if [[ -n "$CALIB_FILE" && "${CALIB,,}" != measure && "${CALIB,,}" != default ]]; then
@@ -480,6 +481,7 @@ if (( ! DRY )); then
       die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
     fi
   fi
+  session_cache_check
   memguard_start
 fi
 vision_resolve_auto
