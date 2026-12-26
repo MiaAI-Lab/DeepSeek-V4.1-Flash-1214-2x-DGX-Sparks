@@ -1,0 +1,204 @@
+Subject: [PATCH] core: 0155 bill runFinals as prompt time and owe no prefill debt when read alone
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index f6f459ae..f184b5f6 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -189,9 +189,16 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+     const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
+     const join = h.core.cfg.join_tail;
++    // A prompt's last pass (its decoder replay) is prompt work wherever it runs: its time is part of piece_s
++    var finals_ns: i96 = 0;
+     if (join and h.finals.items.len > 0) {
+         did = true;
++        const f0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         runFinals(h);
++        if (h.core.activeCount() > 0) if (rd.vtable.sync) |wait| {
++            wait(rd.ctx) catch |e| std.log.warn("round sync failed: {t}", .{e});
++        };
++        finals_ns = std.Io.Clock.awake.now(h.io).toNanoseconds() - f0;
+     }
+     var stepped = false;
+     if (h.core.activeCount() > 0) {
+@@ -211,11 +218,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
+         // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
+         if (stepped) deliverReady(h, h.finals.items);
++        const f0 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         runFinals(h);
++        finals_ns = std.Io.Clock.awake.now(h.io).toNanoseconds() - f0;
+     }
+     const t2 = std.Io.Clock.awake.now(h.io).toNanoseconds();
+     deliverReady(h, &.{});
+-    rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
++    rd.vtable.after(rd.ctx, seconds(t1 - t0 + finals_ns), seconds(t2 - t1 - finals_ns));
+     return did;
+ }
+ 
+diff --git a/zig/src/core/lane_rounds_test.zig b/zig/src/core/lane_rounds_test.zig
+index 91e63978..a874ce6b 100644
+--- a/zig/src/core/lane_rounds_test.zig
++++ b/zig/src/core/lane_rounds_test.zig
+@@ -506,11 +506,12 @@ test "a failed round ends the prompts whose finals it never ran: their lanes fre
+ 
+ test "fair-share accounting: a piece's GPU time is charged to piece_s, not to the decode step" {
+     // The fake's piece returns at once and leaves 40 ms of GPU work pending; a decode step takes 10 ms and waits for
+-    // pending work first. Rounds.sync waits before t1, so the piece's 40 ms are in piece_s and not in decode_s.
++    // pending work first. Rounds.sync waits before t1, so the piece's 40 ms are in piece_s and not in decode_s. A
++    // prompt's last pass takes 60 ms in the round of its last piece: prompt work too, though it runs after the step.
+     const gpa = std.testing.allocator;
+     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+     defer cfg.deinit(gpa);
+-    var target: lanes.fake.Fake = .{ .gpa = gpa, .piece_wait_ms = 40, .step_wait_ms = 10, .wait_io = std.testing.io };
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .piece_wait_ms = 40, .step_wait_ms = 10, .final_wait_ms = 60, .wait_io = std.testing.io };
+     defer target.deinit();
+     var clock: lanes.fake.FixedClock = .{};
+     var core = lanes.Engine.init(gpa, &cfg, target.pieceBackend(), clock.clock());
+@@ -524,6 +525,8 @@ test "fair-share accounting: a piece's GPU time is charged to piece_s, not to th
+         mixed_rounds: u32 = 0,
+         mixed_piece_s: f64 = 0,
+         mixed_decode_s: f64 = 0,
++        most_piece_s: f64 = 0,
++        most_decode_s: f64 = 0,
+         fn self(ctx: *anyopaque) *@This() {
+             return @ptrCast(@alignCast(ctx));
+         }
+@@ -571,6 +574,8 @@ test "fair-share accounting: a piece's GPU time is charged to piece_s, not to th
+                 p.mixed_rounds += 1;
+                 p.mixed_piece_s += piece_s;
+                 p.mixed_decode_s += decode_s;
++                p.most_piece_s = @max(p.most_piece_s, piece_s);
++                p.most_decode_s = @max(p.most_decode_s, decode_s);
+             }
+         }
+         fn sync(ctx: *anyopaque) anyerror!void {
+@@ -627,6 +632,9 @@ test "fair-share accounting: a piece's GPU time is charged to piece_s, not to th
+     // without the wait piece_s is ~ 0 and the decode step is charged the piece's 40 ms
+     try std.testing.expect(avg_piece > 0.035);
+     try std.testing.expect(avg_piece > avg_decode);
++    // the round of the last piece: its 40 ms and the last pass's 60 ms; charged to decode_s they would pay off the debt
++    try std.testing.expect(pl.most_piece_s > 0.095);
++    try std.testing.expect(pl.most_decode_s < 0.055);
+     try std.testing.expectEqual(@as(usize, 40), b1.tokens);
+     try std.testing.expectEqual(@as(usize, 12), b2.tokens);
+ }
+diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
+index 61c22f2f..822a4927 100644
+--- a/zig/src/core/lanes/fake.zig
++++ b/zig/src/core/lanes/fake.zig
+@@ -96,6 +96,7 @@ pub const Fake = struct {
+     gpu_charge: ?f64 = null, // each verify and step charges its streams this many GPU seconds, as a timed backend does
+     piece_wait_ms: u64 = 0, // each piece leaves this many ms of GPU work pending
+     step_wait_ms: u64 = 0, // each decode step (read or verify) waits this many ms, and for pending piece work first
++    final_wait_ms: u64 = 0, // a prompt's last pass (its decoder replay and last token) waits this many ms
+     pending_piece_ms: u64 = 0, // piece GPU work not yet waited for
+     wait_io: ?std.Io = null, // the clock those waits sleep on (null: no waits)
+     head_accepts: ?usize = null, // head drafts a round right before one wrong (null: one in five wrong)
+@@ -221,6 +222,7 @@ pub const Fake = struct {
+         const h = &x.lane(s).history;
+         if (h.items.len + 1 != s.prompt_len) return error.PositionMismatch;
+         try h.append(x.gpa, x.word(s, s.prompt_len - 1));
++        if (x.final_wait_ms > 0) x.waitGpu(x.final_wait_ms);
+     }
+ 
+     /// What prompt row `at` feeds: its token, or with `image_words` inside an image a word of that image and row.
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index d4a88539..45a3a2c7 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 133, 75, 46, 55 }, counts);
++    try t.expectEqual([4]usize{ 134, 75, 46, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 712b9229..203599bb 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -173,6 +173,7 @@ pub const Settings = struct {
+     oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
++    owe_alone: bool = true, // TF_DSV41_PREFILL_OWE_ALONE: a piece read while nobody writes is owed to who writes later (0: no phantom debt)
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+     concurrent: u64 = 1,
+     session_min: u64 = 64, // shorter prompts are not snapshotted
+@@ -191,6 +192,7 @@ pub const Settings = struct {
+         }
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
++        s.owe_alone = try @import("sys").environment.read(bool, "TF_DSV41_PREFILL_OWE_ALONE", s.owe_alone);
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+         if (try envInt("TF_DSV41_PREFILL_CONCURRENT")) |v| s.concurrent = v;
+         if (!(s.share > 0.0 and s.share <= 1.0) or s.long_prompt < 1) return error.BadSettings;
+@@ -350,6 +352,7 @@ pub const Planner = struct {
+     gpa: std.mem.Allocator,
+     s: Settings,
+     fair: Fairness,
++    beside: bool = false, // a stream was writing when this round's pieces were planned
+     seqs: std.ArrayList(Seq) = .empty, // the requests in the slots, in admission order
+     rows_now: ?u64 = null, // the rows of the last prefill round (adaptive rows)
+     counts: Counts = .{},
+@@ -491,6 +494,7 @@ pub const Planner = struct {
+         finals.clearRetainingCapacity();
+         var decoding = false;
+         for (p.seqs.items) |x| decoding = decoding or x.decoding;
++        p.beside = decoding;
+         const allow = p.fair.allow(decoding);
+         var waiting: std.ArrayList(*Seq) = .empty;
+         defer waiting.deinit(p.gpa);
+@@ -589,7 +593,7 @@ pub const Planner = struct {
+         };
+         var prefilling = false;
+         for (p.seqs.items) |x| prefilling = prefilling or !x.decoding;
+-        p.fair.after(piece_s, decode_s, prefilling);
++        p.fair.after(if (p.beside or p.s.owe_alone) piece_s else 0.0, decode_s, prefilling);
+     }
+ };
+ 
+@@ -743,3 +747,28 @@ test "oldest reservation respects mark cuts, save points and decode fairness" {
+     try p.plan(null, &out, &finals);
+     try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 848, .end = 1360, .save = false }}, out.items);
+ }
++
++test "TF_DSV41_PREFILL_OWE_ALONE: a long prompt read alone keeps going when a short chat joins and writes" {
++    const t = std.testing;
++    for ([_]bool{ true, false }) |owe| {
++        var p = Planner.init(t.allocator, .{ .decode_rows = 1024, .owe_alone = owe });
++        defer p.deinit();
++        var out: std.ArrayList(Piece) = .empty;
++        defer out.deinit(p.gpa);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(p.gpa);
++        try p.seqs.append(p.gpa, .{ .key = 1, .n = 200001, .submitted = 1, .done = 0, .save_at = null });
++        for (0..10) |_| { // 8 s of reading, nobody writes
++            try p.plan(null, &out, &finals);
++            p.after(0.8, 0);
++        }
++        const before = p.find(1).?.done;
++        try p.seqs.append(p.gpa, .{ .key = 2, .n = 9, .submitted = 2, .done = 8, .save_at = null, .decoding = true });
++        var rounds: usize = 0;
++        while (p.find(1).?.done == before) : (rounds += 1) {
++            try p.plan(null, &out, &finals);
++            p.after(if (out.items.len > 0) 0.4 else 0, 0.04);
++        }
++        try t.expect(if (owe) rounds >= 200 else rounds == 1);
++    }
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 3e622844..b8130727 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -135,6 +135,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
++    .{ .name = "TF_DSV41_PREFILL_OWE_ALONE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (0: a prompt piece read while nobody writes owes nothing; unset: 1)" },
+     .{ .name = "TF_DSV41_FLOOR_GIB", .scope = .dsv41, .kind = .positive_real, .trim = " ", .forms = "a finite GiB amount greater than 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_CHUNK_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_INDEX_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
