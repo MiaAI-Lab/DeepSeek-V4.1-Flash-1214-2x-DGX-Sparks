@@ -142,7 +142,7 @@ SESSION_REWIND="${SESSION_REWIND:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
-# 0156: 1 (engine default): evicted sessions are written to NVMe in the background with restore priority; 0: synchronous
+# 0157: 1 (engine default): evicted sessions are written to NVMe in the background with restore priority; 0: synchronous
 SESSION_ASYNC="${SESSION_ASYNC:-${TF_DSV41_SESSION_ASYNC:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"

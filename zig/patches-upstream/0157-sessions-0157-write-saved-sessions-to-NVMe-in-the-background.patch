@@ -1,4 +1,4 @@
-Subject: [PATCH] sessions: 0156 write saved sessions to NVMe in the background with restore priority
+Subject: [PATCH] sessions: 0157 write saved sessions to NVMe in the background with restore priority
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
 index 97d6966d..2bfd047e 100644
