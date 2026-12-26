@@ -615,6 +615,47 @@ detect_links() {
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
 
 
+class StartOnRunningPair(ScriptTest):
+    """./start.sh when both ranks already run: success only once the server answers."""
+
+    def running_pair(self, models_answer):
+        """Both ranks run with a matching marker; `models_answer` is what the fake curl does for /v1/models."""
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script([
+            "-c", 'source scripts/config.sh && source scripts/nodes.sh && mkdir -p "$STATE_DIR" && write_prepared_marker',
+        ])
+        self.assertEqual(code, 0, out)
+        (self.tmp / "bin" / "curl").write_text("#!/bin/sh\ncase \"$*\" in *v1/models*) " + models_answer + " ;; esac\n")
+
+    def test_start_on_a_serving_pair_says_already_running(self):
+        self.running_pair("exit 0")
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running on both Sparks", out)
+        self.assertNotIn(" docker run -d ", (self.sim / "docker.log").read_text(), out)
+
+    def test_start_on_a_loading_pair_waits_for_the_server(self):
+        self.running_pair('[ -e "$SIM/loaded" ] && exit 0; : > "$SIM/loaded"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.sim / "loaded").exists(), out)
+        self.assertIn("already running on both Sparks", out)
+
+    def test_start_fails_when_the_running_pair_never_answers(self):
+        self.running_pair("exit 22")
+        code, out = self.run_script(["start.sh"], {"WAIT_TIMEOUT": "0"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("did not answer", out)
+        self.assertNotIn("already running on both Sparks", out)
+
+    def test_start_fails_when_a_rank_exits_while_waiting(self):
+        self.running_pair('echo "' + NAME + '" >> "$SIM/hosts/w1/exited"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("a rank exited", out)
+
+
 class ProgramLimit(ScriptTest):
     """PROGRAMS_MAX defaults to 64, accepts zero (unlimited), and respects TF_DSV41_PROGRAMS_MAX precedence."""
 
