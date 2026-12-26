@@ -25,7 +25,7 @@ index 5518b71a..de558d55 100644
      const recall = if (memory_active) null else recalls.reader(h, job);
      // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
 diff --git a/zig/src/core/lanes/json_copy.zig b/zig/src/core/lanes/json_copy.zig
-index 5341869d..73cf2675 100644
+index 5341869d..b9284bf5 100644
 --- a/zig/src/core/lanes/json_copy.zig
 +++ b/zig/src/core/lanes/json_copy.zig
 @@ -4,7 +4,8 @@ const Allocator = std.mem.Allocator;
@@ -48,7 +48,7 @@ index 5341869d..73cf2675 100644
  
      pub fn init(gpa: Allocator) JsonCopy {
          return .{ .gpa = gpa };
-@@ -122,18 +126,42 @@ pub const JsonCopy = struct {
+@@ -122,18 +126,43 @@ pub const JsonCopy = struct {
      pub fn match(j: *JsonCopy, history: []const u32, tail: []const u32, ngram: usize, min_match: i64, max_extension: i64) Match {
          if (j.silent_for > 0) {
              j.silent_for -= 1;
@@ -58,8 +58,9 @@ index 5341869d..73cf2675 100644
          if (j.tokens.len < ngram + 1) return .{};
          const total = history.len + tail.len;
          if (total < ngram) return .{};
-+        // O(1) cursor lock-on when a saturated JSON-escaped copy continues uninterrupted.
-+        if (j.cursor_end > 0 and j.cursor_match >= max_extension and total > j.cursor_ctx_len) {
++        // O(1) cursor lock-on when a saturated JSON-escaped copy continues uninterrupted on append-only history.
++        // Skip when an ephemeral speculative `tail` is passed so rejected tails can never alias `cursor_ctx_len`.
++        if (tail.len == 0 and j.cursor_end > 0 and j.cursor_match >= max_extension and total > j.cursor_ctx_len) {
 +            const delta = total - j.cursor_ctx_len;
 +            if (delta <= @as(usize, @intCast(@max(max_extension, 1))) and j.cursor_end + delta < j.tokens.len) {
 +                var ok = true;
@@ -93,7 +94,7 @@ index 5341869d..73cf2675 100644
              i -= 1;
              const end: usize = positions[i] + 1;
              if (end >= j.tokens.len) continue;
-@@ -149,7 +177,17 @@ pub const JsonCopy = struct {
+@@ -149,7 +178,17 @@ pub const JsonCopy = struct {
                  if (length >= max_extension) break;
              }
          }
@@ -102,7 +103,7 @@ index 5341869d..73cf2675 100644
 +            j.cursor_end = 0;
 +            return .{};
 +        }
-+        if (best_len >= max_extension) {
++        if (tail.len == 0 and best_len >= max_extension) {
 +            j.cursor_end = best_end;
 +            j.cursor_ctx_len = total;
 +            j.cursor_match = best_len;
@@ -113,10 +114,10 @@ index 5341869d..73cf2675 100644
      }
  
 diff --git a/zig/src/core/lanes/json_copy_test.zig b/zig/src/core/lanes/json_copy_test.zig
-index 3b10cebb..2ee80f24 100644
+index 3b10cebb..052578ab 100644
 --- a/zig/src/core/lanes/json_copy_test.zig
 +++ b/zig/src/core/lanes/json_copy_test.zig
-@@ -208,3 +208,41 @@ test "piece fast-path scans plain prose with zero decode calls and still trigger
+@@ -208,3 +208,48 @@ test "piece fast-path scans plain prose with zero decode calls and still trigger
      try std.testing.expectEqual(@as(usize, 1), pc.decode_calls);
      try std.testing.expectEqualSlices(u32, &.{ 'r', 'u', 'n', '(' }, got);
  }
@@ -156,6 +157,13 @@ index 3b10cebb..2ee80f24 100644
 +    defer gpa.free(h3);
 +    const m3 = jc.match(h3, &.{}, 3, 4, 12);
 +    try std.testing.expectEqual(@as(i64, 0), m3.len);
++    try std.testing.expectEqual(@as(usize, 0), jc.cursor_end);
++
++    // Ephemeral speculative `tail` queries must never lock on or alias cursor_ctx_len.
++    const tail_ok = try SplitCodec.encodeRaw(gpa, "const line = \\\"val\\\";\\nfn alpha_beta_");
++    defer gpa.free(tail_ok);
++    const mt = jc.match(prompt_ids, tail_ok, 3, 4, 12);
++    try std.testing.expectEqual(@as(i64, 12), mt.len);
 +    try std.testing.expectEqual(@as(usize, 0), jc.cursor_end);
 +}
 diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
