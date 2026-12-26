@@ -81,7 +81,10 @@ case "$1" in
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
   logs) [[ -f "$d/logs.$last" ]] && cat "$d/logs.$last" || echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
-  run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
+  run) if [[ "$*" == *"session_cache_trim /sessions "* ]]; then   # the disk guard's one-off container: run its script here
+         v="$*"; v=${v#* -v }; exec BASH -c "${last//session_cache_trim \/sessions /session_cache_trim ${v%%:/sessions *} }"
+       fi
+       n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
   *) exit 0 ;;
 esac
 """
@@ -1641,6 +1644,126 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests:/root/.cache/tensorfold/file-digests", out)
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests &&", out)
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
+
+
+class SessionCacheDisk(StartRestart):
+    """start.sh keeps the newest session folders on each Spark and deletes older ones, while no rank runs."""
+    GIB = 1048576  # KiB
+    IDS = ["%016x" % i for i in range(1, 6)]  # oldest first
+
+    def setUp(self):
+        super().setUp()
+        self.free(500)
+        df = self.tmp / "bin" / "df"   # each folder in df_gib counts against the fake disk, as real ones do
+        df.write_text(f"""#!{BASH}
+free=$(cat "$SIM/df_gib"); per=$(cat "$SIM/df_folder_gib" 2>/dev/null || echo 0); n=0
+for d in "${{!#}}"/*/; do [[ ! -d "$d" ]] || n=$((n + 1)); done
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "disk 1 1 $(( (free - n * per) * 1048576 )) 1% /"
+""")
+        df.chmod(0o755)
+        self.dirs = {"head": self.home / ".cache/dsv41-tensorfold/sessions-model",
+                     "w1": self.sim / "home/w1/.cache/dsv41-tensorfold/sessions-model"}
+
+    def free(self, gib, folder=0):
+        (self.sim / "df_gib").write_text(str(gib))
+        (self.sim / "df_folder_gib").write_text(str(folder))
+
+    def fill(self, names, rank=None):
+        for i, (host, root) in enumerate(self.dirs.items()):
+            for age, name in enumerate(names):
+                d = root / name / f"rank{i}"
+                d.mkdir(parents=True)
+                (d / "a.kv").write_text("x")
+                for f in (d / "a.kv", d, d.parent):
+                    os.utime(f, (1000 + age, 1000 + age))
+
+    def folders(self, host):
+        return sorted(p.name for p in self.dirs[host].iterdir())
+
+    def start(self, extra=None, mode="restart"):
+        return self.run_script(["start.sh", mode], {"PREPARE": "0", **(extra or {})})
+
+    def test_keeps_the_two_newest_on_both_sparks(self):
+        self.fill(self.IDS)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[-2:], out)
+        self.assertIn(f"Session cache on w1: removed {self.IDS[0]}", out)
+        self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
+
+    def test_nothing_to_do_starts_no_container(self):
+        self.fill(self.IDS[:2])
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS[:2])
+
+    def test_short_disk_deletes_more_but_never_the_newest(self):
+        # 64 + 8 GiB wanted. 200 GiB without folders of 82 each: two leave 36, one leaves 118
+        self.fill(self.IDS[:2])
+        self.free(200, 82)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[1:2], out)
+        self.assertNotIn("free some disk", out)
+
+    def test_full_disk_warns_and_still_starts(self):
+        self.fill(self.IDS[:2])
+        self.free(90, 30)   # one folder left still leaves only 60 of the 72 GiB wanted
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS[1:2], out)
+        self.assertEqual(out.count("free some disk or lower SESSION_DISK_GIB"), 2, out)
+
+    def test_all_keeps_everything(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK_KEEP": "all"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_session_disk_disabled_skips_cleanup(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_foreign_entries_are_left_alone(self):
+        self.fill(self.IDS[:3])
+        root = self.dirs["head"]
+        (root / "notes").mkdir()
+        (root / "00000000000000aa").mkdir()
+        (root / "00000000000000aa" / "mine.txt").write_text("not a rank folder")
+        (root / "00000000000000bb").symlink_to(self.home)
+        code, out = self.start({"SESSION_DISK_KEEP": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), [self.IDS[2], "0" * 14 + "aa", "0" * 14 + "bb", "notes"], out)
+        self.assertTrue((self.home / "model").is_dir())
+
+    def test_dry_run_and_running_server_delete_nothing(self):
+        self.fill(self.IDS)
+        code, out = self.start({"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.stuck("w1")
+        for h in self.dirs:
+            self.containers(h, NAME)
+        code, out = self.start()
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_settings(self):
+        for var, bad in [("SESSION_DISK_KEEP", "0"), ("SESSION_DISK_KEEP", "two"), ("SESSION_DISK_GIB", "80G")]:
+            with self.subTest(var=var, bad=bad):
+                self.containers("head", NAME)
+                code, out = self.start({var: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(var, out)
+                self.assertEqual(self.left("head"), [NAME])
 
 
 if __name__ == "__main__":

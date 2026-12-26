@@ -142,6 +142,9 @@ SESSION_REWIND="${SESSION_REWIND:-1}"
 # NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
 SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+# The cap above is per identity folder; a new image or cache-relevant setting starts another. Each start keeps this many
+# of the newest folders on each Spark and deletes the rest (session_cache_check in scripts/nodes.sh); all = never delete.
+SESSION_DISK_KEEP="${SESSION_DISK_KEEP:-2}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
