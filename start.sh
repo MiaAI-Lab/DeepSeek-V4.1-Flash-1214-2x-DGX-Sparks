@@ -387,6 +387,15 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "requested configuration differs from running server; run ./start.sh restart"
+  # Both containers run while the engine still loads, e.g. after a start that was killed: report success only once it answers.
+  auth=()
+  [[ "$API_KEY" != 1 ]] || { api_key_ensure; auth=(-H "@$(api_header_file)"); }
+  start=$SECONDS
+  until curl -sf --max-time 5 "${auth[@]}" "$URL/v1/models" >/dev/null 2>&1; do
+    running_here && running_worker 1 || die "a rank exited before the server answered; run ./start.sh restart"
+    (( SECONDS - start < WAIT_TIMEOUT )) || die "both containers run but the server did not answer in ${WAIT_TIMEOUT}s (WAIT_TIMEOUT); run ./start.sh restart"
+    sleep 5
+  done
   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi
