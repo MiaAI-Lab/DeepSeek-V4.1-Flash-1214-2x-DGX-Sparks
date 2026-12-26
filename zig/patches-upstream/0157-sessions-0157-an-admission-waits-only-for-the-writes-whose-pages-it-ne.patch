@@ -1,0 +1,82 @@
+Subject: [PATCH] sessions: 0157 an admission waits only for the writes whose pages it needs
+
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 611114c6..e18485d5 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -558,8 +558,9 @@ pub const Sessions = struct {
+ 
+     fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+         for (spills) |id| _ = try s.store.evict(id);
+-        // planSpill counted the pages of every entry on its way out: free only once those parks settled
+-        if (spills.len > 0 or s.store.pool.available() < need) try s.store.settleAll();
++        // planSpill counted the pages of every entry on its way out: free only once those parks settled. A write whose
++        // pages this request does not need goes on in the background
++        try s.store.settleFor(need);
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+     }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index eb450210..3d880ef8 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -414,6 +414,17 @@ pub const Store = struct {
+         }
+     }
+ 
++    /// Settles pending jobs in submission order until `need` pages are free or none is left. Every rank holds the same
++    /// pages and the same jobs, so every rank stops after the same one.
++    pub fn settleFor(s: *Store, need: u32) !void {
++        while (s.pending.items.len > 0 and s.pool.available() < need) {
++            if (try s.settle(s.pending.items[0])) |r| {
++                var rr = r;
++                rr.deinit(s.gpa);
++            }
++        }
++    }
++
+     /// Settles, in submission order, the parks every rank has finished and returns without waiting for the others; only
+     /// past `most` in flight does it wait for the oldest. One vote a job, so every rank settles the same ones at the
+     /// same point of the plan. Without a tier thread nothing is ever pending here.
+@@ -614,7 +625,7 @@ pub const Store = struct {
+     }
+ 
+     /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
+-    /// Pages of parks in flight count as free: the caller settles them (`settleAll`) before it takes the pages.
++    /// Pages of parks in flight count as free: the caller settles them (`settleFor`) before it takes the pages.
+     pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
+         out.clearRetainingCapacity();
+         var avail = s.pool.available();
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 1bcfc68a..3fad2c36 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -680,6 +680,28 @@ test "background writes: a queued restore jumps ahead of queued parks on the sin
+     try testing.expectEqual(@as(u32, 96 - 4), r.pool.available());
+ }
+ 
++test "background writes: an admission waits for the writes whose pages it needs, and for no other" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmpRoot(gpa, &tmp, "background-need");
++    defer gpa.free(root);
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .async_io = true });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    for (1..5) |chat| _ = try put(gpa, &r, s, @intCast(chat), 10);
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    const free = r.pool.available();
++    try r.store.settleFor(free); // enough pages already: no write is waited for
++    try testing.expectEqual(@as(usize, 3), r.store.pending.items.len);
++    try r.store.settleFor(free + 11); // the oldest frees 10, the next one the rest
++    try testing.expectEqual(@as(usize, 1), r.store.pending.items.len);
++    try testing.expectEqual(free + 20, r.pool.available());
++    try r.store.settleFor(free + 1000); // more than there is: every write settles, then it ends
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++}
++
+ /// One rank of the trim scenario: chats of 3, 5 and 7 pages through a small tier (odd counts: the ranks' files differ).
+ fn trimScenario(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, trace: *std.ArrayList(u64)) !void {
+     var r: Rank = undefined;
