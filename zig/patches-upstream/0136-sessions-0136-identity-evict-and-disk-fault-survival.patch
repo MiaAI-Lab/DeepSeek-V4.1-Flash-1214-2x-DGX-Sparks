@@ -1,0 +1,1085 @@
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index bfbd0bf88..357ad0fe1 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -477,6 +477,7 @@ pub const Forward = struct {
+     pub const Ext = struct { ptr: *anyopaque, run: *const fn (ptr: *anyopaque, msg: []const i64) anyerror!void };
+ 
+     pub const Want = @import("kv").sessions.restore.Want;
++    pub const Spill = @import("kv").sessions.restore.Spill;
+ 
+     /// The session store's side: commits and restores run in the leader's order.
+     pub const Sess = struct {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 14a5da87b..f5414e6fe 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -34,7 +34,7 @@ pub const op_tree_drop: i64 = 20;
+ /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
+ pub const op_ced_finish: i64 = 44;
+ pub const op_sess_prompt: i64 = 45;
+-/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
++/// 48: [op, need, n, key_len, key..., (id, position, key words) a spilled entry...] a request's admission (ops 48-51: sessions over several slots)
+ pub const op_sess_admit: i64 = 48;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+@@ -177,13 +177,13 @@ pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
+ }
+ 
+ /// Rank 0: a request's admission to the followers (before running it): its key words, its pages and the entries to evict first.
+-pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u32) !void {
++pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const Forward.Spill, key: []const u32) !void {
+     if (!f.leads()) return;
+     var msg: std.ArrayList(i64) = .empty;
+     defer msg.deinit(f.gpa);
+     try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len), @intCast(key.len) });
+     for (key) |k| try msg.append(f.gpa, k);
+-    for (spills) |id| try msg.append(f.gpa, id);
++    for (spills) |x| x.encode(try msg.addManyAsSlice(f.gpa, Forward.Spill.words));
+     try f.link.?.send(msg.items);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/session_admit_test.zig b/zig/src/families/deepseek_v41/session_admit_test.zig
+new file mode 100644
+index 000000000..6e6ca3b2d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/session_admit_test.zig
+@@ -0,0 +1,197 @@
++//! A request's admission on a follower (sessions_gpu.zig `admitFn`, the server's own code), and what it promises: an
++//! admitted request gets its pages on every rank.
++
++const std = @import("std");
++const t = std.testing;
++const kv = @import("kv");
++const sessions = kv.sessions;
++const Spill = sessions.restore.Spill;
++const Sessions = @import("sessions_gpu.zig").Sessions;
++const Kv = @import("cuda_kv.zig").Kv;
++const Forward = @import("forward.zig").Forward;
++const tp = @import("tp");
++const growth = @import("pool_growth.zig");
++const op_sess_admit = @import("forward_follow.zig").op_sess_admit;
++
++/// Pages and bounded state with no bytes behind them.
++const Nop = struct {
++    var x: u8 = 0;
++    fn read(_: *anyopaque, _: u32, _: []const u32, _: []u8) anyerror!void {}
++    fn write(_: *anyopaque, _: u32, _: []const u32, _: []const u8) anyerror!void {}
++    fn copy(_: *anyopaque, _: u32, _: u32, _: u32) anyerror!void {}
++    fn fence(_: *anyopaque) anyerror!u64 {
++        return 0;
++    }
++    fn wait(_: *anyopaque, _: u64) anyerror!void {}
++    fn publish(_: *anyopaque) anyerror!void {}
++    fn store() sessions.PageStore {
++        return .{ .ptr = &x, .vtable = &.{ .read = read, .write = write, .copyPage = copy, .fence = fence, .waitFence = wait, .publish = publish } };
++    }
++    fn nbytes(_: *anyopaque) u64 {
++        return 1000;
++    }
++    fn blobs(_: *anyopaque, _: std.mem.Allocator) anyerror![]sessions.disk.Blob {
++        return error.Unused;
++    }
++    fn release(_: *anyopaque) void {}
++    fn bounded() sessions.store.Bounded {
++        return .{ .ptr = &x, .vtable = &.{ .nbytes = nbytes, .blobs = blobs, .release = release }, .logical_bytes = 1000 };
++    }
++};
++
++test "a follower's admission evicts by identity, skips an entry it never had, and refuses a damaged frame" {
++    const fams = [_]sessions.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 1 }};
++    var pool = try sessions.Pool.init(t.allocator, .{ .families = &fams, .page = 4 }, 256, 1, 0);
++    defer pool.deinit();
++    const slot = try pool.newSlot(64);
++    var kx: Kv = undefined;
++    kx.slot = slot;
++    var keys: [1]std.ArrayList(u32) = .{.empty};
++    defer keys[0].deinit(t.allocator);
++    var s: Sessions = undefined; // only what an admission touches is set
++    s.gpa = t.allocator;
++    s.kx = &kx;
++    s.keys = &keys;
++    s.stats = .{};
++    s.store = try sessions.Store.init(t.allocator, t.io, &pool, Nop.store(), null, .{ .skip_covered = false, .delta = false });
++    defer s.store.deinit();
++    var ids: [4]u32 = undefined;
++    for (&ids, 0..) |*id, c| {
++        const n: i32 = @intCast(c * 10);
++        try slot.ensure(4);
++        id.* = (try s.store.save(slot, Nop.bounded(), &.{ n, n + 1, n + 2, n + 3 }, 1, 0)).?;
++        _ = try slot.releaseAll();
++    }
++    // the leader's id of the first spill is another entry's here; the second is past this rank's index
++    const moved: Spill = .{ .id = ids[2], .want = .{ .pos = 4, .key = s.store.entry(ids[1]).key } };
++    const unknown: Spill = .{ .id = 4000, .want = .{ .pos = 4, .key = @splat(9) } };
++    var msg: [6 + 2 * Spill.words]i64 = undefined;
++    msg[0..6].* = .{ op_sess_admit, 5, 2, 2, 77, 78 };
++    moved.encode(msg[6..][0..Spill.words]);
++    unknown.encode(msg[6 + Spill.words ..][0..Spill.words]);
++    try Sessions.admitFn(&s, &msg);
++    try t.expect(!s.store.entry(ids[1]).live);
++    for ([_]usize{ 0, 2, 3 }) |i| try t.expect(s.store.entry(ids[i]).ram);
++    try t.expectEqual(@as(?u32, 5), slot.quota);
++    try t.expectEqualSlices(u32, &.{ 77, 78 }, keys[0].items);
++    var prng = std.Random.DefaultPrng.init(365);
++    const rnd = prng.random();
++    const odd = [_]i64{ -1, 0, 1, 2, 3, 13, 14, 15, 4000, 1 << 31, 1 << 32, std.math.maxInt(i64), std.math.minInt(i64) };
++    var refused: u32 = 0;
++    for (0..20_000) |_| {
++        var m = msg;
++        for (0..1 + rnd.uintLessThan(usize, 3)) |_| m[1 + rnd.uintLessThan(usize, m.len - 1)] = if (rnd.boolean()) odd[rnd.uintLessThan(usize, odd.len)] else rnd.int(i64);
++        const len = if (rnd.boolean()) m.len else 1 + rnd.uintLessThan(usize, m.len);
++        Sessions.admitFn(&s, m[0..len]) catch |e| {
++            if (e != error.BadPlan and e != error.BadToken) return e;
++            refused += 1;
++        };
++        slot.reserve(null);
++    }
++    try t.expect(refused > 10_000);
++}
++
++/// One turn of a chat: its last snapshot resumed, the prompt's new rows, a snapshot at its end, the slot given back.
++fn turn(s: *sessions.Store, slot: *sessions.Slot, ids: []const i32) !void {
++    if (try s.find(1, ids)) |h| _ = try s.restoreRam(h.id, slot);
++    try slot.ensure(ids.len);
++    _ = try s.save(slot, Nop.bounded(), ids, 1, 1);
++    _ = try slot.releaseAll();
++}
++
++/// Two streams decode side by side after an eviction that freed more pages of one residue than of the other: the plan
++/// admits A with a page of the scarcer residue promised twice, and A still gets every page of its reservation.
++fn admittedGetsItsPages(rank: u32) !void {
++    const page = 256;
++    const fams = [_]sessions.Family{ .{ .name = "comp", .ratio = 1, .row_bytes = 1, .split = true }, .{ .name = "ik", .ratio = 1, .row_bytes = 1 } };
++    var pool = try sessions.Pool.init(t.allocator, .{ .families = &fams, .page = page }, 64 * page, 2, rank);
++    defer pool.deinit();
++    var store = try sessions.Store.init(t.allocator, t.io, &pool, Nop.store(), null, .{ .skip_covered = false, .delta = false });
++    defer store.deinit();
++    const a = try pool.newSlot(64 * page);
++    const b = try pool.newSlot(64 * page);
++    var text: [2][7 * page]i32 = undefined;
++    for (&text, 0..) |*x, c| for (x, 0..) |*v, i| {
++        v.* = @intCast((c + 1) * 100_000 + i);
++    };
++    // two chats of three turns; each older turn keeps one page alone, its last and half-filled one
++    for ([_]usize{ 1, 3, 5 }) |k| try turn(&store, a, text[0][0 .. k * page + 80]);
++    for ([_]usize{ 2, 4, 6 }) |k| try turn(&store, a, text[1][0 .. k * page + 80]);
++    var spills: std.ArrayList(u32) = .empty;
++    defer spills.deinit(t.allocator);
++    const pb = try kv.sess.admit(&store, null, 5056, 5120, 64 * page, &.{}, 0, &spills);
++    try t.expect(!pb.wait and spills.items.len == 0);
++    b.reserve(pb.need);
++    try growth.reserve(null, &.{.{ .slot = b, .end = 5055 }});
++    const pa = try kv.sess.admit(&store, null, 1500, 484, 64 * page, &.{}, 0, &spills);
++    try t.expect(!pa.wait);
++    try t.expectEqual(@as(usize, 2), spills.items.len);
++    for (spills.items) |id| _ = try store.evict(id);
++    a.reserve(pa.need);
++    try growth.reserve(null, &.{.{ .slot = a, .end = 1499 }});
++    var done: u64 = 0;
++    while (done + 8 <= 484) : (done += 8)
++        try growth.reserve(null, &.{ .{ .slot = a, .end = 1499 + done + 8 }, .{ .slot = b, .end = 5055 + done + 8 } });
++    _ = try a.releaseAll();
++    _ = try b.releaseAll();
++}
++
++test "an admitted request gets the pages it was admitted for, on healthy equal ranks" {
++    for (0..2) |rank| try admittedGetsItsPages(@intCast(rank));
++}
++
++test "a follower restores the entry the leader names under its own id, and a miss forgets no other entry" {
++    const fams = [_]sessions.Family{.{ .name = "kv", .ratio = 1, .row_bytes = 1 }};
++    var pool = try sessions.Pool.init(t.allocator, .{ .families = &fams, .page = 4 }, 256, 1, 0);
++    defer pool.deinit();
++    const slot = try pool.newSlot(64);
++    var link: tp.collective.Collective.VTable = undefined;
++    link.rank = struct {
++        fn rank(_: *anyopaque) u32 {
++            return 1;
++        }
++    }.rank;
++    var f: Forward = undefined; // only what a restore from RAM touches is set, here and below: no device
++    f.slot = .{};
++    f.comm = .{ .ptr = &f, .vtable = &link };
++    var kx: Kv = undefined;
++    kx.slot = slot;
++    kx.dev.pool = &pool;
++    kx.dev.slots = 1;
++    kx.dev.skip_clean_sync = true;
++    var hist: [1]std.ArrayList(i32) = .{.empty};
++    defer hist[0].deinit(t.allocator);
++    var valid: [1]u64 = .{0};
++    var s: Sessions = undefined;
++    s.gpa = t.allocator;
++    s.f = &f;
++    s.kx = &kx;
++    s.hist = &hist;
++    s.ds_valid = &valid;
++    s.pieces = &.{};
++    s.slot_set = null;
++    s.agreement = null;
++    s.ds_rings = false;
++    s.stats = .{};
++    s.store = try sessions.Store.init(t.allocator, t.io, &pool, Nop.store(), null, .{ .skip_covered = false, .delta = false });
++    defer s.store.deinit();
++    var ids: [2]u32 = undefined;
++    for (&ids, 0..) |*id, c| {
++        const n: i32 = @intCast(c * 10);
++        const snap = try t.allocator.create(Sessions.Snap);
++        snap.* = .{ .owner = &s, .bytes = &.{}, .pos = 4, .tail = @splat(0), .tail_len = 0, .stash = .{}, .ds_rows = 0, .measure = 0 };
++        try slot.ensure(4);
++        id.* = (try s.store.save(slot, snap.bounded(), &.{ n, n + 1, n + 2, n + 3 }, 1, 0)).?;
++        _ = try slot.releaseAll();
++    }
++    // the leader's id is another entry's here
++    try s.restoreOn(ids[0], .{ .pos = 4, .key = s.store.entry(ids[1]).key }, null);
++    try t.expectEqualSlices(i32, &.{ 10, 11, 12, 13 }, hist[0].items);
++    _ = try slot.releaseAll();
++    _ = slot.takeDirty();
++    f.slot = .{};
++    // the leader's entry is not on this rank, and its id is another entry's here
++    try t.expect(!try s.restoreAs(ids[0], .{ .pos = 4, .key = @splat(9) }, null));
++    for (ids) |id| try t.expect(s.store.entry(id).ram);
++    try t.expectEqual(@as(u64, 1), s.stats.damaged);
++}
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1e..e23f8b91b 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -2,8 +2,8 @@
+ const std = @import("std");
+ const tp = @import("tp");
+ 
+-/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload.
+-pub const identity = [2]i64{ 0x4453563431534553, 6 };
++/// Reject older peers before either rank waits for the new image settings frame or v7 op_sess_admit's named spills.
++pub const identity = [2]i64{ 0x4453563431534553, 7 };
+ 
+ /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
+ /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 25d78d2e6..5e94dcf5e 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -19,6 +19,7 @@ const dspark_emit = @import("dspark_emit.zig");
+ const sessions = kv.sessions;
+ const Store = sessions.Store;
+ const Blob = sessions.disk.Blob;
++const Spill = sessions.restore.Spill;
+ 
+ pub const Error = error{ NoPool, BadBlob, SlotNotActive };
+ 
+@@ -51,6 +52,15 @@ fn policy(o: Options) sessions.store.Policy {
+     return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta };
+ }
+ 
++/// The NVMe tier's options from the family's: the staging set in 8 MiB chunks, a park's or restore's host transient.
++fn tierOptions(o: Options, root: []const u8, compat: [16]u8, rank: u32, world: u32) sessions.disk.Options {
++    return .{ .root = root, .compat = compat, .rank = rank, .world = world, .budget = o.disk_budget, .fresh_start = sessions.disk.startsEmpty(world), .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring };
++}
++
++test "one of several ranks starts with an empty NVMe tier; a single rank keeps its files" {
++    for ([_]u32{ 1, 2, 4 }) |world| try std.testing.expectEqual(world > 1, tierOptions(.{}, "/", @splat(0), world - 1, world).fresh_start);
++}
++
+ test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
+     const unset = policy(.{});
+     try std.testing.expectEqual(@as(?u32, null), unset.chats);
+@@ -191,8 +201,7 @@ pub const Sessions = struct {
+             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
+             var full: [32]u8 = undefined;
+             h.final(&full);
+-            // the staging set (TF_DSV41_SESSION_STAGING_MIB) in 8 MiB chunks: a park's or restore's host transient
+-            s.disk = try sessions.Disk.open(gpa, io, .{ .root = root, .compat = full[0..16].*, .rank = kx.rank, .world = kx.world, .budget = o.disk_budget, .fresh_start = false, .min_tokens = o.disk_min_tokens, .staging = @max(2, o.staging_mib / 8), .chunk = 8 << 20, .uring = o.uring });
++            s.disk = try sessions.Disk.open(gpa, io, tierOptions(o, root, full[0..16].*, kx.rank, kx.world));
+         }
+         errdefer if (s.disk) |dd| dd.close();
+         s.store = try Store.init(gpa, io, &kx.pool, kx.dev.store(), s.disk, policy(o));
+@@ -238,22 +247,19 @@ pub const Sessions = struct {
+         _ = try s.restoreAs(id, want, if (ids.len > 0) p else null);
+     }
+ 
+-    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, key_len, key..., spilled ids...]).
+-    fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
++    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, key_len, key..., spilled entries...]).
++    pub fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
+         const s: *Sessions = @ptrCast(@alignCast(ptr));
+         if (msg.len < 4 or msg[1] < 0 or msg[2] < 0 or msg[3] < 0) return error.BadPlan;
+         const n: usize = @intCast(msg[2]);
+         const kn: usize = @intCast(msg[3]);
+-        if (kn > msg.len or n > msg.len or msg.len != 4 + kn + n) return error.BadPlan;
++        if (kn > msg.len or n > msg.len / Spill.words or msg.len != 4 + kn + n * Spill.words) return error.BadPlan;
+         if (msg[1] > std.math.maxInt(u32)) return error.BadPlan;
+         try s.setKeyMsg(msg[4 .. 4 + kn]);
+-        var ids: std.ArrayList(u32) = .empty;
+-        defer ids.deinit(s.gpa);
+-        for (msg[4 + kn ..]) |x| {
+-            if (x < 0 or x > std.math.maxInt(u32)) return error.BadPlan;
+-            try ids.append(s.gpa, @intCast(x));
+-        }
+-        try s.applyAdmit(@intCast(msg[1]), ids.items);
++        const spills = try s.gpa.alloc(Spill, n);
++        defer s.gpa.free(spills);
++        for (spills, 0..) |*x, i| x.* = try Spill.decode(msg[4 + kn + i * Spill.words ..][0..Spill.words]);
++        try s.applyAdmit(@intCast(msg[1]), spills);
+     }
+ 
+     pub fn drain(s: *Sessions) !void {
+@@ -485,8 +491,11 @@ pub const Sessions = struct {
+     pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
+         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
+         s.stats.admits += 1;
+-        try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
+-        try s.applyAdmit(need, spills);
++        const named = try s.gpa.alloc(Spill, spills.len);
++        defer s.gpa.free(named);
++        for (spills, named) |id, *x| x.* = .{ .id = id, .want = .{ .pos = s.store.entry(id).pos, .key = s.store.entry(id).key } };
++        try s.f.sendSessAdmit(need, named, s.keys[s.cur()].items);
++        try s.applyAdmit(need, named);
+         s.ds_valid[s.cur()] = 0;
+         var r = try s.resumeHit(prompt, hit);
+         r.miss = miss;
+@@ -505,8 +514,8 @@ pub const Sessions = struct {
+         return .{ .at = h.pos };
+     }
+ 
+-    fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
+-        for (spills) |id| _ = try s.store.evict(id);
++    fn applyAdmit(s: *Sessions, need: u32, spills: []const Spill) !void {
++        for (spills) |x| try s.store.evictNamed(x.id, x.want);
+         try s.store.settleAll();
+         s.stats.spills += spills.len;
+         s.kx.slot.reserve(need);
+@@ -541,8 +550,8 @@ pub const Sessions = struct {
+     }
+ 
+     /// This rank's restore of `id`: pages and bounded state (RAM or NVMe), the position, the slot's history.
+-    fn restoreOn(s: *Sessions, id: u32, want: ?fwd.Forward.Want, ids: ?[]const u32) !void {
+-        if (want) |w| try w.check(&s.store.index, id);
++    pub fn restoreOn(s: *Sessions, named: u32, want: ?fwd.Forward.Want, ids: ?[]const u32) !void {
++        const id = if (want) |w| w.resolve(&s.store.index, named) orelse return error.NotTheEntry else named;
+         const e = s.store.entry(id);
+         const pos = e.pos;
+         if (e.ram) {
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 825f18d97..aea5884f7 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -15,6 +15,7 @@ test {
+ test {
+     _ = @import("kv_io_test.zig");
+     inline for (.{ @import("forward.zig").Forward, @import("run.zig").Runner, @import("graphs.zig").Statics, @import("graphs.zig").EngramStage, @import("cuda_kv.zig").Kv, @import("forward_prefill.zig"), @import("longpf.zig"), @import("ced.zig"), @import("sessions_gpu.zig").Sessions, @import("slots.zig").SlotSet, @import("engine_hooks.zig") }) |m| std.testing.refAllDecls(m);
++    _ = @import("session_admit_test.zig");
+     _ = @import("kv_state.zig");
+     _ = @import("ced_test.zig");
+     _ = @import("longpf_test.zig");
+diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
+index d5a30e0b8..1608bd322 100644
+--- a/zig/src/sessions/disk.zig
++++ b/zig/src/sessions/disk.zig
+@@ -134,6 +134,27 @@ pub const Stats = struct {
+     evicted: u64 = 0,
+ };
+ 
++/// Whether a start of the server deletes the files of the process before it. Several ranks: always. Each rank deletes and
++/// replaces its files alone, so where a disk refused or the server ended in between, files of equal names hold the rows
++/// of two runs, and nothing in a file tells. One rank has no other to differ from.
++pub fn startsEmpty(world: u32) bool {
++    return world > 1;
++}
++
++/// A file this rank's disk refused (full, read-only, failing): the entry is lost to the tier, the rank goes on.
++pub fn isWriteFault(err: anyerror) bool {
++    return switch (err) {
++        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.FileNotFound, error.SyncFailed, error.RenameFailed => true,
++        else => false,
++    };
++}
++
++test "a refused file is what writeFile's own system calls return; memory, device and link errors are not" {
++    const t = std.testing;
++    for ([_]anyerror{ error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.FileNotFound, error.SyncFailed, error.RenameFailed }) |e| try t.expect(isWriteFault(e));
++    for ([_]anyerror{ error.OutOfMemory, error.CudaFailed, error.PeerLost, error.LinkFailed, error.PoolExhausted, error.NotParkable, error.Busy }) |e| try t.expect(!isWriteFault(e));
++}
++
+ pub const Disk = struct {
+     gpa: std.mem.Allocator,
+     io: Io,
+diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
+index 2d43203e3..660fd7b8c 100644
+--- a/zig/src/sessions/pool.zig
++++ b/zig/src/sessions/pool.zig
+@@ -140,8 +140,9 @@ pub const Slot = struct {
+         };
+         var want: [max_world]u32 = undefined;
+         span(s.len, need, w, &want);
+-        // this slot's own unmapped quota is free to it; other slots' reservations are not
+-        for (0..w) |r| if (want[r] > p.free[r].count() -| (p.reserved[r] - before[r])) return error.PoolExhausted;
++        // inside the reservation any free page serves: an admission may have promised a page of one residue twice
++        // (Store.planSpill), and the request it admitted must not fail for it
++        for (0..w) |r| if (want[r] > p.free[r].count()) return error.PoolExhausted;
+         s.over += extra_over;
+         const lo = s.len;
+         for (lo..need) |k| {
+@@ -478,7 +479,7 @@ test "residues, holders, quotas and the device tables" {
+     try std.testing.expectEqual(@as(u32, 0), c.pages[2] % 2);
+ }
+ 
+-test "refused growth leaves overage unchanged and respects another slot's reservation" {
++test "refused growth leaves overage unchanged; a slot always gets the pages of its own reservation that are free" {
+     const gpa = std.testing.allocator;
+     var p = try Pool.init(gpa, .{ .families = &.{}, .page = 16 }, 32 * 16, 1, 0);
+     defer p.deinit();
+@@ -492,13 +493,9 @@ test "refused growth leaves overage unchanged and respects another slot's reserv
+     try std.testing.expectEqual(@as(u32, 0), admitted.len);
+     try std.testing.expectEqual(@as(u32, 0), admitted.over);
+     try std.testing.expectEqual(@as(?u32, 8), admitted.quota);
+-    // Another slot's reservation is not available to this slot even inside its own quota.
++    // Another slot's later reservation takes nothing from this one's: an admission can promise a few pages of one
++    // residue more than are free (planSpill counts a freed page for either), and the admitted request must not fail.
+     other.reserve(4);
+-    try std.testing.expectError(error.PoolExhausted, admitted.ensure(8 * 16));
+-    try std.testing.expectEqual(@as(u32, 0), admitted.len);
+-    try std.testing.expectEqual(@as(u32, 0), admitted.over);
+-    // After the other reservation is gone, the admitted slot maps its quota from the free pages.
+-    other.reserve(null);
+     try admitted.ensure(8 * 16);
+     try std.testing.expectEqual(@as(u32, 8), admitted.len);
+     try std.testing.expectEqual(@as(u32, 0), admitted.over);
+diff --git a/zig/src/sessions/ranks_test.zig b/zig/src/sessions/ranks_test.zig
+new file mode 100644
+index 000000000..597566b30
+--- /dev/null
++++ b/zig/src/sessions/ranks_test.zig
+@@ -0,0 +1,373 @@
++//! Two split ranks under the leader's session operations while one rank's disk fails: what a follower does is never
++//! fatal, every restored row is the chat's own, and both ranks keep the same conversations in RAM.
++
++const std = @import("std");
++const testing = std.testing;
++const pool_mod = @import("pool.zig");
++const store_mod = @import("store.zig");
++const Want = @import("restore.zig").Want;
++const disk_mod = @import("disk.zig");
++const rs = @import("reconcile_split.zig");
++const st = @import("store_test.zig");
++const page = st.page;
++
++/// The rules the ranks follow: this tree's own, told by what its store offers.
++const rules: enum { shipped, cleanup_only, by_identity } = if (@hasDecl(store_mod.Store, "evictNamed")) .by_identity else if (@hasDecl(store_mod.Store, "forgetDamaged")) .cleanup_only else .shipped;
++
++const Named = struct { id: u32, want: Want };
++
++const Tally = struct { steps: u32 = 0, down: u32 = 0, first_down: ?anyerror = null, first_down_step: u32 = 0, refused: u32 = 0, exhausted: u32 = 0, resumed_ram: u32 = 0, resumed_disk: u32 = 0, missed: u32 = 0, apart: u32 = 0 };
++
++const Pair = struct {
++    gpa: std.mem.Allocator,
++    r: [2]st.Rank,
++    slot: [2]*pool_mod.Slot,
++    dir: [2]std.posix.fd_t,
++    t: Tally = .{},
++
++    fn init(p: *Pair, gpa: std.mem.Allocator, root: []const u8, disk_budget: u64) !void {
++        p.* = .{ .gpa = gpa, .r = undefined, .slot = undefined, .dir = undefined };
++        for (&p.r, 0..) |*r, i| {
++            try r.init(gpa, root, 2, @intCast(i), .{ .ram_bytes = 7 * 3000, .skip_covered = false, .delta = false });
++            r.disk.opts.budget = disk_budget;
++            p.slot[i] = try r.pool.newSlot(64 * page);
++            p.dir[i] = r.disk.dir.handle;
++        }
++    }
++    fn deinit(p: *Pair) void {
++        for (&p.r, 0..) |*r, i| {
++            r.disk.dir.handle = p.dir[i];
++            r.deinit();
++        }
++    }
++    /// Both processes end and start again on the same folders, as the server does (sessions_gpu.zig `tierOptions`).
++    fn restart(p: *Pair, root: []const u8) !void {
++        p.deinit();
++        for (0..2) |i| {
++            const d = try disk_mod.Disk.open(p.gpa, testing.io, .{ .root = root, .compat = @splat(7), .rank = @intCast(i), .world = 2, .fresh_start = disk_mod.startsEmpty(2) });
++            d.close();
++        }
++        try p.init(p.gpa, root, 1 << 40);
++        var hub: rs.TestHub = .{ .world = 2 };
++        var ends: [2]rs.TestHub.Slot = .{ .{ .hub = &hub, .rank = 0 }, .{ .hub = &hub, .rank = 1 } };
++        var errs: [2]?anyerror = @splat(null);
++        const Rank = struct {
++            fn reconcile(r: *st.Rank, end: *rs.TestHub.Slot, err: *?anyerror) void {
++                _ = r.store.reconcileSplit(rs.TestHub.peer(end)) catch |e| {
++                    err.* = e;
++                };
++            }
++        };
++        const other = try std.Thread.spawn(.{}, Rank.reconcile, .{ &p.r[1], &ends[1], &errs[1] });
++        Rank.reconcile(&p.r[0], &ends[0], &errs[0]);
++        other.join();
++        for (errs) |e| if (e) |x| return x;
++    }
++    /// A rank whose disk refuses every open while `on` (its folder's handle is no folder's).
++    fn breakDisk(p: *Pair, rank: usize, on: bool) void {
++        p.r[rank].disk.dir.handle = if (on) -1 else p.dir[rank];
++    }
++
++    fn evict(r: *st.Rank, n: Named) !void {
++        if (rules == .by_identity) return r.store.evictNamed(n.id, n.want);
++        if (!r.store.index.has(n.id)) return error.IdPastTheIndex; // the product indexes past the list's end here
++        _ = try r.store.evict(n.id);
++    }
++
++    fn restore(p: *Pair, i: usize, n: Named, ids: ?[]const i32, chat: u32) !void {
++        const r = &p.r[i];
++        const id = if (rules == .by_identity) n.want.resolve(&r.store.index, n.id) orelse return error.NotTheEntry else n.id;
++        try n.want.check(&r.store.index, id);
++        const e = r.store.entry(id);
++        const pos = e.pos;
++        if (e.ram) {
++            _ = try r.store.restoreRam(id, p.slot[i]);
++        } else {
++            const j = try r.store.beginRestore(id, p.slot[i]);
++            var got = (try r.store.settle(j)) orelse return error.BadBlob;
++            got.deinit(p.gpa);
++        }
++        const out = try p.gpa.alloc(i32, pos);
++        defer p.gpa.free(out);
++        try r.store.historyOf(id, ids, out);
++        try r.check(p.slot[i], chat, pos);
++    }
++
++    fn cleanup(r: *st.Rank, n: Named) !void {
++        if (rules != .shipped) return r.store.forgetDamaged(n.id, n.want);
++        if (r.store.index.has(n.id)) {
++            if (r.store.entry(n.id).ram) try r.store.drop(n.id);
++            if (r.store.entry(n.id).live) try r.store.forget(n.id);
++        }
++    }
++
++    /// The entry the leader finds for a prompt, by its id there and its identity.
++    fn leads(p: *Pair, prompt: []const i32) !Named {
++        const h = (try p.r[0].store.find(1, prompt)) orelse return error.NoHit;
++        return .{ .id = h.id, .want = .{ .pos = h.pos, .key = p.r[0].store.entry(h.id).key } };
++    }
++
++    fn release(p: *Pair) !void {
++        for (p.slot) |s| _ = try s.releaseAll();
++    }
++
++    /// The follower's error ends its loop, and the server with it; the leader's ends the one request.
++    fn fault(p: *Pair, rank: usize, e: anyerror) !void {
++        if (rank == 0) {
++            p.t.refused += 1;
++        } else {
++            p.t.down += 1;
++            if (p.t.first_down == null) {
++                p.t.first_down = e;
++                p.t.first_down_step = p.t.steps;
++            }
++        }
++    }
++
++    fn admit(p: *Pair, n: u64, hit: ?store_mod.Hit) !bool {
++        const lead = &p.r[0].store;
++        const need = pool_mod.pagesFor(n, page) + 2;
++        const want = need - (if (hit) |h| (if (h.ram) @as(u32, @intCast(h.pos / page)) else 0) else 0);
++        var spills: std.ArrayList(u32) = .empty;
++        defer spills.deinit(p.gpa);
++        const held: []const u32 = if (hit) |h| &.{h.id} else &.{};
++        if (p.r[0].pool.available() < want and !try lead.planSpill(want, held, &spills)) return error.LaneMemory;
++        var named: std.ArrayList(Named) = .empty;
++        defer named.deinit(p.gpa);
++        for (spills.items) |id| try named.append(p.gpa, .{ .id = id, .want = .{ .pos = lead.entry(id).pos, .key = lead.entry(id).key } });
++        var ok = true;
++        for (&p.r, 0..) |*r, i| for (named.items) |x| evict(r, x) catch |e| {
++            try p.fault(i, e);
++            ok = false;
++            break;
++        };
++        for (p.slot) |s| s.reserve(need);
++        return ok;
++    }
++
++    fn turn(p: *Pair, chat: u32, ids: []const i32) !void {
++        p.t.steps += 1;
++        defer p.release() catch unreachable;
++        const lead = &p.r[0].store;
++        const found = try lead.find(1, ids);
++        const hit: ?store_mod.Hit = if (found) |h| (if (h.pos >= ids.len) null else h) else null;
++        const who: ?Named = if (hit) |h| .{ .id = h.id, .want = .{ .pos = h.pos, .key = lead.entry(h.id).key } } else null;
++        if (!try p.admit(ids.len, hit)) return;
++        var from: u32 = 0;
++        if (hit) |h| {
++            const given: ?[]const i32 = if (lead.entry(h.id).ram) null else ids[0..@intCast(h.pos)];
++            var all = true;
++            for (0..2) |i| p.restore(i, who.?, given, chat) catch |e| {
++                if (e == error.TestExpectedEqual) return e; // a restored row that is not the chat's own
++                all = false;
++            };
++            if (all) {
++                from = @intCast(h.pos / page);
++                if (h.ram) p.t.resumed_ram += 1 else p.t.resumed_disk += 1;
++            } else {
++                p.t.missed += 1;
++                for (&p.r, 0..) |*r, i| {
++                    _ = try p.slot[i].truncate(0);
++                    cleanup(r, who.?) catch |e| try p.fault(i, e);
++                }
++                for (p.slot) |s| s.reserve(null);
++                if (!try p.admit(ids.len, null)) return;
++            }
++        }
++        for (p.slot) |s| s.ensure(ids.len) catch {
++            p.t.exhausted += 1;
++            return;
++        };
++        for (&p.r, 0..) |*r, i| {
++            r.write(p.slot[i], chat, from);
++            const b = try st.HostBounded.make(p.gpa, chat, ids.len);
++            _ = r.store.save(p.slot[i], b, ids, 1, 0) catch |e| {
++                b.vtable.release(b.ptr);
++                try p.fault(i, e);
++            };
++        }
++    }
++
++    /// `rank` alone lets go of its coldest RAM entry, or of one with its file: the ranks differ from here on.
++    fn strayed(p: *Pair, rank: usize, file_too: bool) !void {
++        const s = &p.r[rank].store;
++        const id = s.oldest;
++        if (id == store_mod.none or s.ram_count < 2) return;
++        if (file_too) return s.drop(id);
++        _ = try s.evict(id);
++    }
++
++    /// Both ranks hold the same conversations in RAM, coldest first, and have the same pages free.
++    fn together(p: *Pair) bool {
++        var a = p.r[0].store.oldest;
++        var b = p.r[1].store.oldest;
++        while (a != store_mod.none and b != store_mod.none) {
++            const x = p.r[0].store.entry(a);
++            const y = p.r[1].store.entry(b);
++            if (x.pos != y.pos or !std.mem.eql(u8, &x.key, &y.key)) return false;
++            a = x.extra.newer;
++            b = y.extra.newer;
++        }
++        return a == b and p.r[0].pool.available() == p.r[1].pool.available();
++    }
++};
++
++/// `steps` turns of ten growing chats; one turn in eight meets a fault on rank `broken` (null: either).
++const Fault = enum { none, disk, strayed };
++
++fn run(seed: u64, steps: u32, kind: Fault, broken: ?usize, budget: u64) !Tally {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try st.tmpRoot(gpa, &tmp, "pair");
++    defer gpa.free(root);
++    var p: Pair = undefined;
++    try p.init(gpa, root, budget);
++    defer p.deinit();
++    var prng = std.Random.DefaultPrng.init(seed);
++    const rnd = prng.random();
++    var len: [10]usize = @splat(0);
++    for (0..steps) |_| {
++        const c = rnd.uintLessThan(usize, len.len);
++        len[c] += 1 + rnd.uintLessThan(usize, 5 * page);
++        if (len[c] > 40 * page) len[c] = 1 + rnd.uintLessThan(usize, 5 * page); // a long chat starts again
++        const ids = try st.chatIds(gpa, @intCast(c + 1), len[c]);
++        defer gpa.free(ids);
++        const bad = kind != .none and rnd.uintLessThan(u32, 8) == 0;
++        const who = broken orelse rnd.uintLessThan(usize, 2);
++        if (bad and kind == .disk) p.breakDisk(who, true);
++        defer if (bad and kind == .disk) p.breakDisk(who, false);
++        if (bad and kind == .strayed) try p.strayed(who, rnd.boolean());
++        try p.turn(@intCast(c + 1), ids);
++        if (!p.together()) p.t.apart += 1;
++        if (p.t.down > 0) break;
++    }
++    return p.t;
++}
++
++test "ranks: healthy disks, no rank ever fails and both stay together" {
++    for (0..4) |seed| {
++        const t = try run(seed, 200, .none, null, 1 << 40);
++        try testing.expectEqual(@as(?anyerror, null), t.first_down);
++        try testing.expectEqual(@as(u32, 0), t.refused + t.exhausted + t.missed + t.apart);
++        try testing.expect(t.resumed_ram > 20 and t.resumed_disk > 20);
++    }
++}
++
++fn survives(kind: Fault, broken: ?usize, budget: u64) !Tally {
++    var sum: Tally = .{};
++    for (0..6) |seed| {
++        const t = try run(seed, 200, kind, broken, budget);
++        errdefer std.debug.print("seed {d}: the follower fails with {any} at turn {d}\n", .{ seed, t.first_down, t.first_down_step });
++        try testing.expectEqual(@as(u32, 0), t.down + t.refused);
++        inline for (.{ "exhausted", "resumed_ram", "resumed_disk", "missed", "apart" }) |f| @field(sum, f) += @field(t, f);
++    }
++    try testing.expect(sum.resumed_ram > 100);
++    return sum;
++}
++
++test "ranks: a disk that fails now and then costs misses on either rank, never a rank, and both stay together" {
++    for ([_]?usize{ 0, 1 }) |rank| {
++        const t = try survives(.disk, rank, 1 << 40);
++        try testing.expectEqual(@as(u32, 0), t.exhausted + t.apart);
++        try testing.expect(t.resumed_disk > 100 and t.missed > 0);
++    }
++    const t = try survives(.disk, null, 600 << 10); // and the budget trims files, other ones on each rank
++    try testing.expectEqual(@as(u32, 0), t.exhausted + t.apart);
++}
++
++test "ranks: indexes that differ already, from whatever cause, never end a rank" {
++    // rank 1 short of entries: misses alone
++    const t = try survives(.strayed, 1, 1 << 40);
++    try testing.expect(t.apart > 0);
++    try testing.expectEqual(@as(u32, 0), t.exhausted);
++    // rank 0 short of entries: rank 1 keeps pages that no plan of rank 0's frees, so requests can fail (as without the names)
++    const u = try survives(.strayed, 0, 1 << 40);
++    try testing.expect(u.apart > 0 and u.exhausted > 0);
++}
++
++/// A prompt computed, evicted while the disk of `lost` refuses its file, computed again (other rows: a later run),
++/// evicted, and restored on both ranks: every rank's rows are the last run's.
++fn savedAgain(lost: usize) !void {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try st.tmpRoot(gpa, &tmp, "again");
++    defer gpa.free(root);
++    var p: Pair = undefined;
++    try p.init(gpa, root, 1 << 40);
++    defer p.deinit();
++    const longer = try st.chatIds(gpa, 1, 9 * page);
++    defer gpa.free(longer);
++    const ids = longer[0 .. 6 * page + 10];
++    for ([_]u32{ 1, 2 }) |of_run| {
++        for (&p.r, 0..) |*r, i| {
++            try p.slot[i].ensure(ids.len);
++            r.write(p.slot[i], of_run, 0);
++            _ = try r.store.save(p.slot[i], try st.HostBounded.make(gpa, of_run, ids.len), ids, 1, 0);
++        }
++        try p.release();
++        const n = try p.leads(longer);
++        p.breakDisk(lost, of_run == 1);
++        defer p.breakDisk(lost, false);
++        for (&p.r) |*r| try Pair.evict(r, n);
++    }
++    const n = try p.leads(longer);
++    for (0..2) |i| try p.restore(i, n, ids, 2);
++    try p.release();
++}
++
++test "ranks: a prompt saved again after rank 0 lost its file comes back from the same run on both" {
++    try savedAgain(0);
++}
++
++test "ranks: a prompt saved again after rank 1 lost its file comes back from the same run on both" {
++    try savedAgain(1);
++}
++
++/// A prompt computed and written to files on both ranks, then computed again (other rows: a later run) and evicted, with
++/// a fault on one rank; then both processes start again. A restore from here on has rows of one run, or there is none.
++const Between = enum { its_file_alone_replaced, its_disk_refuses_the_eviction, its_disk_refuses_from_a_restore_on };
++
++fn startedAgain(rank: usize, fault: Between) !void {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try st.tmpRoot(gpa, &tmp, "started");
++    defer gpa.free(root);
++    var p: Pair = undefined;
++    try p.init(gpa, root, 1 << 40);
++    defer p.deinit();
++    const longer = try st.chatIds(gpa, 1, 9 * page);
++    defer gpa.free(longer);
++    const ids = longer[0 .. 6 * page + 10];
++    for ([_]u32{ 1, 2 }) |of_run| {
++        for (&p.r, 0..) |*r, i| {
++            try p.slot[i].ensure(ids.len);
++            r.write(p.slot[i], of_run, 0);
++            _ = try r.store.save(p.slot[i], try st.HostBounded.make(gpa, of_run, ids.len), ids, 1, 0);
++        }
++        try p.release();
++        const n = try p.leads(longer);
++        if (of_run == 2 and fault == .its_disk_refuses_the_eviction) p.breakDisk(rank, true);
++        for (&p.r, 0..) |*r, i| if (of_run == 1 or fault != .its_file_alone_replaced or i == rank) try Pair.evict(r, n);
++        if (of_run == 1 and fault == .its_disk_refuses_from_a_restore_on) {
++            p.breakDisk(rank, true);
++            for (0..2) |i| p.restore(i, n, ids, 1) catch |e| if (i != rank) return e;
++            try p.release();
++            for (&p.r) |*r| try Pair.cleanup(r, n);
++        }
++    }
++    p.breakDisk(rank, false);
++    try p.restart(root);
++    const n = p.leads(longer) catch |e| return if (e == error.NoHit) {} else e;
++    for (0..2) |i| try p.restore(i, n, ids, 2);
++    try p.release();
++}
++
++test "ranks: after a start no request resumes from rows of two runs, whatever the last process left on the disks" {
++    for (std.enums.values(Between)) |fault| for (0..2) |rank| {
++        errdefer std.debug.print("rank {d}, {t}\n", .{ rank, fault });
++        try startedAgain(rank, fault);
++    };
++}
+diff --git a/zig/src/sessions/restore.zig b/zig/src/sessions/restore.zig
+index 393acd54b..53df1522c 100644
+--- a/zig/src/sessions/restore.zig
++++ b/zig/src/sessions/restore.zig
+@@ -1,4 +1,4 @@
+-//! The leader names a restored entry by logical identity before any rank mutates its slot.
++//! The leader names a restored or evicted entry by logical identity: ids are each rank's own.
+ 
+ const std = @import("std");
+ 
+@@ -20,11 +20,49 @@ pub const Want = struct {
+         return w;
+     }
+ 
++    /// This rank's own id of the entry: the leader's `id`, or where this rank's index holds it; null: not here.
++    pub fn resolve(w: Want, index: anytype, id: u32) ?u32 {
++        if (index.holds(id, w.pos, w.key)) return id;
++        const own = index.lookup(w.key) orelse return null;
++        return if (index.holds(own, w.pos, w.key)) own else null;
++    }
++
+     pub fn check(w: Want, index: anytype, id: u32) !void {
+         if (!index.holds(id, w.pos, w.key)) return error.NotTheEntry;
+     }
+ };
+ 
++/// An entry the leader evicts at an admission: its id there and its identity, on the wire [id, position, key words].
++pub const Spill = struct {
++    id: u32,
++    want: Want,
++
++    pub const words = 4;
++
++    pub fn encode(x: Spill, out: []i64) void {
++        out[0] = x.id;
++        x.want.encode(out[1..words]);
++    }
++
++    pub fn decode(in: []const i64) !Spill {
++        if (in.len != words or in[0] < 0 or in[0] > std.math.maxInt(u32)) return error.BadPlan;
++        return .{ .id = @intCast(in[0]), .want = try Want.decode(in[1..]) };
++    }
++};
++
++test "spill wire: an id and an identity round-trip; a short record and an id out of range are refused" {
++    const t = std.testing;
++    const x: Spill = .{ .id = 7, .want = .{ .pos = 185883, .key = @splat(254) } };
++    var out: [Spill.words]i64 = undefined;
++    x.encode(&out);
++    try t.expectEqual(x, try Spill.decode(&out));
++    try t.expectError(error.BadPlan, Spill.decode(out[0..3]));
++    for ([_]i64{ -1, 1 << 32 }) |bad| {
++        out[0] = bad;
++        try t.expectError(error.BadPlan, Spill.decode(&out));
++    }
++}
++
+ test "restore identity wire preserves high key bits and refuses old or negative positions" {
+     const t = std.testing;
+     const w: Want = .{ .pos = 80160, .key = @splat(255) };
+diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
+index 3306a4aa0..d6687e509 100644
+--- a/zig/src/sessions/sessions.zig
++++ b/zig/src/sessions/sessions.zig
+@@ -38,4 +38,5 @@ test {
+     _ = reconcile_split;
+     _ = @import("disk_test.zig");
+     _ = @import("store_test.zig");
++    _ = @import("ranks_test.zig");
+ }
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 7434d7410..1637ae156 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -14,6 +14,8 @@ const jobs = @import("jobs.zig");
+ const Job = jobs.Job;
+ const miss = @import("store_miss.zig");
+ 
++const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
++
+ pub const none = prefix.none;
+ 
+ /// A slot's bounded state (rings, carries, lookback, taps) as the family snapshots it: opaque to the store.
+@@ -53,6 +55,8 @@ pub const Extra = struct {
+     bounded: ?Bounded = null,
+     /// a file with this key is registered on the NVMe tier
+     file: bool = false,
++    /// RAM: that file holds an earlier run's rows (the entry was saved again since); the next park replaces it
++    stale: bool = false,
+     used: u64 = 0,
+     origin: ?pool_mod.Origin = null,
+     /// a newer entry of its chain was parked from RAM: writing this one again is redundant
+@@ -84,6 +88,8 @@ pub const Stats = struct {
+     hits_disk: u64 = 0,
+     parks: u64 = 0,
+     delta_parks: u64 = 0,
++    /// parks whose file this rank's disk refused: the entry was dropped
++    failed_parks: u64 = 0,
+     drops: u64 = 0,
+     covered_drops: u64 = 0,
+     chat_evictions: u64 = 0,
+@@ -279,8 +285,14 @@ pub const Store = struct {
+         const e = s.index.get(id);
+         if (!e.ram or e.extra.job != null) return error.NotParkable;
+         if (e.extra.file and d.get(e.key) != null) {
+-            try s.leaveRam(id);
+-            return null;
++            // An earlier run's file is replaced, so that what every rank holds of this entry is the last run's: where
++            // one rank lost its file and another kept it, a restore would mix two runs. A delta's base stays (opt-in).
++            const keep = !e.extra.stale or if (d.remove(e.key)) false else |err| if (err == error.HasDependents) true else return err;
++            if (keep) {
++                try s.leaveRam(id);
++                return null;
++            }
++            e.extra.file = false;
+         }
+         if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
+         const page = s.pool.page;
+@@ -431,9 +443,7 @@ pub const Store = struct {
+     pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
+         var gone: ?u32 = null;
+         if (want) |w| {
+-            if (s.index.has(id) and s.index.holds(id, w.pos, w.key)) gone = id else if (s.index.lookup(w.key)) |lid| {
+-                if (s.index.holds(lid, w.pos, w.key)) gone = lid;
+-            }
++            gone = w.resolve(&s.index, id);
+         } else if (s.index.has(id) and s.index.get(id).live) gone = id;
+         const tid = gone orelse return;
+         if (s.index.get(tid).ram) try s.drop(tid);
+@@ -454,13 +464,27 @@ pub const Store = struct {
+         }
+         if (s.disk) |d| if (d.accepts(e.pos)) {
+             const j = try s.beginPark(id) orelse return null;
+-            if (!s.policy.async_io) _ = try s.settle(j);
+-            return if (s.policy.async_io) j else null;
++            if (s.policy.async_io) return j;
++            _ = s.settle(j) catch |err| {
++                // this rank's file was not written: the entry leaves RAM all the same, as where the write went through
++                if (!disk_mod.isWriteFault(err)) return err;
++                s.stats.failed_parks += 1;
++                // said at the first, then ever more rarely: a full disk would otherwise only look slow
++                if (!quiet and @popCount(s.stats.failed_parks) == 1) std.log.warn("sessions: rank {d}'s disk refused the file of a conversation of {d} tokens ({t}); it leaves the cache ({d} so far)", .{ d.opts.rank, s.index.get(id).pos, err, s.stats.failed_parks });
++                try s.drop(id);
++            };
++            return null;
+         };
+         try s.drop(id);
+         return null;
+     }
+ 
++    /// Evicts the entry the leader names, by identity; one this rank does not hold in RAM is out of it already.
++    pub fn evictNamed(s: *Store, id: u32, want: @import("restore.zig").Want) !void {
++        const own = want.resolve(&s.index, id) orelse return;
++        if (s.index.get(own).ram) _ = try s.evict(own);
++    }
++
+     /// Evicts least recently used RAM entries past the bounded-state budget.
+     pub fn trimRam(s: *Store, keep: u32) !void {
+         var id = s.oldest;
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4a..ffdf587cb 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -31,6 +31,7 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
+     x.pages = pages;
+     x.bounded = bounded;
+     x.kind = kind;
++    x.stale = previous.file;
+     if (slot.origin) |o| x.origin = .{ .key = o.key, .pages = @min(o.pages, @as(u32, @intCast(ids.len / s.pool.page))) };
+     const nbytes = bounded.vtable.nbytes(bounded.ptr);
+     s.bounded_total += nbytes;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 03d408d58..fa8b3c979 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -12,7 +12,7 @@ const store_mod = @import("store.zig");
+ const Store = store_mod.Store;
+ const Bounded = store_mod.Bounded;
+ 
+-const page = 64;
++pub const page = 64;
+ const fams = [_]Family{
+     .{ .name = "comp.2", .ratio = 2, .row_bytes = 584, .split = true },
+     .{ .name = "index_k.2", .ratio = 2, .row_bytes = 132 },
+@@ -20,11 +20,11 @@ const fams = [_]Family{
+ };
+ 
+ /// Bounded state in host memory: one blob naming its chat and length.
+-const HostBounded = struct {
++pub const HostBounded = struct {
+     gpa: std.mem.Allocator,
+     bytes: []u8,
+ 
+-    fn make(gpa: std.mem.Allocator, chat: u32, pos: u64) !Bounded {
++    pub fn make(gpa: std.mem.Allocator, chat: u32, pos: u64) !Bounded {
+         const h = try gpa.create(HostBounded);
+         h.* = .{ .gpa = gpa, .bytes = try gpa.alloc(u8, 3000) };
+         for (h.bytes, 0..) |*b, i| b.* = @truncate(i +% chat *% 17 +% pos);
+@@ -49,20 +49,20 @@ const HostBounded = struct {
+ };
+ 
+ /// One rank: its pool, host pages and store, plus what each chat's slot wrote (the reference rows by logical page).
+-const Rank = struct {
++pub const Rank = struct {
+     pool: Pool,
+     host: HostPool,
+     disk: *disk_mod.Disk,
+     store: Store,
+ 
+-    fn init(r: *Rank, gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, policy: store_mod.Policy) !void {
++    pub fn init(r: *Rank, gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32, policy: store_mod.Policy) !void {
+         r.pool = try Pool.init(gpa, .{ .families = &fams, .page = page }, 96 * page, world, rank);
+         r.host = try HostPool.init(gpa, &r.pool);
+         r.disk = try disk_mod.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(7), .rank = rank, .world = world, .chunk = 64 << 10, .staging = 4, .lanes = 2, .min_tokens = 1 });
+         r.store = try Store.init(gpa, testing.io, &r.pool, r.host.store(), r.disk, policy);
+     }
+ 
+-    fn deinit(r: *Rank) void {
++    pub fn deinit(r: *Rank) void {
+         r.store.deinit();
+         r.disk.close();
+         r.host.deinit();
+@@ -70,7 +70,7 @@ const Rank = struct {
+     }
+ 
+     /// The rows a chat's slot writes at a logical page: a function of (chat, logical page, family) alone.
+-    fn write(r: *Rank, s: *const Slot, chat: u32, from_page: u32) void {
++    pub fn write(r: *Rank, s: *const Slot, chat: u32, from_page: u32) void {
+         for (s.mapped()[from_page..], from_page..) |pg, k| for (fams, 0..) |f, fi| {
+             if (f.split and !r.pool.owns(pg)) continue;
+             const v = r.host.pageOf(@intCast(fi), r.pool.familyPage(f, pg));
+@@ -79,7 +79,7 @@ const Rank = struct {
+     }
+ 
+     /// Every stored row of the slot's pages below pos equals what write() put there.
+-    fn check(r: *Rank, s: *const Slot, chat: u32, pos: u64) !void {
++    pub fn check(r: *Rank, s: *const Slot, chat: u32, pos: u64) !void {
+         const n = pool_mod.pagesFor(pos, page);
+         var want: std.ArrayList(u8) = .empty;
+         defer want.deinit(r.host.gpa);
+@@ -95,7 +95,7 @@ const Rank = struct {
+     }
+ };
+ 
+-fn chatIds(gpa: std.mem.Allocator, chat: u32, n: usize) ![]i32 {
++pub fn chatIds(gpa: std.mem.Allocator, chat: u32, n: usize) ![]i32 {
+     const v = try gpa.alloc(i32, n);
+     for (v, 0..) |*t, i| t.* = @intCast(chat * 100_000 + i);
+     return v;
+@@ -184,7 +184,7 @@ fn restart(gpa: std.mem.Allocator, root: []const u8, world: u32, rank: u32) !voi
+     try testing.expectEqual(@as(u64, 1), r.store.stats.hits_disk);
+ }
+ 
+-fn tmpRoot(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) ![:0]u8 {
++pub fn tmpRoot(gpa: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) ![:0]u8 {
+     try tmp.dir.createDirPath(testing.io, sub);
+     return tmp.dir.realPathFileAlloc(testing.io, sub, gpa);
+ }
