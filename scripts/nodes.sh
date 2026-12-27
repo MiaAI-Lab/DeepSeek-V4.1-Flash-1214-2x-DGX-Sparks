@@ -548,10 +548,10 @@ PY
 # so its definition is sent there. It touches only real folders with a 16-digit hexadecimal name that hold nothing but
 # rank folders. Prints one line per folder and the free space left.
 session_cache_trim() {
-  local dir=$1 keep=$2 want=$3 line d kib i stamp
+  local dir=$1 keep=$2 want=$3 line d kib i stamp free
   local -a names=()
   [[ -d "$dir" && -n "$want" ]] || { echo "no session folder at $dir"; return 1; }
-  free_kib() { df -Pk -- "$dir" | awk 'NR == 2 {print $4}'; }
+  free_kib() { df -Pk -- "$dir" | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print $4}'; }
   gib() { awk -v k="$1" 'BEGIN {printf "%.1f", k / 1048576}'; }
   drop() {
     kib=$(du -sk -- "$dir/$1" | cut -f1)
@@ -569,14 +569,18 @@ session_cache_trim() {
       drop "${names[i]}" || return 1
       unset "names[i]"
     done
-    while (( ${#names[@]} > 1 && $(free_kib) < want )); do
+    while (( ${#names[@]} > 1 )); do
+      free=$(free_kib)
+      [[ -n "$free" ]] || { echo "cannot read the free space, so no more folders are deleted"; break; }
+      (( free < want )) || break
       i=$(( ${#names[@]} - 1 ))
       drop "${names[i]}" || return 1
       unset "names[i]"
     done
   fi
   for d in "${names[@]}"; do echo "kept $d ($(gib "$(du -sk -- "$dir/$d" | cut -f1)") GiB)"; done
-  echo "free $(free_kib)"
+  free=$(free_kib)
+  [[ -z "$free" ]] || echo "free $free"   # unreadable: the caller keeps its own earlier reading
 }
 
 # session_cache_state <dir>: "<folders> <KiB free>", readable without root. Runs on the worker too.

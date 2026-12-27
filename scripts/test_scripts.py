@@ -1656,6 +1656,7 @@ class SessionCacheDisk(StartRestart):
         self.free(500)
         df = self.tmp / "bin" / "df"   # each folder in df_gib counts against the fake disk, as real ones do
         df.write_text(f"""#!{BASH}
+[[ ! -e "$SIM/df_broken" ]] || ! grep -q session_cache_trim "/proc/$PPID/cmdline" || exit 1
 free=$(cat "$SIM/df_gib"); per=$(cat "$SIM/df_folder_gib" 2>/dev/null || echo 0); n=0
 for d in "${{!#}}"/*/; do [[ ! -d "$d" ]] || n=$((n + 1)); done
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
@@ -1717,6 +1718,19 @@ echo "disk 1 1 $(( (free - n * per) * 1048576 )) 1% /"
         self.assertEqual(code, 0, out)
         self.assertEqual(self.folders("head"), self.IDS[1:2], out)
         self.assertEqual(out.count("free some disk or lower SESSION_DISK_GIB"), 2, out)
+
+    def test_unreadable_free_space_deletes_nothing_for_space(self):
+        # df answers the first look (short disk), then fails inside the cleanup
+        self.fill(self.IDS[:2])
+        self.free(200, 82)
+        (self.sim / "df_broken").touch()
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[:2], out)
+        self.assertEqual(out.count("cannot read the free space"), 2, out)
+        self.assertIn("only 36 GiB free", out)   # the last reading that worked, not 0
+        self.assertNotIn("syntax error", out)
 
     def test_all_keeps_everything(self):
         self.fill(self.IDS)
