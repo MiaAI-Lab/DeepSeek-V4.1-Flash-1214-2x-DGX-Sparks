@@ -36,9 +36,9 @@ detect_links() {
             path.write_text("#!/bin/sh\nexit 1\n")
             path.chmod(0o700)
 
-    def launch(self, **settings):
+    def launch(self, *, dry_run=True, **settings):
         env = dict(PATH=f"{self.root}:{os.environ['PATH']}", HOME=str(self.root),
-                   DRY_RUN="1", IMAGE="mock", PREPARE="0", VISION="0", SPARK_ATTIC="0", **settings)
+                   DRY_RUN="1" if dry_run else "0", IMAGE="mock", PREPARE="0", VISION="0", SPARK_ATTIC="0", **settings)
         return subprocess.run(["bash", "start.sh"], env=env, cwd=self.root, capture_output=True,
                               text=True, timeout=15)
 
@@ -59,6 +59,38 @@ detect_links() {
                     if rank == 0:
                         self.assertEqual(cmd[cmd.index("--context") + 1], str(context))
                         self.assertEqual(cmd[cmd.index("--parallel") + 1], str(slots))
+
+    def test_calib_file_is_opt_in_on_both_ranks(self):
+        table = "/cache/calib/baseline costs.json"
+        for path in (None, "", table):
+            with self.subTest(path=path):
+                settings = {} if path is None else {"CALIB_FILE": path}
+                result = self.launch(WORKER="test-peer", **settings)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                self.assertEqual(len(commands), 2)
+                for cmd in commands:
+                    self.assertIn("TF_DSV41_CALIB=zig", cmd)
+                    self.assertIn("TF_DSV41_CALIB_DIR=/cache/calib", cmd)
+                    files = [x for x in cmd if x.startswith("TF_DSV41_CALIB_FILE=")]
+                    self.assertEqual(files, [f"TF_DSV41_CALIB_FILE={table}"] if path else [])
+
+    def test_calib_file_checked_before_worker_setup(self):
+        cache = self.root / "runtime"
+        cache.mkdir()
+        (cache / "empty.json").touch()
+        (cache / "baseline.json").write_text("{}")
+        for path in ("baseline.json", "/cache/../baseline.json", "/cache/missing.json", "/cache/empty.json"):
+            with self.subTest(path=path):
+                result = self.launch(dry_run=False, RUNTIME_CACHE_DIR=str(cache), CALIB_FILE=path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CALIB_FILE", result.stderr)
+        # A readable file, or a mode that ignores the file, gets as far as worker setup.
+        for mode, path in (("zig", "/cache/baseline.json"), ("measure", "/cache/missing.json"),
+                           ("default", "/cache/missing.json")):
+            with self.subTest(mode=mode):
+                result = self.launch(dry_run=False, RUNTIME_CACHE_DIR=str(cache), CALIB=mode, CALIB_FILE=path)
+                self.assertIn("WORKER is not set", result.stderr)
 
     def test_bounds_before_worker_setup(self):
         for key, upper in [("CONTEXT", 1048576), ("PARALLEL", 16)]:
