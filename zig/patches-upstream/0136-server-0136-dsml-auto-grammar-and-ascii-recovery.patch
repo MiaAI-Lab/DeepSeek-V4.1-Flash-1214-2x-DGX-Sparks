@@ -1,20 +1,21 @@
-From 5592ae0868fe3ef9f9f564400aed7745d92ea041 Mon Sep 17 00:00:00 2001
-From: Nikolay Pushkarev <npushkarev@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 18:38:25 +0300
-Subject: [PATCH] server: 0136 trigger DSML auto grammar on native calls and
- recover ASCII drift (#329)
+From 93f9caeb6d1ad5195b207650828bdffabf9cfec5 Mon Sep 17 00:00:00 2001
+From: Zero <nik@mail.com>
+Date: Mon, 28 Dec 2026 00:40:48 +0300
+Subject: [PATCH] server: 0136 trigger DSML auto grammar on native calls,
+ recover ASCII drift and unclosed multi-block DSML (#329)
 
 ---
- zig/src/server/reply_text.zig                 |  3 +-
- zig/src/server/stream_dsml_test.zig           | 97 +++++++++++++++++++
- zig/src/server/tool_dsml.zig                  | 35 ++++++-
- zig/src/server/tool_grammar.zig               | 61 ++++++++++--
- zig/src/server/tool_grammar_xgrammar_test.zig | 43 ++++++++
- zig/src/server/tool_parse.zig                 | 71 ++++++++++++--
- 6 files changed, 290 insertions(+), 20 deletions(-)
+ zig/src/server/reply_text.zig                 |  64 ++++++-
+ zig/src/server/stream_dsml_test.zig           | 168 ++++++++++++++++++
+ zig/src/server/tool_dsml.zig                  |  67 ++++++-
+ zig/src/server/tool_dsml_stream_test.zig      |   4 +-
+ zig/src/server/tool_grammar.zig               |  61 +++++--
+ zig/src/server/tool_grammar_xgrammar_test.zig |  43 +++++
+ zig/src/server/tool_parse.zig                 | 123 ++++++++++++-
+ 7 files changed, 496 insertions(+), 34 deletions(-)
 
 diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
-index b1d4e57f..cb65bee3 100644
+index b1d4e57f..1d28b915 100644
 --- a/zig/src/server/reply_text.zig
 +++ b/zig/src/server/reply_text.zig
 @@ -24,9 +24,10 @@ pub const calls = [_][2][]const u8{
@@ -29,11 +30,79 @@ index b1d4e57f..cb65bee3 100644
  
  /// The call openers a stream watches for, with their payload leads.
  pub const Openers = struct { calls: []const [2][]const u8, leads: []const []const []const u8 };
+@@ -280,12 +281,61 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
+             },
+         }
+         try out.appendSlice(a, text[pos..start.?]);
+-        const end_pos = if (@import("tool_dsml.zig").openedBy(text[start.?..])) |sp|
+-            @import("tool_dsml.zig").blockEnd(text, .{ .at = start.?, .spelling = sp })
+-        else if (findTag(text, after, o.calls[which][1])) |e|
+-            e + o.calls[which][1].len
+-        else
+-            null;
++        const dsml_mod = @import("tool_dsml.zig");
++        var end_pos: ?usize = null;
++        var resync_at: ?usize = null;
++        if (dsml_mod.openedBy(text[start.?..])) |sp| {
++            switch (dsml_mod.scanBounds(text, .{ .at = start.?, .spelling = sp })) {
++                .closed => |end| end_pos = end,
++                .incomplete => {
++                    if (finished) {
++                        if (dsml_mod.lastClose(text)) |lc| {
++                            var probe = code;
++                            var scan_at = after;
++                            while (scan_at < lc) {
++                                const op = dsml_mod.findOpen(text, scan_at) orelse break;
++                                if (op.at >= lc) break;
++                                if (probe.check(text, op.at, true) == .skip) {
++                                    scan_at = probe.skip_end;
++                                    continue;
++                                }
++                                resync_at = op.at;
++                                break;
++                            }
++                        }
++                    }
++                },
++                .malformed => |maybe_end| {
++                    const lc = dsml_mod.lastClose(text) orelse 0;
++                    const limit = @min(maybe_end orelse text.len, lc);
++                    if (finished and after < limit) {
++                        var probe = code;
++                        var scan_at = after;
++                        while (scan_at < limit) {
++                            const op = dsml_mod.findOpen(text, scan_at) orelse break;
++                            if (op.at >= limit) break;
++                            if (probe.check(text, op.at, true) == .skip) {
++                                scan_at = probe.skip_end;
++                                continue;
++                            }
++                            resync_at = op.at;
++                            break;
++                        }
++                    }
++                    if (resync_at == null) end_pos = maybe_end;
++                },
++            }
++        } else if (findTag(text, after, o.calls[which][1])) |e| {
++            end_pos = e + o.calls[which][1].len;
++        }
++        if (resync_at) |next_open| {
++            if (defer_closed) return out.items;
++            try out.appendSlice(a, text[start.?..next_open]);
++            pos = next_open;
++            search = pos;
++            code.jumpTo(pos);
++            continue;
++        }
+         const next_pos = end_pos orelse {
+             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
+             if (finished) try out.appendSlice(a, text[start.?..]);
 diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
-index 2e5b5999..787eabcb 100644
+index 2e5b5999..f14a7f1b 100644
 --- a/zig/src/server/stream_dsml_test.zig
 +++ b/zig/src/server/stream_dsml_test.zig
-@@ -618,3 +618,100 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
+@@ -618,3 +618,171 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
      try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
      try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
  }
@@ -133,9 +202,80 @@ index 2e5b5999..787eabcb 100644
 +    try std.testing.expectEqual(@as(usize, 1), st_tc.calls);
 +    try std.testing.expectEqualStrings("{\"command\":\"uname\"}", w_tc.arguments[0..w_tc.arguments_len]);
 +    try std.testing.expectEqualStrings("{\"command\":\"uname\"}", st_tc.arguments[0..st_tc.arguments_len]);
++
++    // 6. Unclosed/interrupted first DSML block (e.g. stray <｜User｜> mid-parameter, no closer)
++    // followed immediately by a complete valid second DSML block recovers the second call (#329).
++    const two_tools_json =
++        "[{\"type\":\"function\",\"function\":{\"name\":\"issue_comment\",\"parameters\":{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"string\"}}}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"task_record\",\"parameters\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}}}}}]";
++    const two_tools = (try json.parse(a, two_tools_json)).ok.array;
++    const two_req = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"tools\":" ++ two_tools_json;
++    const interrupted_then_valid =
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"issue_comment\">\n" ++
++        "<｜DSML｜ parameter name=\"body\" string=\"true\">Draft update<｜User｜>\n" ++
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"task_record\">\n" ++
++        "<｜DSML｜ parameter name=\"status\" string=\"true\">done</｜DSML｜ parameter>\n" ++
++        "</｜DSML｜ invoke>\n" ++
++        "</｜DSML｜ calls>";
++    const p6 = try tool_parse.parse(a, interrupted_then_valid, two_tools, null);
++    try std.testing.expect(p6.calls != null);
++    try std.testing.expectEqual(@as(usize, 1), p6.calls.?.len);
++    try std.testing.expectEqualStrings("task_record", p6.calls.?[0].get("function").?.strField("name").?);
++    try std.testing.expectEqualStrings("{\"status\":\"done\"}", p6.calls.?[0].get("function").?.strField("arguments").?);
++    try std.testing.expect(std.mem.indexOf(u8, p6.content, "issue_comment") != null);
++    try std.testing.expect(std.mem.indexOf(u8, p6.content, "task_record") == null);
++    // Whole HTTP reply recovers task_record cleanly instead of leaking both blocks as content
++    var b6: CallEngine = .{ .tokens = try TestText.encode(undefined, a, interrupted_then_valid, false), .batched = false };
++    const w6 = try sendWith(b6.engine(), .chat, two_req ++ ",\"stream\":false}", .{});
++    try std.testing.expectEqual(@as(?u16, 200), w6.status);
++    try std.testing.expectEqual(@as(usize, 1), w6.calls);
++    try std.testing.expectEqualStrings("{\"status\":\"done\"}", w6.arguments[0..w6.arguments_len]);
++    try std.testing.expectEqualStrings("tool_calls", @tagName(w6.finish.?));
++    try std.testing.expect(std.mem.indexOf(u8, w6.content(), "task_record") == null);
++    // hideToolCalls(finished=true) hides valid block 2 while keeping broken block 1 as prose
++    const hidden6 = try @import("reply_text.zig").hideToolCalls(a, interrupted_then_valid, true);
++    try std.testing.expect(std.mem.indexOf(u8, hidden6, "issue_comment") != null);
++    try std.testing.expect(std.mem.indexOf(u8, hidden6, "task_record") == null);
++
++    // 7. Malformed first DSML block (broken invoke header) followed by valid second block recovers on whole & stream
++    const malformed_then_valid =
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"issue_comment\"\n" ++
++        "broken<｜User｜>\n" ++
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"task_record\">\n" ++
++        "<｜DSML｜ parameter name=\"status\" string=\"true\">ok</｜DSML｜ parameter>\n" ++
++        "</｜DSML｜ invoke>\n" ++
++        "</｜DSML｜ calls>";
++    var b7: CallEngine = .{ .tokens = try TestText.encode(undefined, a, malformed_then_valid, false), .batched = false };
++    const w7 = try sendWith(b7.engine(), .chat, two_req ++ ",\"stream\":false}", .{});
++    const st7 = try sendWith(b7.engine(), .chat, two_req ++ ",\"stream\":true}", .{});
++    try std.testing.expectEqual(@as(usize, 1), w7.calls);
++    try std.testing.expectEqual(@as(usize, 1), st7.calls);
++    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", w7.arguments[0..w7.arguments_len]);
++    try std.testing.expectEqualStrings("{\"status\":\"ok\"}", st7.arguments[0..st7.arguments_len]);
++    try std.testing.expectEqualStrings("tool_calls", @tagName(w7.finish.?));
++    try std.testing.expectEqualStrings("tool_calls", @tagName(st7.finish.?));
++
++    // 8. Unclosed first block followed by valid block inside a markdown code fence must NOT execute fenced example
++    const unclosed_then_fenced =
++        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"issue_comment\">\n<｜DSML｜ parameter name=\"body\" string=\"true\">cut\n" ++
++        "```\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"task_record\">\n<｜DSML｜ parameter name=\"status\" string=\"true\">nope</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n```";
++    const p8 = try tool_parse.parse(a, unclosed_then_fenced, two_tools, null);
++    try std.testing.expect(p8.calls == null);
++
++    // 9. Unclosed first block followed by UNOFFERED valid second block still rejects unoffered tool
++    const unclosed_then_unoffered =
++        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"issue_comment\">\n<｜DSML｜ parameter name=\"body\" string=\"true\">cut<｜User｜>\n" ++
++        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"rm_rf\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">/</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++    const p9 = try tool_parse.parse(a, unclosed_then_unoffered, two_tools, null);
++    try std.testing.expect(p9.calls == null);
++    try std.testing.expectEqual(@as(usize, 1), p9.kept_unoffered);
 +}
 diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
-index 951c48cb..42c3ca00 100644
+index 951c48cb..8abd53fc 100644
 --- a/zig/src/server/tool_dsml.zig
 +++ b/zig/src/server/tool_dsml.zig
 @@ -34,8 +34,33 @@ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
@@ -187,6 +327,64 @@ index 951c48cb..42c3ca00 100644
  
  pub const Opener = struct { at: usize, spelling: *const Spelling };
  
+@@ -359,13 +388,39 @@ fn scanBlock(text: []const u8, after_open: usize, sp: *const Spelling) ScanResul
+     }
+ }
+ 
+-/// Where the block ``o`` opens ends, past its own spelling's closer; null while it is not closed.
+-pub fn blockEnd(text: []const u8, o: Opener) ?usize {
++pub const BlockEnd = union(enum) {
++    closed: usize,
++    incomplete,
++    malformed: ?usize,
++};
++
++/// Structural bounds of the block ``o`` opens: cleanly closed, incomplete at EOF, or malformed with optional fallback closer.
++pub fn scanBounds(text: []const u8, o: Opener) BlockEnd {
+     const after = o.at + o.spelling.open.len;
+     return switch (scanBlock(text, after, o.spelling)) {
++        .closed => |end| .{ .closed = end },
++        .incomplete => .incomplete,
++        .malformed => .{ .malformed = if (find(text, o.spelling.close, after)) |c| c + o.spelling.close.len else null },
++    };
++}
++
++/// Rightmost DSML closing tag start across all spellings, or null when none appears in ``text``.
++pub fn lastClose(text: []const u8) ?usize {
++    var best: ?usize = null;
++    for (&spellings) |*sp| {
++        if (std.mem.lastIndexOf(u8, text, sp.close)) |at| {
++            if (best == null or at > best.?) best = at;
++        }
++    }
++    return best;
++}
++
++/// Where the block ``o`` opens ends, past its own spelling's closer; null while it is not closed.
++pub fn blockEnd(text: []const u8, o: Opener) ?usize {
++    return switch (scanBounds(text, o)) {
+         .closed => |end| end,
+         .incomplete => null,
+-        .malformed => (find(text, o.spelling.close, after) orelse return null) + o.spelling.close.len,
++        .malformed => |end| end,
+     };
+ }
+ 
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index 4fdca256..16557d80 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -228,8 +228,8 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
+         &.{ first, "x", sp.param_open, "n", q, "b", sp.param_close, sp.invoke_close, sp.close }, // text between parameters
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", sp.invoke_close, "b", sp.param_close, sp.invoke_close, sp.close },
+-        if (sp == &spellings[2])
+-            // function_calls accepts either all-spaced or all-unspaced parameters, never mixed in one block
++        if (sp.alt_param_open != null)
++            // spellings with alt_param_open accept either all-spaced or all-unspaced parameters, never mixed in one block
+             &.{ first, other.param_open, "n", q, "b", other.param_close, sp.invoke_close, sp.close }
+         else
+             &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
 diff --git a/zig/src/server/tool_grammar.zig b/zig/src/server/tool_grammar.zig
 index 9e496027..8a4cbd4d 100644
 --- a/zig/src/server/tool_grammar.zig
@@ -323,10 +521,83 @@ index e86389ac..697f522a 100644
      _ = @import("structural_tag_xgrammar_test.zig");
  }
 diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
-index fbc1fdb1..cd64c697 100644
+index fbc1fdb1..c25f73a2 100644
 --- a/zig/src/server/tool_parse.zig
 +++ b/zig/src/server/tool_parse.zig
-@@ -150,8 +150,9 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+@@ -56,6 +56,23 @@ fn allSpace(s: []const u8) bool {
+     return strip(s).len == 0;
+ }
+ 
++/// Next DSML block opener outside code spans in ``text[from..limit)``; preserves caller's ``code`` scanner state.
++fn nextDsmlOpen(text: []const u8, from: usize, limit: usize, code: *const reply_code.Scanner) ?usize {
++    if (from >= limit) return null;
++    var probe = code.*;
++    var at = from;
++    while (at < limit) {
++        const op = tool_dsml.findOpen(text, at) orelse return null;
++        if (op.at >= limit) return null;
++        if (probe.check(text, op.at, true) == .skip) {
++            at = probe.skip_end;
++            continue;
++        }
++        return op.at;
++    }
++    return null;
++}
++
+ /// (start, end, payload) of each tool-call block in order; a block inside an earlier one is part of it.
+ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+     var kept: std.ArrayList(Envelope) = .empty;
+@@ -64,6 +81,7 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+     var closers: tool_closers.Closers = .{ .text = text };
+     var no_tc = false;
+     var no_gemma = false;
++    var dsml_last_close: ?(?usize) = null;
+     while (@import("tool_scan_work.zig").scalar(text, pos, '<')) |s| {
+         if (code.check(text, s, true) == .skip) {
+             pos = code.skip_end;
+@@ -71,9 +89,37 @@ pub fn envelopes(a: Allocator, text: []const u8) Allocator.Error![]Envelope {
+         }
+         const env: ?Envelope = blk: {
+             if (tool_dsml.openedBy(text[s..])) |sp| {
+-                const e = tool_dsml.blockEnd(text, .{ .at = s, .spelling = sp });
+-                const end = e orelse text.len;
+-                break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = e != null };
++                const after = s + sp.open.len;
++                switch (tool_dsml.scanBounds(text, .{ .at = s, .spelling = sp })) {
++                    .closed => |end| break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = true },
++                    .incomplete => {
++                        const last_close = dsml_last_close orelse blk_lc: {
++                            const lc = tool_dsml.lastClose(text);
++                            dsml_last_close = lc;
++                            break :blk_lc lc;
++                        };
++                        const end = if (last_close) |lc|
++                            (nextDsmlOpen(text, after, lc, &code) orelse text.len)
++                        else
++                            text.len;
++                        break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = false };
++                    },
++                    .malformed => |maybe_end| {
++                        const last_close = dsml_last_close orelse blk_lc: {
++                            const lc = tool_dsml.lastClose(text);
++                            dsml_last_close = lc;
++                            break :blk_lc lc;
++                        };
++                        const limit = @min(maybe_end orelse text.len, last_close orelse 0);
++                        if (after < limit) {
++                            if (nextDsmlOpen(text, after, limit, &code)) |n| {
++                                break :blk .{ .start = s, .end = n, .payload = text[s..n], .complete = false };
++                            }
++                        }
++                        const end = maybe_end orelse text.len;
++                        break :blk .{ .start = s, .end = end, .payload = text[s..end], .complete = maybe_end != null };
++                    },
++                }
+             }
+             if (!no_tc and std.ascii.startsWithIgnoreCase(text[s..], "<tool_call>")) {
+                 if (tool_json_close.find(text, s + 11)) |e| {
+@@ -150,8 +196,9 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
              continue;
          }
          if (max_calls) |m| if (calls.items.len >= m) continue;
@@ -337,7 +608,7 @@ index fbc1fdb1..cd64c697 100644
                  break :blk tool_dsml.calls(a, b.inner, b.spelling) catch |e| switch (e) {
                      error.OutOfMemory => return error.OutOfMemory,
                      error.Invalid => null,
-@@ -168,8 +169,12 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+@@ -168,8 +215,12 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
              }
              break :blk null;
          };
@@ -351,7 +622,7 @@ index fbc1fdb1..cd64c697 100644
              if (list.len == 0) break :blk .malformed;
              var unoffered = false;
              var malformed_custom = false;
-@@ -188,7 +193,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+@@ -188,7 +239,7 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
              if (reject == .unoffered) kept_unoffered += 1 else kept_malformed += 1;
              continue;
          }
@@ -360,7 +631,7 @@ index fbc1fdb1..cd64c697 100644
              if (max_calls != null and calls.items.len >= max_calls.?) continue;
              if (!tool_params.finiteDecoded(c.arguments)) {
                  try residue.appendSlice(a, text[env.start..env.end]);
-@@ -217,9 +222,63 @@ pub const Suppressed = struct {
+@@ -217,9 +268,63 @@ pub const Suppressed = struct {
  };
  
  fn hasDsmlInvoke(text: []const u8) bool {
