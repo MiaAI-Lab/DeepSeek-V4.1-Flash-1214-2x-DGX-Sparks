@@ -9,7 +9,7 @@
 using namespace dsv41_pfglue;
 
 static void exercise(int rows, int n, int count, bool split, bool timing) {
-    const int ns = n / 512;
+    const int ns = split ? n / 512 : 1;
     const bool direct = split && ns >= 2 && ns <= 8;
     const int stride = split ? 2 * n : n + 7;
     std::vector<long long> input(rows * stride, LLONG_MAX); // poison unused keys
