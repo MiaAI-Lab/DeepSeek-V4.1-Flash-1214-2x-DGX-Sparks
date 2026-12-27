@@ -6,8 +6,8 @@
     swap.py check ASSETS_DIR   compare and time only, change nothing
 
 Runs inside the engine image (nvcc, libcuda); stdlib only. scripts/generate_assets.sh calls it with STREAM_SEARCH=1 / 0.
-A kernel is replaced only if its record in aot/aot.json has exactly the shape stream_search.cu was written for; every other one, and
-every one that gives a single different list, stays as Triton compiled it. The originals are kept in ASSETS_DIR/triton-originals."""
+Only matching shapes in aot/aot.json are eligible. All comparisons must pass before the first replacement.
+A failed installation can be rolled back with off. The originals are kept in ASSETS_DIR/triton-originals."""
 import ctypes, hashlib, json, os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -200,17 +200,30 @@ def main(argv, compile_cubins=compile_cubins, compare=compare):
     keep = lambda h: os.path.join(kept, h + ".cubin")
     state_file = os.path.join(assets, "stream-search.json")
     state = json.loads(read(state_file)) if os.path.exists(state_file) else {"source": "", "files": {}}
-    ours = lambda h: state["files"].get(h) == sha(path(h)) and os.path.exists(keep(h))
-    found = targets(assets)
+
+    def ours(h):
+        installed = state["files"].get(h) == sha(path(h))
+        if installed and not os.path.isfile(keep(h)):
+            raise RuntimeError("Missing Triton backup for " + h)
+        if installed and h in state.get("originals", {}) and sha(keep(h)) != state["originals"][h]:
+            raise RuntimeError("Invalid Triton backup for " + h)
+        return installed
+
+    found = targets(assets) if mode != "off" else []
+    for h in set(state["files"]).union(h for h, _ in found):
+        if h in ("", ".", "..") or os.path.basename(h) != h:
+            raise ValueError("Invalid AOT cubin identifier")
+    # AOT re-enumeration may have dropped old entries. Restore only tracked
+    # files still matching our digest. Never overwrite newly compiled Triton.
+    back = [h for h in state["files"] if os.path.isfile(path(h)) and ours(h)]
     if mode == "off":
-        back = [h for h, _ in found if ours(h)]
         for h in back:
             put(read(keep(h)), path(h))
         if os.path.exists(state_file):
             os.remove(state_file)
         print("stream search: Triton kernels in use (%d put back)" % len(back))
         return 0
-    if mode == "on" and found and state["source"] == sha(SOURCE) and all(ours(h) for h, _ in found):
+    if mode == "on" and found and state["source"] == sha(SOURCE) and set(back) == {h for h, _ in found}:
         print("stream search: already in place (%d kernels)" % len(found))
         return 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -218,22 +231,28 @@ def main(argv, compile_cubins=compile_cubins, compare=compare):
         original = {h: keep(h) if ours(h) else path(h) for h, _ in found}
         pairs = {(v, sha(original[h])): (original[h], new[v]) for h, v in found}
         same = compare(pairs)
+        if not pairs or set(same) != set(pairs) or not all(same.values()):
+            print("Missing or mismatched stream search kernels. No replacements made.", file=sys.stderr)
+            return 1
         if mode == "check":
-            return 0 if pairs and all(same.values()) else 1
+            return 0
+        # Keep an interrupted install reversible. Validate all comparisons and
+        # backups, then publish the restore manifest before the first write.
         os.makedirs(kept, exist_ok=True)
-        files = {}
+        files, originals = {}, {}
         for h, v in found:
-            good, was_ours = same[(v, sha(original[h]))], ours(h)
-            if good:
-                if not was_ours:
-                    put(read(path(h)), keep(h))
-                put(read(new[v]), path(h))
-                files[h] = sha(path(h))
-            elif was_ours:
-                put(read(keep(h)), path(h))
-        put(json.dumps({"source": sha(SOURCE), "files": files}, indent=1).encode() + b"\n", state_file)
-    print("stream search: %d of %d kernels swapped%s" % (len(files), len(found), "" if len(files) == len(found) and found else
-                                                         "; the others stay as Triton compiled them"))
+            if original[h] != keep(h):
+                put(read(original[h]), keep(h))
+            originals[h] = sha(keep(h))
+            files[h] = sha(new[v])
+        manifest = {"source": sha(SOURCE), "files": files, "originals": originals}
+        # Revert an older candidate before replacing its manifest.
+        for h in back:
+            put(read(keep(h)), path(h))
+        put(json.dumps(manifest, indent=1).encode() + b"\n", state_file)
+        for h, v in found:
+            put(read(new[v]), path(h))
+    print("Installed %d verified stream search kernels" % len(files))
     return 0
 
 

@@ -116,7 +116,7 @@ stream_search() {
 }
 if [[ "$STREAM_SEARCH" == 1 ]]; then
   log "Comparing the faster context search with the Triton kernel on this GPU (STREAM_SEARCH=1)"
-  stream_search on || warn "the faster context search was not installed; the Triton kernel stays in use"
+  stream_search on || die "stream search verification or installation failed. Run prepare with STREAM_SEARCH=0 to restore Triton."
 elif [[ -e "$ASSETS_DIR/stream-search.json" ]]; then
   stream_search off || die "could not put the Triton context search back"
 fi
