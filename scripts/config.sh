@@ -106,6 +106,7 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
+LOOP_GUARD_STOP="${LOOP_GUARD_STOP:-0}"   # 1: tensorfold --loop-guard-stop finishes where a loop fires instead of forcing </think> and answering (#330)
 # Optional default sampling flags forwarded to `tensorfold-dsv41 serve` (unset: engine defaults)
 TEMPERATURE="${TEMPERATURE:-}"
 TOP_P="${TOP_P:-}"

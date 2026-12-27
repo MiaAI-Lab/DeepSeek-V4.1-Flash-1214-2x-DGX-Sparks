@@ -1643,5 +1643,36 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
 
+class LoopGuardKnobs(StartRestart):
+    def test_default_omits_loop_guard_flags(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--loop-guard", out)
+
+    def test_loop_guard_and_stop_forward(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--loop-guard", out)
+        self.assertNotIn("--loop-guard-stop", out)
+
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1", "LOOP_GUARD_STOP": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--loop-guard --loop-guard-stop", out)
+
+    def test_loop_guard_stop_requires_loop_guard_and_validates(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "0", "LOOP_GUARD_STOP": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("LOOP_GUARD_STOP=1 requires LOOP_GUARD=1", out)
+
+        for bad in ("2", "yes"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("LOOP_GUARD must be 0 or 1", out)
+
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1", "LOOP_GUARD_STOP": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("LOOP_GUARD_STOP must be 0 or 1", out)
+
+
 if __name__ == "__main__":
     unittest.main()
