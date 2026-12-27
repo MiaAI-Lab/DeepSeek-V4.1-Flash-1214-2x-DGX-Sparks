@@ -1,0 +1,269 @@
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4182666e8..0e60e03fe 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+index 0c6597a3a..3e45b110d 100644
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -1,5 +1,8 @@
+ //! cuBLASLt BF16 Tensor Core GEMM for TF_DSV41_FLOAT_LINEAR `.plain` projections.
+ //! Replaces the 1-element-per-CTA FP64 Triton `_plain` kernel with FP32-accumulating BF16 GEMM.
++//! Opt-in `TF_DSV41_PLAIN_BF16_SHARED_PLAN=1` (#160): reuses a single non-split-K 2-row heuristic
++//! cuBLASLt algorithm across decode widths m <= 16 (validated per shape with cublasLtMatmulAlgoCheck)
++//! so M=1 solo undrafted, drafted, and multi-stream decode execute the same reduction order.
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -7,7 +10,10 @@ const lt_mod = cuda.cublaslt;
+ 
+ pub const PlainBlas = struct {
+     const capacity = 256;
++    const shared_capacity = 64;
+     const max_streams = 4;
++    pub const shared_max_rows: u64 = 16;
++    pub const shared_probe_rows: u64 = 2;
+     pub const workspace_bytes: usize = 8 * 1024 * 1024;
+ 
+     const Key = struct {
+@@ -19,6 +25,20 @@ pub const PlainBlas = struct {
+         out_dt: lt_mod.DataType,
+     };
+ 
++    const SharedKey = struct {
++        n: u64,
++        k: u64,
++        x_rs: u64,
++        y_rs: u64,
++        out_dt: lt_mod.DataType,
++    };
++
++    const SharedEntry = struct {
++        key: SharedKey,
++        algo: ?lt_mod.Algo,
++        warned: bool = false,
++    };
++
+     const Entry = struct {
+         key: Key,
+         gemm: lt_mod.Gemm,
+@@ -32,11 +52,23 @@ pub const PlainBlas = struct {
+     ws: [max_streams]cuda.DeviceBuffer,
+     streams: [max_streams]cuda.abi.Stream = @splat(null),
+     n_streams: usize = 0,
++    shared_plan: bool = false,
++    shared_algos: [shared_capacity]SharedEntry = undefined,
++    shared_len: usize = 0,
+     entries: [capacity]Entry = undefined,
+     len: usize = 0,
+     next_evict: usize = 0,
+ 
++    pub fn sharedPlanEnabled() !bool {
++        return @import("sys").environment.read(bool, "TF_DSV41_PLAIN_BF16_SHARED_PLAN", false);
++    }
++
+     pub fn init(d: *const cuda.Driver) !*PlainBlas {
++        const shared = try sharedPlanEnabled();
++        return initWithMode(d, shared);
++    }
++
++    pub fn initWithMode(d: *const cuda.Driver, shared_plan: bool) !*PlainBlas {
+         const pb = try std.heap.page_allocator.create(PlainBlas);
+         errdefer std.heap.page_allocator.destroy(pb);
+         pb.lt = try lt_mod.Library.open();
+@@ -51,6 +83,8 @@ pub const PlainBlas = struct {
+         }
+         pb.streams = @splat(null);
+         pb.n_streams = 0;
++        pb.shared_plan = shared_plan;
++        pb.shared_len = 0;
+         pb.len = 0;
+         pb.next_evict = 0;
+         // Tiny warmup on scratch inside ws[0] so cuBLASLt initializes its context before any graph capture.
+@@ -73,6 +107,9 @@ pub const PlainBlas = struct {
+             d.synchronize() catch {};
+         } else |_| {}
+         std.log.scoped(.dsv41).info("plain_blas: cuBLASLt BF16 Tensor Core GEMM enabled ({d}x{d} MiB per-stream workspaces)", .{ max_streams, workspace_bytes >> 20 });
++        if (pb.shared_plan) {
++            std.log.scoped(.dsv41).info("plain_blas: shared cuBLASLt decode plan enabled for m<={d} (TF_DSV41_PLAIN_BF16_SHARED_PLAN=1)", .{shared_max_rows});
++        }
+         return pb;
+     }
+ 
+@@ -106,6 +143,118 @@ pub const PlainBlas = struct {
+         return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
+     }
+ 
++    /// Select a single non-split-K cuBLASLt algorithm using the 2-row probe shape (no hardcoded algo ID).
++    fn selectSharedAlgo(pb: *PlainBlas, sk: SharedKey, ws_limit: usize) ?lt_mod.Algo {
++        var probe = lt_mod.Gemm.init(&pb.lt, pb.handle, .{
++            .ta = .t,
++            .tb = .n,
++            .m = sk.n,
++            .n = shared_probe_rows,
++            .k = sk.k,
++            .a = .bf16,
++            .b = .bf16,
++            .c = sk.out_dt,
++            .lda = sk.k,
++            .ldb = sk.x_rs,
++            .ldc = sk.y_rs,
++        }, ws_limit) catch return null;
++        defer probe.deinit();
++
++        var algo = probe.algo;
++        const api = pb.lt.api;
++        const splitk_one: i32 = 1;
++        const red_none: u32 = 0;
++        if (api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_mod.algo_config_splitk, &splitk_one, @sizeOf(i32)) != 0) return null;
++        if (api.cublasLtMatmulAlgoConfigSetAttribute(&algo, lt_mod.algo_config_reduction, &red_none, @sizeOf(u32)) != 0) return null;
++        return algo;
++    }
++
++    /// Build a cuBLASLt Gemm pinned to `algo`, verifying compatibility and workspace via cublasLtMatmulAlgoCheck.
++    fn initGemmWithAlgo(pb: *PlainBlas, s: lt_mod.Spec, algo: lt_mod.Algo, ws_limit: usize) !lt_mod.Gemm {
++        if (s.m == 0 or s.n == 0 or s.k == 0 or s.batch == 0) return error.Invalid;
++        if (s.lda < s.k or s.ldb < s.k or s.ldc < s.m) return error.Invalid;
++        const api = pb.lt.api;
++        var g: lt_mod.Gemm = undefined;
++        g.lt = &pb.lt;
++        g.handle = pb.handle;
++        try pb.lt.check(api.cublasLtMatmulDescCreate(&g.desc, lt_mod.compute_32f, .f32), "cublasLtMatmulDescCreate");
++        errdefer _ = api.cublasLtMatmulDescDestroy(g.desc);
++        const ta: c_int = @backingInt(s.ta);
++        const tb: c_int = @backingInt(s.tb);
++        try pb.lt.check(api.cublasLtMatmulDescSetAttribute(g.desc, lt_mod.desc_transa, &ta, @sizeOf(c_int)), "set transa");
++        try pb.lt.check(api.cublasLtMatmulDescSetAttribute(g.desc, lt_mod.desc_transb, &tb, @sizeOf(c_int)), "set transb");
++        try pb.lt.check(api.cublasLtMatrixLayoutCreate(&g.a, s.a, s.k, s.m, @intCast(s.lda)), "layout a");
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.a);
++        try pb.lt.check(api.cublasLtMatrixLayoutCreate(&g.b, s.b, s.k, s.n, @intCast(s.ldb)), "layout b");
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.b);
++        try pb.lt.check(api.cublasLtMatrixLayoutCreate(&g.c, s.c, s.m, s.n, @intCast(s.ldc)), "layout c");
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.c);
++
++        var checked: lt_mod.Heuristic = undefined;
++        if (api.cublasLtMatmulAlgoCheck(pb.handle, g.desc, g.a, g.b, g.c, g.c, &algo, &checked) != 0 or
++            checked.state != 0 or checked.workspace_size > ws_limit)
++        {
++            return error.NoAlgorithm;
++        }
++        g.algo = algo;
++        g.workspace_need = checked.workspace_size;
++        return g;
++    }
++
++    fn sharedAlgoFor(pb: *PlainBlas, sk: SharedKey, ws_limit: usize) *SharedEntry {
++        for (pb.shared_algos[0..pb.shared_len]) |*se| {
++            if (std.meta.eql(se.key, sk)) return se;
++        }
++        const algo = pb.selectSharedAlgo(sk, ws_limit);
++        if (pb.shared_len < shared_capacity) {
++            const idx = pb.shared_len;
++            pb.shared_len += 1;
++            pb.shared_algos[idx] = .{ .key = sk, .algo = algo };
++            return &pb.shared_algos[idx];
++        }
++        pb.shared_algos[0] = .{ .key = sk, .algo = algo };
++        return &pb.shared_algos[0];
++    }
++
++    fn planGemm(pb: *PlainBlas, key: Key, ws_limit: usize) !lt_mod.Gemm {
++        const spec: lt_mod.Spec = .{
++            .ta = .t,
++            .tb = .n,
++            .m = key.n,
++            .n = key.m,
++            .k = key.k,
++            .a = .bf16,
++            .b = .bf16,
++            .c = key.out_dt,
++            .lda = key.k,
++            .ldb = key.x_rs,
++            .ldc = key.y_rs,
++        };
++        if (pb.shared_plan and key.out_dt == .bf16 and key.m <= shared_max_rows) {
++            const sk: SharedKey = .{
++                .n = key.n,
++                .k = key.k,
++                .x_rs = key.x_rs,
++                .y_rs = key.y_rs,
++                .out_dt = key.out_dt,
++            };
++            const se = pb.sharedAlgoFor(sk, ws_limit);
++            if (se.algo) |algo| {
++                if (pb.initGemmWithAlgo(spec, algo, ws_limit)) |gemm| {
++                    return gemm;
++                } else |_| {}
++            }
++            if (!se.warned) {
++                se.warned = true;
++                std.log.scoped(.dsv41).warn(
++                    "plain_blas: shared plan unsupported for m={d} n={d} k={d} x_rs={d} y_rs={d}; falling back to per-shape heuristic",
++                    .{ key.m, key.n, key.k, key.x_rs, key.y_rs },
++                );
++            }
++        }
++        return lt_mod.Gemm.init(&pb.lt, pb.handle, spec, ws_limit);
++    }
++
+     fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
+         const ws = try pb.workspaceFor(stream);
+         const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
+@@ -114,19 +263,7 @@ pub const PlainBlas = struct {
+                 return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
+             }
+         }
+-        const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
+-            .ta = .t,
+-            .tb = .n,
+-            .m = n,
+-            .n = m,
+-            .k = k,
+-            .a = .bf16,
+-            .b = .bf16,
+-            .c = out_dt,
+-            .lda = k,
+-            .ldb = x_rs,
+-            .ldc = y_rs,
+-        }, ws.len);
++        const gemm = try pb.planGemm(key, ws.len);
+         const slot = if (pb.len < capacity) blk: {
+             const idx = pb.len;
+             pb.len += 1;
+@@ -141,3 +278,15 @@ pub const PlainBlas = struct {
+         return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
+     }
+ };
++
++test "TF_DSV41_PLAIN_BF16_SHARED_PLAN defaults off and parses 0/1" {
++    const testing = std.testing;
++    const sys = @import("sys");
++    _ = sys.env.unsetenv("TF_DSV41_PLAIN_BF16_SHARED_PLAN");
++    defer _ = sys.env.unsetenv("TF_DSV41_PLAIN_BF16_SHARED_PLAN");
++    try testing.expectEqual(false, try PlainBlas.sharedPlanEnabled());
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_PLAIN_BF16_SHARED_PLAN", "0", 1));
++    try testing.expectEqual(false, try PlainBlas.sharedPlanEnabled());
++    try testing.expectEqual(@as(c_int, 0), sys.env.setenv("TF_DSV41_PLAIN_BF16_SHARED_PLAN", "1", 1));
++    try testing.expectEqual(true, try PlainBlas.sharedPlanEnabled());
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb6424..d4477f0d4 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -172,6 +172,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
++    .{ .name = "TF_DSV41_PLAIN_BF16_SHARED_PLAN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in #160: reuse a single split-K=1 2-row cuBLASLt heuristic plan across decode widths m<=16 for batch-invariant greedy BF16 GEMMs; default 0)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },

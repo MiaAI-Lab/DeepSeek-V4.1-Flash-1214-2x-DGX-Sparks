@@ -1643,5 +1643,22 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
 
+class SharedBf16PlanKnob(StartRestart):
+    def test_default_omits_shared_bf16_plan(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN", out)
+
+    def test_shared_bf16_plan_forwards_and_validates(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SHARED_BF16_PLAN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN=1", out)
+
+        for bad in ("2", "yes"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SHARED_BF16_PLAN": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
+
+
 if __name__ == "__main__":
     unittest.main()
