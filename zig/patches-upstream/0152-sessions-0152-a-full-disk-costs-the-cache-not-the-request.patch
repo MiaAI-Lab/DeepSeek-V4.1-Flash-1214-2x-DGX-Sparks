@@ -204,10 +204,10 @@ index d5a30e0b..83149d4c 100644
                  const key = d.recs.items[id].key;
 diff --git a/zig/src/sessions/park_failure_test.zig b/zig/src/sessions/park_failure_test.zig
 new file mode 100644
-index 00000000..28c078f3
+index 00000000..955ef0f2
 --- /dev/null
 +++ b/zig/src/sessions/park_failure_test.zig
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,243 @@
 +//! A full disk costs a cache entry, never the request: two ranks on threads, real files, one rank's disk refusing.
 +
 +const std = @import("std");
@@ -216,10 +216,49 @@ index 00000000..28c078f3
 +const sm = @import("store.zig");
 +const dm = @import("disk.zig");
 +const HostPool = @import("pagestore.zig").HostPool;
++const PageStore = @import("pagestore.zig").PageStore;
 +const fams = [_]pm.Family{.{ .name = "comp.2", .ratio = 2, .row_bytes = 584, .split = true }};
 +const world = 2;
 +const rows = 512;
 +const full = std.math.maxInt(u64) / 2; // a free-space floor no disk meets: every write is refused as on a full one
++
++/// What the last rank's parks run into: a full disk, a deleted session folder, or an unreadable page (no disk fault).
++const Fault = enum { full, folder, page };
++
++/// The host pool, its reads refused while armed.
++const Pages = struct {
++    in: PageStore,
++    armed: bool = false,
++
++    fn read(ptr: *anyopaque, fam: u32, pages: []const u32, dst: []u8) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        if (p.armed) return error.PageUnreadable;
++        return p.in.read(fam, pages, dst);
++    }
++    fn write(ptr: *anyopaque, fam: u32, pages: []const u32, src: []const u8) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.write(fam, pages, src);
++    }
++    fn copyPage(ptr: *anyopaque, fam: u32, src: u32, dst: u32) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.copyPage(fam, src, dst);
++    }
++    fn fence(ptr: *anyopaque) anyerror!u64 {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.fence();
++    }
++    fn waitFence(ptr: *anyopaque, token: u64) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.waitFence(token);
++    }
++    fn publish(ptr: *anyopaque) anyerror!void {
++        const p: *Pages = @ptrCast(@alignCast(ptr));
++        return p.in.publish();
++    }
++    fn store(p: *Pages) PageStore {
++        return .{ .ptr = p, .vtable = &.{ .read = read, .write = write, .copyPage = copyPage, .fence = fence, .waitFence = waitFence, .publish = publish } };
++    }
++};
 +
 +/// The ranks' votes, each round AND-ed once every rank voted (lockstep.zig's host test, in one process).
 +const Votes = struct {
@@ -283,7 +322,7 @@ index 00000000..28c078f3
 +    return n;
 +}
 +
-+fn rank(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) !void {
++fn rank(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, out: *Ran) !void {
 +    const gpa = testing.allocator;
 +    var p = try pm.Pool.init(gpa, .{ .families = &fams, .page = 256 }, 64 * 256, if (votes == null) 1 else world, me);
 +    defer p.deinit();
@@ -291,16 +330,25 @@ index 00000000..28c078f3
 +    defer h.deinit();
 +    const d = try dm.Disk.open(gpa, testing.io, .{ .root = root, .compat = @splat(7), .rank = me, .world = p.world, .chunk = 1 << 20, .staging = 3, .lanes = 1, .min_tokens = 1 });
 +    defer d.close();
++    var pages: Pages = .{ .in = h.store() };
 +    // room for one entry's bounded state: every save evicts the one before it to the disk
-+    var s = try sm.Store.init(gpa, testing.io, &p, h.store(), d, .{ .ram_bytes = 1000, .delta = false });
++    var s = try sm.Store.init(gpa, testing.io, &p, pages.store(), d, .{ .ram_bytes = 1000, .delta = false });
 +    defer s.deinit();
 +    if (votes) |v| s.agree = .{ .ctx = &v.ranks[me], .all = Votes.all };
 +    const slot = try p.newSlot(8 * 256);
 +    defer _ = slot.releaseAll() catch {};
 +    const last = p.world - 1; // the failing rank: the other one's writes go through
 +    for (0..12) |chat| {
-+        if (chat == 3) d.opts.floor = if (me == last) full else 0;
-+        if (chat == 8) d.opts.floor = 0;
++        if (chat == 3 and me == last) switch (fault) {
++            .full => d.opts.floor = full,
++            .folder => try deleteFolder(root, me),
++            .page => pages.armed = true,
++        };
++        if (chat == 8) {
++            if (fault == .folder) return; // no write of this process finds the folder again
++            d.opts.floor = 0;
++            pages.armed = false;
++        }
 +        try slot.ensure(rows);
 +        const ids = prompt(@intCast(chat));
 +        _ = try s.save(slot, State.bounded(), &ids, 1, 0); // the request: never failed by its evictions
@@ -313,7 +361,7 @@ index 00000000..28c078f3
 +        };
 +        out.failures = s.stats.park_failures;
 +        out.used[at] = d.used;
-+        out.files[at] = try count(d);
++        if (fault != .folder) out.files[at] = try count(d);
 +        for (s.index.entries.items) |e| if (e.live) {
 +            out.live[at] += 1;
 +        };
@@ -331,14 +379,21 @@ index 00000000..28c078f3
 +    try testing.expectEqual(@as(usize, 0), s.pending.items.len);
 +}
 +
-+fn run(me: u32, root: []const u8, votes: ?*Votes, out: *Ran) void {
-+    rank(me, root, votes, out) catch |e| {
++fn deleteFolder(root: []const u8, me: u32) !void {
++    var dir = try std.Io.Dir.openDirAbsolute(testing.io, root, .{});
++    defer dir.close(testing.io);
++    var b: [32]u8 = undefined;
++    try dir.deleteTree(testing.io, try std.fmt.bufPrint(&b, "0707070707070707/rank{d}", .{me}));
++}
++
++fn run(me: u32, root: []const u8, votes: ?*Votes, fault: Fault, out: *Ran) void {
++    rank(me, root, votes, fault, out) catch |e| {
 +        out.err = e;
 +    };
 +}
 +
-+test "a full disk on one rank drops the entry on every rank, fails no save, and the tier recovers" {
-+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++/// Every rank on its own thread, the last one failing; no rank's save may wait for a vote that never comes.
++fn ranks(fault: Fault) ![world]Ran {
 +    var tmp = testing.tmpDir(.{});
 +    defer tmp.cleanup();
 +    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
@@ -347,15 +402,42 @@ index 00000000..28c078f3
 +    for (&votes.ranks, 0..) |*k, i| k.* = .{ .v = &votes, .me = @intCast(i) };
 +    var out: [world]Ran = @splat(.{});
 +    var threads: [world]std.Thread = undefined;
-+    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, o });
++    for (&threads, &out, 0..) |*t, *o, i| t.* = try std.Thread.spawn(.{}, run, .{ @as(u32, @intCast(i)), root, &votes, fault, o });
 +    for (threads) |t| t.join();
 +    for (out) |o| if (o.err) |e| return e;
++    return out;
++}
++
++test "a full disk on one rank drops the entry on every rank, fails no save, and the tier recovers" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const out = try ranks(.full);
 +    try testing.expectEqual(out[0], out[1]); // indexes, files, budgets and hits alike: no rank ran ahead of the other
 +    try testing.expectEqual(@as(u64, 5), out[0].failures); // the parks of chats 2 to 6
 +    for (0..2) |at| try testing.expectEqual(out[0].files[at], out[0].live[at] - 1); // all but the RAM entry on file, no strays
 +    try testing.expect(out[0].hits[0] >> 7 & 1 == 1); // the newest chat, in RAM
 +    try testing.expectEqual(@as(u32, 0), out[0].hits[0] >> 2 & 0b11111); // the refused ones are misses, not broken hits
 +    try testing.expectEqual(@as(u32, 0b11111), out[0].hits[1] >> 7); // with space again, chats 7 to 11 are all kept
++}
++
++test "one rank's deleted folder or unreadable page is voted like a full disk: no rank waits, all hold the same" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    for ([_]Fault{ .folder, .page }) |fault| {
++        const out = try ranks(fault);
++        try testing.expectEqual(out[0], out[1]);
++        try testing.expectEqual(@as(u64, 5), out[0].failures);
++        try testing.expectEqual(@as(u32, 0), out[0].hits[0] >> 2 & 0b11111);
++        if (fault == .page) try testing.expectEqual(@as(u32, 0b11111), out[0].hits[1] >> 7);
++    }
++}
++
++test "a single rank still returns an error that is not its disk's" {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
++    defer testing.allocator.free(root);
++    var out: Ran = .{};
++    try testing.expectError(error.PageUnreadable, rank(0, root, null, .page, &out));
 +}
 +
 +test "a full disk on a single rank drops the entry and fails no save" {
@@ -365,7 +447,7 @@ index 00000000..28c078f3
 +    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
 +    defer testing.allocator.free(root);
 +    var out: Ran = .{};
-+    try rank(0, root, null, &out);
++    try rank(0, root, null, .full, &out);
 +    try testing.expectEqual(@as(u64, 5), out.failures);
 +    try testing.expectEqual(@as(u32, 0b11111), out.hits[1] >> 7);
 +}
@@ -380,10 +462,10 @@ index 3306a4aa..d969bba1 100644
 +    _ = @import("park_failure_test.zig");
  }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index d126bd64..de7aab8f 100644
+index d126bd64..27cb2b5d 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
-@@ -86,11 +86,27 @@ pub const Stats = struct {
+@@ -86,11 +86,26 @@ pub const Stats = struct {
      delta_parks: u64 = 0,
      drops: u64 = 0,
      covered_drops: u64 = 0,
@@ -399,11 +481,10 @@ index d126bd64..de7aab8f 100644
 +    all: *const fn (ctx: *anyopaque, ok: bool) anyerror!bool,
 +};
 +
-+/// Faults of the NVMe tier alone: they cost a cache entry, never the request whose save evicted it. Anything else (the
-+/// device, the transport, memory) is still returned.
++/// Disk faults cost a cache entry, not the request. One rank returns any other error; several vote on all (settle).
 +fn diskFault(err: anyerror) bool {
 +    return switch (err) {
-+        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.SyncFailed, error.RenameFailed => true,
++        error.NoSpaceLeft, error.WriteFailed, error.OpenFailed, error.FileNotFound, error.SyncFailed, error.RenameFailed => true,
 +        else => false,
 +    };
 +}
@@ -411,7 +492,7 @@ index d126bd64..de7aab8f 100644
  pub const Store = struct {
      gpa: std.mem.Allocator,
      io: Io,
-@@ -100,6 +116,8 @@ pub const Store = struct {
+@@ -100,6 +115,8 @@ pub const Store = struct {
      disk: ?*Disk,
      /// heap-held: the tier thread keeps its address
      runner: ?*jobs.Runner = null,
@@ -420,21 +501,22 @@ index d126bd64..de7aab8f 100644
      policy: Policy,
      clock: u64 = 0,
      bounded_total: u64 = 0,
-@@ -359,7 +377,12 @@ pub const Store = struct {
+@@ -359,7 +376,13 @@ pub const Store = struct {
                  if (j.src.base) |b| d.get(b).?.refs -= 1;
                  const e = s.index.get(j.entry);
                  e.extra.job = null;
 -                if (j.err) |err| return err; // the entry stays in RAM; the .tmp is gone
-+                if (j.err) |err| if (!diskFault(err)) return err; // the entry stays in RAM; the .tmp is gone
++                // any error is voted, none returned: the others wait for this vote, and hold what this rank would undo
 +                const written = if (s.agree) |a| try a.all(a.ctx, j.err == null) else j.err == null;
 +                if (!written) {
++                    if (s.agree == null and !diskFault(j.err.?)) return j.err.?; // it stays in RAM; the .tmp is gone
 +                    try s.parkFailed(d, j);
 +                    return null;
 +                }
                  _ = try d.register(&j.src, j.size);
                  e.extra.file = true;
                  s.stats.parks += 1;
-@@ -394,6 +417,21 @@ pub const Store = struct {
+@@ -394,6 +417,22 @@ pub const Store = struct {
          }
      }
  
@@ -443,7 +525,8 @@ index d126bd64..de7aab8f 100644
 +    fn parkFailed(s: *Store, d: *Disk, j: *const Job) !void {
 +        if (j.err == null) d.discard(j.src.key);
 +        s.stats.park_failures += 1;
-+        if (!@import("builtin").is_test and (s.stats.park_failures == 1 or s.stats.park_failures % 64 == 0))
++        const odd = if (j.err) |e| !diskFault(e) else false; // not the disk's: said every time
++        if (!@import("builtin").is_test and (odd or s.stats.park_failures == 1 or s.stats.park_failures % 64 == 0))
 +            std.log.warn("sessions: rank {d}: an entry of {d} tokens was not written to NVMe ({s}); it is dropped on every rank and the request goes on ({d} so far)", .{ s.pool.rank, j.src.pos, if (j.err) |e| @errorName(e) else "another rank refused it", s.stats.park_failures });
 +        // logical bytes, alike on every rank: the tier trims the same files everywhere
 +        const room = 2 * @import("disk_charge.zig").charge(&j.src, @max(2, s.pool.world), 0);
@@ -456,7 +539,7 @@ index d126bd64..de7aab8f 100644
      /// Settles every pending job in submission order (one rank, or the plan's "settle all").
      pub fn settleAll(s: *Store) !void {
          while (s.pending.items.len > 0) {
-@@ -499,10 +537,15 @@ pub const Store = struct {
+@@ -499,10 +538,15 @@ pub const Store = struct {
  
      /// Files the NVMe budget deleted leave the index (a RAM entry with that key stays, unwritten again).
      fn trimDisk(s: *Store) !void {

@@ -1710,10 +1710,10 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertEqual(code, 0, out)
         self.assertIn("TF_DSV41_SESSION_DISK_FLOOR_GIB=12.5", out)
         self.assertIn("TF_DSV41_PREFILL_OWE_ALONE=0", out)
-        for bad in ("-1", "abc"):
+        for bad in ("-1", "abc", "17179869184"):   # the last: past the engine's own limit, which stops it at boot
             c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": bad})
             self.assertNotEqual(c, 0, o)
-            self.assertIn("SESSION_DISK_FLOOR_GIB must be a number of GiB", o)
+            self.assertIn("SESSION_DISK_FLOOR_GIB must be a", o)
         c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREFILL_OWE_ALONE": "2"})
         self.assertNotEqual(c, 0, o)
         self.assertIn("PREFILL_OWE_ALONE must be 0 or 1", o)
