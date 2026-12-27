@@ -1643,5 +1643,18 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
 
+class EngramX8Knobs(StartRestart):
+    def test_opt_in_reaches_both_ranks(self):
+        key = "TF_DSV41_ENGRAM_X8"
+        for env, value in [({}, None), ({key: "1"}, "1"), ({"ENGRAM_X8": "1"}, "1"),
+                           ({key: "1", "ENGRAM_X8": "0"}, "0")]:
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out.count(key + "="), 0 if value is None else 2, out)
+                if value is not None:
+                    self.assertEqual(out.count(f"{key}={value}"), 2, out)
+
+
 if __name__ == "__main__":
     unittest.main()
