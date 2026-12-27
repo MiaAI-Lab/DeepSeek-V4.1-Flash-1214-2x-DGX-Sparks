@@ -338,6 +338,9 @@ done
 [[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
 [[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
 [[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
+[[ -z "${PF_MOE_BF16_Y:-}" || "$PF_MOE_BF16_Y" =~ ^(0|1)$ ]] || die "PF_MOE_BF16_Y must be 0 or 1, not $PF_MOE_BF16_Y"
+[[ -z "${PF_MOE_FP16_Y:-}" || "$PF_MOE_FP16_Y" =~ ^(0|1)$ ]] || die "PF_MOE_FP16_Y must be 0 or 1, not $PF_MOE_FP16_Y"
+[[ "$PF_MOE_BF16_Y" != 1 || "$PF_MOE_FP16_Y" != 1 ]] || warn "both PF_MOE_BF16_Y=1 and PF_MOE_FP16_Y=1 are set; engine prefers FP16 y (set only one; PF_MOE_BF16_Y=1 is recommended)"
 nccl_extra_collect
 check_workers
 need_workers

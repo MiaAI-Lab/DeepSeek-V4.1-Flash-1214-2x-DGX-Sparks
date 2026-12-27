@@ -185,7 +185,8 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning (see [tool-call troubleshooting](#tool-call-troubleshooting)) |
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` dense prefill |
 | `PF_MOE_FP8` | `0` | Opt-in native `sm_89+`/`sm_121` FP8 Tensor Core (`QMMA.16832`) routed MoE EXL3 prefill (`0129`, `TF_DSV41_PF_MOE_FP8`, all 7 widths `K2 ∈ {3,4,5,6,7,8,10}`; requires `GM_V2 != 0`) |
-| `PF_MOE_BF16_Y`, `PF_ROUTER_TC`, `PF_WS_KEEP` | `0`, `0`, `0` | Opt-in prefill follow-ups (`0130`): BF16 routed `down2` output + `combine_add_bf16`, cuBLASLt BF16→FP32 Tensor Core prefill MoE router, and persistent 4K workspace retention (`PF_WS_FLOOR_GIB` guard) |
+| `PF_MOE_BF16_Y`, `PF_MOE_FP16_Y` | `0`, `0` | Opt-in narrow `y` (`2 B` instead of `4 B` FP32) for routed MoE prefill `down2` → `combine_add` (`0159`, decoupled from `PF_MOE_FP8=1` on the default FP16 `x3gm3` path; `+2.0%` 100K cold prefill / `-3.2%..-3.8%` 195K needle, `0 B` extra VRAM, **not bit-exact** — prefer `PF_MOE_BF16_Y=1`; see [Opt-in Narrow-`y` MoE Prefill](#opt-in-narrow-y-moe-prefill-pf_moe_bf16_y--pf_moe_fp16_y)) |
+| `PF_ROUTER_TC`, `PF_WS_KEEP` | `0`, `0` | Opt-in prefill follow-ups (`0130`): cuBLASLt BF16→FP32 Tensor Core prefill MoE router and persistent 4K workspace retention (`PF_WS_FLOOR_GIB` guard) |
 | `ENGRAM_WKV_FP8`, `CUDA_FUSE_DEC` | `0`, `1` | Opt-in `0132` FP8 E4M3 `engram.wkv` (`ENGRAM_WKV_FP8=1` for `2×` decode, `-157 MB/rank`; default `0` keeps BF16) and bit-exact native CUDA `dsv41_engram_fuse_dec` (`7.6×`, default `1`, set `0` for Triton `_fuse_dec`) |
 | `PREFILL_ROWS` | unset | Optional prompt segment size for asset generation and both ranks. Use multiples of 16 from 32 to 2048, or 4096 with `PF_4K=1`. Changing this can change which Triton kernels are needed. Leave preparation on automatic and use `./start.sh restart` to rebuild missing kernels. |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
@@ -237,6 +238,27 @@ If 5–6 clients work at once (for example coding agents with subagents), set `P
 - Same total output with both settings (`~51–56 tok/s`).
 - 95th-percentile time to first token `9.1–9.9 s` instead of `17.2–18.3 s`; worst `11.8 s` instead of `19.7 s`.
 - Each stream is ~25% slower while all six write (`12–13` instead of `17 tok/s`); lowest free memory is unchanged (`6.9–7.2 GiB` per Spark).
+
+### Opt-in Narrow-`y` MoE Prefill (`PF_MOE_BF16_Y` / `PF_MOE_FP16_Y`)
+
+By default (`PF_MOE_BF16_Y=0`, `PF_MOE_FP16_Y=0`), routed MoE prefill writes `down2` output `y` in FP32 (`4 B/elem`) and reads it back in `combine_add`, keeping prefill bit-exact against reference. Patch `0159` decouples BF16/FP16 routed `y` from `PF_MOE_FP8=1` and adds dedicated `x3gm3` FP16-compute narrow-epilogue kernels (`dsv41_x3gm3_dn_bf16`, `dsv41_x3gm3_dn_f16`, `tf_exl3_combine_add_bf16`, `tf_exl3_combine_add_f16`; `0` spills on `sm_121`, `0 B` extra VRAM), halving routed `y` DRAM traffic across all 59 MoE layers on the default `PF_MOE_FP8=0` path.
+
+**Why both default OFF:** Narrowing `y` from FP32 to 16-bit rounds each routed expert's down-projection before the weighted top-6 sum in `combine_add` (which still accumulates in FP32). Functional quality passes all checks below, but greedy and batch-invariance reproducibility are **not bit-exact**.
+
+**Measured on 2× DGX Spark (`sm_121`, `PARALLEL=4`, `PF_MOE_FP8=0`, `ROUTER_EXACT=1`):**
+
+| Mode | 100K Cold Prefill | 195K Needle (`needle.py`) | Functional Gates (`validate.py` + `toolcheck.py`) | Exactness (`exact.py` `det23_mis`) | `validate.py` `conc == solo` | Dynamic Range / Overflow | VRAM / Decode Delta |
+| --- | ---: | ---: | --- | --- | --- | --- | --- |
+| **Default (FP32 `y`)** | `2,913 tok/s` | `74.95 s` (`CORRECT`) | PASS (`text/thinking/tool/image/video/long`) | **`0/23`** (`D=1` & `D=0`, bit-exact) | `8/8` | FP32 (`±3.4e38`, 23-bit mantissa) | Baseline |
+| **`PF_MOE_BF16_Y=1`** *(recommended opt-in)* | **`2,968 tok/s` (`+2.0%`)** | **`72.53 s` (`-3.2%`, `CORRECT`)** | PASS (`text/thinking/tool/image/video/long`) | `19/23` (`D=1`) — **not bit-exact** | `3/8` | **FP32 exponent (`±3.4e38`, 7-bit mantissa; no FP16 ceiling)** | `0 B` / `0` decode regression |
+| **`PF_MOE_FP16_Y=1`** *(experimental)* | **`2,970 tok/s` (`+2.0%`, 4-start ABBA 95% CI `[+1.6%, +2.3%]`, `A/A=0.2%`)** | **`72.13 s` (`-3.8%`, `CORRECT`)** | PASS (`text/thinking/tool/image/video/long`) | `18/23` (`D=1`), `15/23` (`D=0`) — **not bit-exact** | `3/8` | **FP16 ceiling `±65,504`** (10-bit mantissa; saturates/overflows if an expert output exceeds `65,504`) | `0 B` / `0` decode regression |
+
+**How to decide:**
+
+- **Keep both OFF (`0`, default)** if you rely on bit-exact greedy (`T=0`) regression suites, strict `concurrent == solo` batch invariance, or want zero precision drift.
+- **Set `PF_MOE_BF16_Y=1`** in `scripts/local.sh` if your workload is prefill-heavy (long coding-agent prompts, 100K–200K+ RAG/document reads), you run sampled decoding (`T>0`) or do not need bit-exact `T=0` parity, and you want `+2.0%` cold prefill (`~3.2%` faster 195K reads) without turning on lossier `PF_MOE_FP8=1`.
+- **Prefer `PF_MOE_BF16_Y=1` over `PF_MOE_FP16_Y=1`:** both deliver essentially the same `+2.0%` throughput, while BF16 preserves FP32's full exponent range and avoids FP16's `65,504` overflow ceiling on rare outlier activations.
+- **Precedence / interaction:** set only one of the two knobs (if both are `1`, the engine warns and selects FP16 `y`). With `PF_MOE_FP8=1`, `PF_MOE_BF16_Y=1` uses the FP8 `down2` BF16 path for `P >= 64` and falls back cleanly to `gm3DownBf16` for small `P < 64`; `PF_MOE_FP16_Y=1` bypasses FP8 `down2` in favor of `gm3DownF16`.
 
 ### Sizing `POOL_TOKENS` for Concurrent Chats
 

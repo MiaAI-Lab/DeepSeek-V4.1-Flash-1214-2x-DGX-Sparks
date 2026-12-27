@@ -1643,5 +1643,47 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
 
+class NarrowMoeYKnobs(StartRestart):
+    """PF_MOE_BF16_Y and PF_MOE_FP16_Y default-off forwarding, validation, and conflict warning (0159)."""
+
+    def env_map(self, extra=None):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_defaults_off_and_omitted_from_engine_env(self):
+        m = self.env_map()
+        self.assertNotIn("TF_DSV41_PF_MOE_BF16_Y", m)
+        self.assertNotIn("TF_DSV41_PF_MOE_FP16_Y", m)
+        self.assertEqual(m.get("TF_DSV41_PF_MOE_FP8"), "0")
+
+    def test_bf16_y_forwards_independently_of_pf_moe_fp8(self):
+        m = self.env_map({"PF_MOE_BF16_Y": "1"})
+        self.assertEqual(m.get("TF_DSV41_PF_MOE_BF16_Y"), "1")
+        self.assertEqual(m.get("TF_DSV41_PF_MOE_FP8"), "0")
+        self.assertNotIn("TF_DSV41_PF_MOE_FP16_Y", m)
+
+    def test_fp16_y_forwards_independently(self):
+        m = self.env_map({"PF_MOE_FP16_Y": "1"})
+        self.assertEqual(m.get("TF_DSV41_PF_MOE_FP16_Y"), "1")
+        self.assertEqual(m.get("TF_DSV41_PF_MOE_FP8"), "0")
+        self.assertNotIn("TF_DSV41_PF_MOE_BF16_Y", m)
+
+    def test_validation_rejects_invalid_values(self):
+        for knob in ("PF_MOE_BF16_Y", "PF_MOE_FP16_Y"):
+            for bad in ("2", "yes", "true", "-1"):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", knob: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(f"{knob} must be 0 or 1", out)
+
+    def test_both_enabled_warns_about_fp16_precedence(self):
+        code, out = self.run_script(
+            ["start.sh"],
+            {"DRY_RUN": "1", "PF_MOE_BF16_Y": "1", "PF_MOE_FP16_Y": "1"},
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("both PF_MOE_BF16_Y=1 and PF_MOE_FP16_Y=1 are set", out)
+
+
 if __name__ == "__main__":
     unittest.main()

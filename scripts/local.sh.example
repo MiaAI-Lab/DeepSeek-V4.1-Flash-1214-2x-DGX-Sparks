@@ -48,6 +48,14 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # and sync them on both nodes. Do not skip preparation with PREPARE=0.
 # PREFILL_ROWS=1024
 
+# Optional narrow-y routed MoE prefill output (0159; both default 0 = bit-exact FP32 y).
+# Halves routed down2 -> combine_add DRAM traffic on the default FP16 x3gm3 path (PF_MOE_FP8=0):
+# ~+2.0% 100K cold prefill and -3.2% to -3.8% 195K needle latency with 0 B extra VRAM and 0 decode regression,
+# but NOT bit-exact (greedy/batch reproducibility drifts; passes validate.py, toolcheck.py, and 195K needle).
+# If opting in, prefer PF_MOE_BF16_Y=1 (same exponent range as FP32, no FP16 65,504 overflow ceiling). Set only one.
+# PF_MOE_BF16_Y=0
+# PF_MOE_FP16_Y=0
+
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
