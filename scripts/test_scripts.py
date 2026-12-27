@@ -1643,5 +1643,38 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
 
+class HeadScreenKnob(StartRestart):
+    """HEAD_SCREEN (0|4|5) forwarding to TF_DSV41_HEAD_SCREEN and pre-stop validation."""
+
+    def env_map(self, extra=None):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_default_omits_head_screen_env(self):
+        m = self.env_map()
+        self.assertNotIn("TF_DSV41_HEAD_SCREEN", m)
+
+    def test_valid_modes_forward_to_both_ranks(self):
+        for val in ("0", "4", "5"):
+            m = self.env_map({"HEAD_SCREEN": val})
+            self.assertEqual(m.get("TF_DSV41_HEAD_SCREEN"), val)
+            code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "HEAD_SCREEN": val})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"TF_DSV41_HEAD_SCREEN={val}"), 2, out)
+        m_alias = self.env_map({"TF_DSV41_HEAD_SCREEN": "5"})
+        self.assertEqual(m_alias.get("TF_DSV41_HEAD_SCREEN"), "5")
+
+    def test_invalid_head_screen_fails_before_stopping_containers(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for bad in ("1", "2", "3", "6", "yes", "-1"):
+            code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "HEAD_SCREEN": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("HEAD_SCREEN must be 0, 4, or 5", out)
+            self.assertEqual(self.left("head"), [NAME], out)
+            self.assertEqual(self.left("w1"), [NAME], out)
+
+
 if __name__ == "__main__":
     unittest.main()

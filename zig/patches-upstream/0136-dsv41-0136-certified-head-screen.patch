@@ -1,0 +1,1428 @@
+diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
+index f8738511a..0573c3b01 100644
+--- a/zig/build/dsv41_units.zig
++++ b/zig/build/dsv41_units.zig
+@@ -37,6 +37,7 @@ pub const optional = [_]cuda_build.Kernel{
+     .{ .name = "dsv41_sampling", .src = "deepseek_v41/sampling", .min_sm = 80, .flags = &.{ "-O3", "--fmad=false" } },
+     .{ .name = "dsv41_lin2", .src = "exl3_block/lin2", .min_sm = 90, .flags = &.{ "-O3", "--expt-relaxed-constexpr" } },
+     .{ .name = "dsv41_x3gm_fp8", .src = "exl3_block/x3gm_fp8", .min_sm = 89, .flags = &.{"-O3"} },
++    .{ .name = "dsv41_head_screen", .src = "deepseek_v41/head_screen", .min_sm = 90, .flags = &.{"-O3"} },
+ };
+ 
+ /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.
+diff --git a/zig/kernels/cuda/deepseek_v41/head_screen.cu b/zig/kernels/cuda/deepseek_v41/head_screen.cu
+new file mode 100644
+index 000000000..5c58cd41c
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/head_screen.cu
+@@ -0,0 +1,431 @@
++// TF_DSV41_HEAD_SCREEN: 0-ULP certified 4-bit / 5-bit GS=64 coalesced Tensor Core shadow LM-head screen
++// with exact BF16 seed evaluation, fail-closed suspect compaction (greedy + exact min_p), and sparse BF16 rescore.
++//
++// Layout for coalesced [V/8, KG, 32] mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 scans:
++//   QLO_T: [ceil(V/8), KG, 32] uint2    (lane = n_local*4 + kt: 16 low 4-bit codes per warp lane, 256B coalesced)
++//   QHI_T: [ceil(V/8), KG, 32] uint16_t (5-bit mode only: 16 MSB bits per warp lane, 64B coalesced; null in 4-bit)
++//   SC_T:  [ceil(V/8), KG, 8]  bf16     (group-64 scales for the 8 vocab rows of the warp, 16B coalesced)
++//   BI_T:  [ceil(V/8), KG, 8]  bf16     (group-64 biases for the 8 vocab rows of the warp, 16B coalesced)
++//   ERR:   [V]                 float    (Higham IEEE-754 outward-rounded residual + MMA/FMA norm bound per row)
++
++#include <cuda_bf16.h>
++#include <math.h>
++#include <stdint.h>
++
++static __device__ __forceinline__ unsigned long long dsv41_hs_pack_best(float v, int col, bool nonfinite) {
++    if (nonfinite || !isfinite(v) || col < 0) return 0xFFFFFFFFFFFFFFFFULL;
++    if (v == 0.0f) v = 0.0f;
++    const unsigned u = __float_as_uint(v);
++    const unsigned ord = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++    return (static_cast<unsigned long long>(ord) << 32) | static_cast<unsigned int>(~col);
++}
++
++static __device__ __forceinline__ void dsv41_hs_unpack_key(unsigned long long k, float& v, int& col) {
++    const unsigned ord = static_cast<unsigned>(k >> 32);
++    const unsigned u = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
++    v = __uint_as_float(u);
++    col = static_cast<int>(~static_cast<unsigned>(k));
++}
++
++static __device__ __forceinline__ void dsv41_hs_mma_m16n8k16_bf16(
++    float& d0, float& d1, float& d2, float& d3,
++    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
++    uint32_t b0, uint32_t b1) {
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
++        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
++        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++}
++
++static __device__ __forceinline__ uint32_t dsv41_hs_pack_bf162(float lo, float hi) {
++    const __nv_bfloat162 b2 = __floats2bfloat162_rn(lo, hi);
++    return *reinterpret_cast<const uint32_t*>(&b2);
++}
++
++// Grid (M), block 256: fused group-64 sums XS [M, K/64] and row L2 norm XNORM [M].
++extern "C" __global__ void __launch_bounds__(256) dsv41_hs_xs_norm(
++    const __nv_bfloat16* __restrict__ X,
++    float* __restrict__ XS,
++    float* __restrict__ XNORM,
++    int K) {
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int KG = K / 64;
++    const int g_tid = tid >> 3;
++    const int t = tid & 7;
++    float row_sq = 0.0f;
++    const __nv_bfloat16* xr = X + static_cast<size_t>(r) * K;
++    for (int g = g_tid; g < KG; g += 32) {
++        const uint4 v = *reinterpret_cast<const uint4*>(xr + g * 64 + t * 8);
++        const __nv_bfloat162 a0 = *reinterpret_cast<const __nv_bfloat162*>(&v.x);
++        const __nv_bfloat162 a1 = *reinterpret_cast<const __nv_bfloat162*>(&v.y);
++        const __nv_bfloat162 a2 = *reinterpret_cast<const __nv_bfloat162*>(&v.z);
++        const __nv_bfloat162 a3 = *reinterpret_cast<const __nv_bfloat162*>(&v.w);
++        const float f0 = __low2float(a0), f1 = __high2float(a0);
++        const float f2 = __low2float(a1), f3 = __high2float(a1);
++        const float f4 = __low2float(a2), f5 = __high2float(a2);
++        const float f6 = __low2float(a3), f7 = __high2float(a3);
++        float gs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
++        const float gsq = ((f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3)) +
++                          ((f4 * f4 + f5 * f5) + (f6 * f6 + f7 * f7));
++        gs += __shfl_xor_sync(~0u, gs, 1);
++        gs += __shfl_xor_sync(~0u, gs, 2);
++        gs += __shfl_xor_sync(~0u, gs, 4);
++        if (t == 0) XS[static_cast<size_t>(r) * KG + g] = gs;
++        row_sq += gsq;
++    }
++    for (int o = 16; o; o >>= 1) row_sq += __shfl_xor_sync(~0u, row_sq, o);
++    __shared__ float wsq[8];
++    if ((tid & 31) == 0) wsq[tid >> 5] = row_sq;
++    __syncthreads();
++    if (tid < 8) {
++        float tot = wsq[tid];
++        tot += __shfl_xor_sync(0xffu, tot, 4);
++        tot += __shfl_xor_sync(0xffu, tot, 2);
++        tot += __shfl_xor_sync(0xffu, tot, 1);
++        if (tid == 0) XNORM[r] = sqrtf(tot);
++    }
++}
++
++// Grid (ceil(V/32)), block 128 (4 warps x 8 vocab cols = 32 cols/CTA), M in 1..16.
++template <int BITS>
++static __device__ __forceinline__ void dsv41_hs_proxy_tc16_impl(
++    const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ XS,
++    const float* __restrict__ XNORM,
++    const uint2* __restrict__ QLO_T,
++    const uint16_t* __restrict__ QHI_T,
++    const __nv_bfloat16* __restrict__ SC_T,
++    const __nv_bfloat16* __restrict__ BI_T,
++    const float* __restrict__ ERR,
++    unsigned long long* __restrict__ SEED_U64,
++    float* __restrict__ UB_OUT,
++    int M, int V, int K) {
++    if (blockIdx.x * 32 >= V) return;
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int tile8 = blockIdx.x * 4 + warp;
++    const int col_base = tile8 * 8;
++    const bool warp_valid = (col_base < V);
++
++    const int n_local = lane >> 2; // 0..7
++    const int t = lane & 3;        // 0..3
++    const int KG = K / 64;
++
++    __shared__ __nv_bfloat16 sX[16][64];
++    __shared__ float sXS[16];
++
++    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
++    const int c_row0 = n_local;
++    const int c_row1 = n_local + 8;
++    const int c_col0 = col_base + 2 * t;
++    const int c_col1 = col_base + 2 * t + 1;
++
++    const size_t tile_qlo_base = static_cast<size_t>(tile8) * KG * 32;
++    const size_t tile_sc_base = static_cast<size_t>(tile8) * KG * 8;
++
++    for (int g = 0; g < KG; ++g) {
++        const int xr = tid >> 3;
++        const int xc8 = tid & 7;
++        const uint4 xv = (xr < M)
++                             ? *reinterpret_cast<const uint4*>(X + static_cast<size_t>(xr) * K + g * 64 + xc8 * 8)
++                             : make_uint4(0u, 0u, 0u, 0u);
++        *reinterpret_cast<uint4*>(&sX[xr][xc8 * 8]) = xv;
++        if (tid < 16) sXS[tid] = (tid < M) ? XS[static_cast<size_t>(tid) * KG + g] : 0.0f;
++        __syncthreads();
++
++        if (warp_valid) {
++            const uint2 lo2 = QLO_T[tile_qlo_base + static_cast<size_t>(g) * 32 + lane];
++            const uint32_t hi2 = (BITS == 5) ? static_cast<uint32_t>(QHI_T[tile_qlo_base + static_cast<size_t>(g) * 32 + lane]) : 0u;
++            const uint32_t hi_a = hi2 & 0xFFu;
++            const uint32_t hi_b = (hi2 >> 8) & 0xFFu;
++
++            const __nv_bfloat16* scg = SC_T + tile_sc_base + static_cast<size_t>(g) * 8;
++            const __nv_bfloat16* big = BI_T + tile_sc_base + static_cast<size_t>(g) * 8;
++            const float sc0 = __bfloat162float(scg[2 * t]);
++            const float sc1 = __bfloat162float(scg[2 * t + 1]);
++            const float bi0 = __bfloat162float(big[2 * t]);
++            const float bi1 = __bfloat162float(big[2 * t + 1]);
++
++            float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
++#pragma unroll
++            for (int kt = 0; kt < 4; ++kt) {
++                const int src = (n_local << 2) | kt;
++                const uint32_t wlo0 = __shfl_sync(0xffffffffu, lo2.x, src);
++                const uint32_t wlo1 = __shfl_sync(0xffffffffu, lo2.y, src);
++                const uint32_t whi0 = (BITS == 5) ? __shfl_sync(0xffffffffu, hi_a, src) : 0u;
++                const uint32_t whi1 = (BITS == 5) ? __shfl_sync(0xffffffffu, hi_b, src) : 0u;
++                const int sh4 = 8 * t;
++                const int sh1 = 2 * t;
++                const float b0_lo = static_cast<float>(((wlo0 >> sh4) & 0xFu) | ((BITS == 5) ? (((whi0 >> sh1) & 1u) << 4) : 0u));
++                const float b0_hi = static_cast<float>(((wlo0 >> (sh4 + 4)) & 0xFu) | ((BITS == 5) ? (((whi0 >> (sh1 + 1)) & 1u) << 4) : 0u));
++                const float b1_lo = static_cast<float>(((wlo1 >> sh4) & 0xFu) | ((BITS == 5) ? (((whi1 >> sh1) & 1u) << 4) : 0u));
++                const float b1_hi = static_cast<float>(((wlo1 >> (sh4 + 4)) & 0xFu) | ((BITS == 5) ? (((whi1 >> (sh1 + 1)) & 1u) << 4) : 0u));
++                const uint32_t b0 = dsv41_hs_pack_bf162(b0_lo, b0_hi);
++                const uint32_t b1 = dsv41_hs_pack_bf162(b1_lo, b1_hi);
++                const int ko = kt * 16;
++                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sX[c_row0][ko + 2 * t]);
++                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sX[c_row1][ko + 2 * t]);
++                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sX[c_row0][ko + 2 * t + 8]);
++                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sX[c_row1][ko + 2 * t + 8]);
++                dsv41_hs_mma_m16n8k16_bf16(g0, g1, g2, g3, a0, a1, a2, a3, b0, b1);
++            }
++            const float xs0 = sXS[c_row0];
++            const float xs1 = sXS[c_row1];
++            acc0 = fmaf(sc0, g0, fmaf(bi0, xs0, acc0));
++            acc1 = fmaf(sc1, g1, fmaf(bi1, xs0, acc1));
++            acc2 = fmaf(sc0, g2, fmaf(bi0, xs1, acc2));
++            acc3 = fmaf(sc1, g3, fmaf(bi1, xs1, acc3));
++        }
++        __syncthreads();
++    }
++
++    if (!warp_valid) return;
++
++    const float e0 = (c_col0 < V) ? ERR[c_col0] : 0.0f;
++    const float e1 = (c_col1 < V) ? ERR[c_col1] : 0.0f;
++    if (c_row0 < M) {
++        const float xn = XNORM[c_row0];
++        if (c_col0 < V) UB_OUT[static_cast<size_t>(c_row0) * V + c_col0] = fmaf(e0, xn, acc0);
++        if (c_col1 < V) UB_OUT[static_cast<size_t>(c_row0) * V + c_col1] = fmaf(e1, xn, acc1);
++        float bv = (c_col0 < V) ? acc0 : -INFINITY;
++        int bc = c_col0;
++        bool nf = (c_col0 < V && !isfinite(acc0)) || (c_col1 < V && !isfinite(acc1));
++        if (c_col1 < V && acc1 > bv) {
++            bv = acc1;
++            bc = c_col1;
++        }
++#pragma unroll
++        for (int o = 1; o <= 2; o <<= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int oc = __shfl_xor_sync(0xffffffffu, bc, o);
++            const bool onf = __shfl_xor_sync(0xffffffffu, nf ? 1 : 0, o) != 0;
++            nf = nf || onf;
++            if (ov > bv || (ov == bv && oc < bc)) {
++                bv = ov;
++                bc = oc;
++            }
++        }
++        if (t == 0 && bc < V) atomicMax(SEED_U64 + c_row0, dsv41_hs_pack_best(bv, bc, nf));
++    }
++    if (c_row1 < M) {
++        const float xn = XNORM[c_row1];
++        if (c_col0 < V) UB_OUT[static_cast<size_t>(c_row1) * V + c_col0] = fmaf(e0, xn, acc2);
++        if (c_col1 < V) UB_OUT[static_cast<size_t>(c_row1) * V + c_col1] = fmaf(e1, xn, acc3);
++        float bv = (c_col0 < V) ? acc2 : -INFINITY;
++        int bc = c_col0;
++        bool nf = (c_col0 < V && !isfinite(acc2)) || (c_col1 < V && !isfinite(acc3));
++        if (c_col1 < V && acc3 > bv) {
++            bv = acc3;
++            bc = c_col1;
++        }
++#pragma unroll
++        for (int o = 1; o <= 2; o <<= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int oc = __shfl_xor_sync(0xffffffffu, bc, o);
++            const bool onf = __shfl_xor_sync(0xffffffffu, nf ? 1 : 0, o) != 0;
++            nf = nf || onf;
++            if (ov > bv || (ov == bv && oc < bc)) {
++                bv = ov;
++                bc = oc;
++            }
++        }
++        if (t == 0 && bc < V) atomicMax(SEED_U64 + c_row1, dsv41_hs_pack_best(bv, bc, nf));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(128) dsv41_hs_proxy4_tc16(
++    const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ XS,
++    const float* __restrict__ XNORM,
++    const uint2* __restrict__ QLO_T,
++    const __nv_bfloat16* __restrict__ SC_T,
++    const __nv_bfloat16* __restrict__ BI_T,
++    const float* __restrict__ ERR,
++    unsigned long long* __restrict__ SEED_U64,
++    float* __restrict__ UB_OUT,
++    int M, int V, int K) {
++    dsv41_hs_proxy_tc16_impl<4>(X, XS, XNORM, QLO_T, nullptr, SC_T, BI_T, ERR, SEED_U64, UB_OUT, M, V, K);
++}
++
++extern "C" __global__ void __launch_bounds__(128) dsv41_hs_proxy5_tc16(
++    const __nv_bfloat16* __restrict__ X,
++    const float* __restrict__ XS,
++    const float* __restrict__ XNORM,
++    const uint2* __restrict__ QLO_T,
++    const uint16_t* __restrict__ QHI_T,
++    const __nv_bfloat16* __restrict__ SC_T,
++    const __nv_bfloat16* __restrict__ BI_T,
++    const float* __restrict__ ERR,
++    unsigned long long* __restrict__ SEED_U64,
++    float* __restrict__ UB_OUT,
++    int M, int V, int K) {
++    dsv41_hs_proxy_tc16_impl<5>(X, XS, XNORM, QLO_T, QHI_T, SC_T, BI_T, ERR, SEED_U64, UB_OUT, M, V, K);
++}
++
++// Grid (M), block 256: exact BF16 dot product on each row's proxy seed token -> certified lower bound SEED_EXACT[m].
++extern "C" __global__ void __launch_bounds__(256) dsv41_hs_seed_eval(
++    const __nv_bfloat16* __restrict__ X,
++    const __nv_bfloat16* __restrict__ W,
++    const unsigned long long* __restrict__ SEED_U64,
++    float* __restrict__ SEED_EXACT,
++    unsigned long long* __restrict__ BEST_U64,
++    int K) {
++    const int m = blockIdx.x;
++    const int tid = threadIdx.x;
++    const unsigned long long k = SEED_U64[m];
++    float dummy = 0.0f;
++    int seed_col = -1;
++    if (k != 0ULL && k != 0xFFFFFFFFFFFFFFFFULL) dsv41_hs_unpack_key(k, dummy, seed_col);
++    if (seed_col < 0) {
++        if (tid == 0) {
++            SEED_EXACT[m] = __int_as_float(0x7fc00000);
++            BEST_U64[m] = 0xFFFFFFFFFFFFFFFFULL;
++        }
++        return;
++    }
++    const uint4* xr = reinterpret_cast<const uint4*>(X + static_cast<size_t>(m) * K);
++    const uint4* wr = reinterpret_cast<const uint4*>(W + static_cast<size_t>(seed_col) * K);
++    float acc = 0.0f;
++    for (int k8 = tid; k8 < K / 8; k8 += 256) {
++        const uint4 xv = xr[k8];
++        const uint4 wv = wr[k8];
++        const __nv_bfloat162 a0 = *reinterpret_cast<const __nv_bfloat162*>(&xv.x);
++        const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
++        const __nv_bfloat162 a1 = *reinterpret_cast<const __nv_bfloat162*>(&xv.y);
++        const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
++        const __nv_bfloat162 a2 = *reinterpret_cast<const __nv_bfloat162*>(&xv.z);
++        const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
++        const __nv_bfloat162 a3 = *reinterpret_cast<const __nv_bfloat162*>(&xv.w);
++        const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
++        acc += __low2float(a0) * __low2float(b0) + __high2float(a0) * __high2float(b0)
++             + __low2float(a1) * __low2float(b1) + __high2float(a1) * __high2float(b1)
++             + __low2float(a2) * __low2float(b2) + __high2float(a2) * __high2float(b2)
++             + __low2float(a3) * __low2float(b3) + __high2float(a3) * __high2float(b3);
++    }
++    for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(~0u, acc, o);
++    __shared__ float ws[8];
++    if ((tid & 31) == 0) ws[tid >> 5] = acc;
++    __syncthreads();
++    if (tid < 8) {
++        float t = ws[tid];
++        t += __shfl_xor_sync(0xffu, t, 4);
++        t += __shfl_xor_sync(0xffu, t, 2);
++        t += __shfl_xor_sync(0xffu, t, 1);
++        if (tid == 0) {
++            const float bf = __bfloat162float(__float2bfloat16_rn(t));
++            SEED_EXACT[m] = bf;
++            BEST_U64[m] = dsv41_hs_pack_best(bf, seed_col, !isfinite(bf));
++        }
++    }
++}
++
++// Grid (ceil(V/256), M), block 256: compact suspect (m, col) pairs whose certified UB can reach
++// SEED_EXACT[m] + log_min_p (with log_min_p = 0 for greedy, log_min_p = ln(min_p) <= 0 for exact min_p).
++// Fail-closed: nonfinite seed/norm/threshold or exceeding CAP sets *OVERFLOW_FLAG = 1 for dense BF16 fallback.
++extern "C" __global__ void __launch_bounds__(256) dsv41_hs_compact_suspects(
++    const float* __restrict__ UB,
++    const float* __restrict__ SEED_EXACT,
++    const float* __restrict__ XNORM,
++    float log_min_p,
++    int* __restrict__ SUSP_M,
++    int* __restrict__ SUSP_COL,
++    int* __restrict__ SUSP_COUNT,
++    int* __restrict__ OVERFLOW_FLAG,
++    int M, int V, int CAP) {
++    const int m = blockIdx.y;
++    if (m >= M) return;
++    const float se = SEED_EXACT[m];
++    const bool bad = (!isfinite(se) || !isfinite(XNORM[m]) || !isfinite(log_min_p) || log_min_p > 0.0f);
++    // Outward 2-ULP BF16 slack covering both seed rounding and candidate BF16 logit rounding.
++    const float target = se + log_min_p;
++    const float slack = fmaxf(fabsf(se) * (1.0f / 128.0f), 1e-6f) + fmaxf(fabsf(target) * (1.0f / 128.0f), 1e-6f);
++    const float thresh = target - slack;
++    const int col = blockIdx.x * blockDim.x + threadIdx.x;
++    if (col < V) {
++        const float ub = UB[static_cast<size_t>(m) * V + col];
++        if (bad || !(ub < thresh)) {
++            const int pos = atomicAdd(SUSP_COUNT, 1);
++            if (pos < CAP) {
++                SUSP_M[pos] = m;
++                SUSP_COL[pos] = col;
++            } else {
++                *OVERFLOW_FLAG = 1;
++            }
++        }
++    }
++}
++
++// Grid (grid_x), block 128 (4 warps/CTA): warp-per-suspect exact BF16 dot product.
++// Short-circuits immediately if *OVERFLOW_FLAG != 0 (caller falls back to exact dense BF16 head).
++extern "C" __global__ void __launch_bounds__(128) dsv41_hs_sparse_rescore(
++    const __nv_bfloat16* __restrict__ X,
++    const __nv_bfloat16* __restrict__ W,
++    const int* __restrict__ SUSP_M,
++    const int* __restrict__ SUSP_COL,
++    const int* __restrict__ SUSP_COUNT,
++    const int* __restrict__ OVERFLOW_FLAG,
++    unsigned long long* __restrict__ BEST_U64,
++    float* __restrict__ SUSP_LOGITS,
++    int K, int CAP) {
++    if (*OVERFLOW_FLAG != 0) return;
++    const int total = min(*SUSP_COUNT, CAP);
++    const int warp_id = blockIdx.x * 4 + (threadIdx.x >> 5);
++    const int lane = threadIdx.x & 31;
++    for (int idx = warp_id; idx < total; idx += gridDim.x * 4) {
++        const int m = SUSP_M[idx];
++        const int col = SUSP_COL[idx];
++        const uint4* xr = reinterpret_cast<const uint4*>(X + static_cast<size_t>(m) * K);
++        const uint4* wr = reinterpret_cast<const uint4*>(W + static_cast<size_t>(col) * K);
++        float acc = 0.0f;
++        for (int k8 = lane; k8 < K / 8; k8 += 32) {
++            const uint4 xv = xr[k8];
++            const uint4 wv = wr[k8];
++            const __nv_bfloat162 a0 = *reinterpret_cast<const __nv_bfloat162*>(&xv.x);
++            const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
++            const __nv_bfloat162 a1 = *reinterpret_cast<const __nv_bfloat162*>(&xv.y);
++            const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
++            const __nv_bfloat162 a2 = *reinterpret_cast<const __nv_bfloat162*>(&xv.z);
++            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
++            const __nv_bfloat162 a3 = *reinterpret_cast<const __nv_bfloat162*>(&xv.w);
++            const __nv_bfloat162 b3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
++            acc += __low2float(a0) * __low2float(b0) + __high2float(a0) * __high2float(b0)
++                 + __low2float(a1) * __low2float(b1) + __high2float(a1) * __high2float(b1)
++                 + __low2float(a2) * __low2float(b2) + __high2float(a2) * __high2float(b2)
++                 + __low2float(a3) * __low2float(b3) + __high2float(a3) * __high2float(b3);
++        }
++        for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(~0u, acc, o);
++        if (lane == 0) {
++            const float bf = __bfloat162float(__float2bfloat16_rn(acc));
++            if (SUSP_LOGITS != nullptr) SUSP_LOGITS[idx] = bf;
++            atomicMax(BEST_U64 + m, dsv41_hs_pack_best(bf, col, !isfinite(bf)));
++        }
++    }
++}
++
++// Grid (1), block 64: unpack BEST_U64[M] into [M, 4] fp32 layout (max, max, col_as_f32, 0).
++extern "C" __global__ void __launch_bounds__(64) dsv41_hs_unpack_best(
++    const unsigned long long* __restrict__ BEST_U64,
++    float* __restrict__ OUT,
++    int M) {
++    const int r = threadIdx.x;
++    if (r >= M) return;
++    const unsigned long long k = BEST_U64[r];
++    if (k == 0ULL || k == 0xFFFFFFFFFFFFFFFFULL) {
++        const float nan_v = __int_as_float(0x7fc00000);
++        OUT[r * 4 + 0] = nan_v;
++        OUT[r * 4 + 1] = nan_v;
++        OUT[r * 4 + 2] = __int_as_float(-1);
++        OUT[r * 4 + 3] = 0.0f;
++        return;
++    }
++    float v = 0.0f;
++    int col = -1;
++    dsv41_hs_unpack_key(k, v, col);
++    OUT[r * 4 + 0] = v;
++    OUT[r * 4 + 1] = v;
++    OUT[r * 4 + 2] = __int_as_float(col);
++    OUT[r * 4 + 3] = 0.0f;
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4182666e8..a355ba1e8 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 132, 75, 45, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -230,3 +230,9 @@ test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a co
+     try check("TF_DSV41_PREPARED_ONLY", "2", false);
+     try check("TF_DSV41_PREPARED_KEY", "00000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true);
+ }
++
++test "DeepSeek strict env: TF_DSV41_HEAD_SCREEN accepts 0, 4, 5 and refuses invalid modes" {
++    try t.expectEqual(@as(u32, 0), try e.value(u32, "TF_DSV41_HEAD_SCREEN", null, 0));
++    for ([_][]const u8{ "0", "4", "5" }) |ok| try check("TF_DSV41_HEAD_SCREEN", ok, true);
++    for ([_][]const u8{ "1", "2", "3", "6", "8", "-1", "bad" }) |bad| try check("TF_DSV41_HEAD_SCREEN", bad, false);
++}
+diff --git a/zig/src/families/deepseek_v41/head_screen.zig b/zig/src/families/deepseek_v41/head_screen.zig
+new file mode 100644
+index 000000000..e96ff7a6d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/head_screen.zig
+@@ -0,0 +1,840 @@
++//! TF_DSV41_HEAD_SCREEN: 0-ULP certified 4-bit / 5-bit GS=64 coalesced Tensor Core shadow LM-head screen
++//! with exact BF16 seed evaluation, fail-closed suspect compaction (greedy + exact min_p), and sparse BF16 rescore.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const environment = @import("sys").environment;
++
++/// Runtime mode controlled by TF_DSV41_HEAD_SCREEN (0=off, 4=4-bit GS=64 TC, 5=5-bit GS=64 TC).
++pub const Mode = enum(u8) {
++    off = 0,
++    q4 = 4,
++    q5 = 5,
++
++    pub fn bits(m: Mode) u8 {
++        return @intFromEnum(m);
++    }
++};
++
++pub fn setting(raw: ?[]const u8) !Mode {
++    const v = try environment.value(u32, "TF_DSV41_HEAD_SCREEN", raw, 0);
++    return switch (v) {
++        0 => .off,
++        4 => .q4,
++        5 => .q5,
++        else => error.InvalidEnvironment,
++    };
++}
++
++/// Off by default; TF_DSV41_HEAD_SCREEN=4 or 5 enables the certified shadow LM-head screen.
++pub fn enabled() !Mode {
++    const v = try environment.read(u32, "TF_DSV41_HEAD_SCREEN", 0);
++    return switch (v) {
++        0 => .off,
++        4 => .q4,
++        5 => .q5,
++        else => error.InvalidEnvironment,
++    };
++}
++
++/// Admission gate for certified shadow LM-head screening (both greedy and exact min_p).
++pub const ScreenGate = struct {
++    mode: Mode,
++    bf16_head: bool,
++    rows: usize,
++    masked: bool,
++    logprobs: bool,
++    penalties: bool,
++    /// Sampling parameters for exact min_p screening.
++    min_p: f32 = 0.0,
++    top_p: f32 = 1.0,
++    top_k: u32 = 0,
++
++    fn commonAllowed(g: ScreenGate) bool {
++        if (g.mode == .off or !g.bf16_head or g.rows == 0) return false;
++        if (g.masked or g.logprobs or g.penalties) return false;
++        return true;
++    }
++
++    /// True iff unmasked, unpenalized greedy argmax can use the certified 0-ULP screen.
++    pub fn greedyAllowed(g: ScreenGate) bool {
++        return g.commonAllowed();
++    }
++
++    /// True iff exact min_p sampling (without top_k / top_p < 1 / penalties / masks) can use the certified screen.
++    pub fn minPAllowed(g: ScreenGate) bool {
++        if (!g.commonAllowed()) return false;
++        if (!std.math.isFinite(g.min_p) or g.min_p <= 0.0 or g.min_p > 1.0) return false;
++        if (!std.math.isFinite(g.top_p) or g.top_p < 1.0) return false;
++        if (g.top_k != 0) return false;
++        return true;
++    }
++};
++
++/// Binary32 unit roundoff u = 2^-24 (IEEE 754 round-to-nearest-even).
++pub const f32_unit_roundoff: f64 = 1.0 / @as(f64, 1 << 24);
++
++/// Higham's gamma_n = (n * u) / (1 - n * u) for n sequential binary32 operations.
++pub fn gamma32(n: usize) f64 {
++    const nu = @as(f64, @floatFromInt(n)) * f32_unit_roundoff;
++    return nu / (1.0 - nu);
++}
++
++/// Exact BF16 MMA accumulation error factor over K dims: >= 2*gamma_K (floored at 1e-3).
++pub fn gammaMma(dims: usize) f64 {
++    return @max(2.0 * gamma32(dims), 1e-3);
++}
++
++/// Shadow TC group-64 MMA + XS + 2*(K/64) FMA + UB FMA factor enclosing scale*q vs bias*XS cancellation.
++pub fn gammaProxy(dims: usize) f64 {
++    return 2.0 * gamma32(64 + 2 * (dims / 64) + 2);
++}
++
++/// Compensates downward rounding of XNORM = sqrtf(fl(sum x_k^2)) and final fmaf(err_norm, XNORM, proxy).
++pub fn normInflate(dims: usize) f64 {
++    return @max(
++        1.0 / ((1.0 - f32_unit_roundoff) * (1.0 - 2.0 * f32_unit_roundoff) * (1.0 - gamma32(dims))),
++        1.002,
++    );
++}
++
++/// Weight norm ceiling keeping finite-XNORM dots << FLT_MAX and x_k^2 underflow error << bound_floor.
++pub const max_row_norm_sum: f64 = 1e9;
++/// Additive floor covering low-magnitude rounding slack in err_norm.
++pub const bound_floor: f64 = 1e-4;
++/// Rows processed per TC m16n8k16 shadow scan chunk.
++pub const tile_rows: usize = 16;
++/// Default suspect compaction buffer capacity before fail-closed fallback to exact dense BF16.
++pub const default_suspect_cap: usize = 32768;
++
++/// Round binary32 to IEEE BF16 (round-to-nearest-even, matching CUDA __float2bfloat16_rn).
++pub fn bf16FromF32(x: f32) u16 {
++    const u: u32 = @bitCast(x);
++    if ((u & 0x7FFFFFFF) > 0x7F800000) return @truncate((u >> 16) | 0x0040); // quiet NaN
++    if ((u & 0x7FFFFFFF) == 0x7F800000) return @truncate(u >> 16); // +-Inf
++    const rounded = u +% 0x7FFF +% ((u >> 16) & 1);
++    return @truncate(rounded >> 16);
++}
++
++pub fn f32FromBf16(b: u16) f32 {
++    return @bitCast(@as(u32, b) << 16);
++}
++
++fn bfRound(x: f32) f32 {
++    return f32FromBf16(bf16FromF32(x));
++}
++
++/// Packs one BF16 vocab row (`dims` elements, multiple of 64) into the coalesced [V/8, KG, 32] Tensor Core layout
++/// for `bits` in {4, 5}, and returns the outward-rounded Higham FP32 upper bound `err_norm`.
++pub fn packRow(
++    dims: usize,
++    row_bf16: []const u8,
++    bits: u8,
++    qlo_tile: []u32, // [KG * 32 * 2] (uint2 per lane)
++    qhi_tile: ?[]u16, // [KG * 32] (5-bit only)
++    sc_tile: []u16, // [KG * 8]
++    bi_tile: []u16, // [KG * 8]
++    n_local: usize,
++) !f32 {
++    if (dims == 0 or dims % 64 != 0 or row_bf16.len != dims * 2 or n_local >= 8) return error.UnexpectedTensor;
++    if (bits != 4 and bits != 5) return error.UnexpectedTensor;
++    const kg = dims / 64;
++    if (qlo_tile.len < kg * 64 or sc_tile.len < kg * 8 or bi_tile.len < kg * 8) return error.UnexpectedTensor;
++    if (bits == 5 and (qhi_tile == null or qhi_tile.?.len < kg * 32)) return error.UnexpectedTensor;
++
++    const top: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
++    var err_sq: f64 = 0;
++    var w_sq: f64 = 0;
++    var q_sq: f64 = 0;
++    var b_sq: f64 = 0;
++
++    for (0..kg) |g| {
++        var v: [64]f32 = undefined;
++        var lo: f32 = std.math.inf(f32);
++        var hi: f32 = -std.math.inf(f32);
++        for (&v, 0..) |*dst, i| {
++            const raw = std.mem.readInt(u16, row_bf16[(g * 64 + i) * 2 ..][0..2], .little);
++            const val = f32FromBf16(raw);
++            if (!std.math.isFinite(val)) return error.UnexpectedTensor;
++            dst.* = val;
++            lo = @min(lo, val);
++            hi = @max(hi, val);
++        }
++        var sc: f32 = (hi - lo) / top;
++        var bi: f32 = lo;
++        var q: [64]f32 = undefined;
++        for (0..3) |pass| {
++            sc = bfRound(sc);
++            bi = bfRound(bi);
++            for (&q, v) |*c, x| {
++                c.* = if (sc > 0) std.math.clamp(@round((x - bi) / sc), 0, top) else 0;
++            }
++            if (pass == 2) break;
++            var sq: f32 = 0;
++            var sx: f32 = 0;
++            var sqq: f32 = 0;
++            var sqx: f32 = 0;
++            for (q, v) |c, x| {
++                sq += c;
++                sx += x;
++                sqq += c * c;
++                sqx += c * x;
++            }
++            const det = 64.0 * sqq - sq * sq;
++            if (det <= 0) break;
++            sc = (64.0 * sqx - sq * sx) / det;
++            bi = (sx - sc * sq) / 64.0;
++            if (!(sc > 0)) break;
++        }
++        sc = bfRound(sc);
++        bi = bfRound(bi);
++        if (!std.math.isFinite(sc) or !std.math.isFinite(bi)) return error.UnexpectedTensor;
++
++        sc_tile[g * 8 + n_local] = bf16FromF32(sc);
++        bi_tile[g * 8 + n_local] = bf16FromF32(bi);
++
++        const sc64: f64 = sc;
++        const bi64: f64 = bi;
++        b_sq += 64.0 * bi64 * bi64;
++
++        for (0..4) |kt| {
++            var wlo0: u32 = 0;
++            var wlo1: u32 = 0;
++            var whi: u16 = 0;
++            for (0..8) |j| {
++                const idx0 = kt * 16 + j;
++                const idx1 = kt * 16 + 8 + j;
++                const q0: u32 = @intFromFloat(q[idx0]);
++                const q1: u32 = @intFromFloat(q[idx1]);
++                wlo0 |= (q0 & 0xF) << @intCast(4 * j);
++                wlo1 |= (q1 & 0xF) << @intCast(4 * j);
++                if (bits == 5) {
++                    if ((q0 & 0x10) != 0) whi |= @as(u16, 1) << @intCast(j);
++                    if ((q1 & 0x10) != 0) whi |= @as(u16, 1) << @intCast(8 + j);
++                }
++                const o0: f64 = v[idx0];
++                const o1: f64 = v[idx1];
++                const qt0: f64 = sc64 * @as(f64, @floatFromInt(q0));
++                const qt1: f64 = sc64 * @as(f64, @floatFromInt(q1));
++                const d0 = o0 - (qt0 + bi64);
++                const d1 = o1 - (qt1 + bi64);
++                err_sq += d0 * d0 + d1 * d1;
++                w_sq += o0 * o0 + o1 * o1;
++                q_sq += qt0 * qt0 + qt1 * qt1;
++            }
++            const lane = n_local * 4 + kt;
++            const slot = (g * 32 + lane) * 2;
++            qlo_tile[slot] = wlo0;
++            qlo_tile[slot + 1] = wlo1;
++            if (bits == 5) qhi_tile.?[g * 32 + lane] = whi;
++        }
++    }
++
++    const err_n = @sqrt(err_sq);
++    const w_n = @sqrt(w_sq);
++    const q_n = @sqrt(q_sq);
++    const b_n = @sqrt(b_sq);
++    const norm_sum = err_n + w_n + q_n + b_n;
++    if (!std.math.isFinite(norm_sum) or norm_sum > max_row_norm_sum) return error.UnexpectedTensor;
++
++    const bound64 = normInflate(dims) * (err_n + gammaMma(dims) * w_n + gammaProxy(dims) * (q_n + b_n)) + bound_floor;
++    if (!std.math.isFinite(bound64)) return error.UnexpectedTensor;
++    var raw_bound: f32 = @floatCast(bound64);
++    if (@as(f64, raw_bound) < bound64) raw_bound = std.math.nextAfter(f32, raw_bound, std.math.inf(f32));
++    return std.math.nextAfter(f32, raw_bound, std.math.inf(f32));
++}
++
++/// Resolved CUDA kernel handles from `head_screen.cu` (dsv41_head_screen optional fatbin).
++pub const Functions = struct {
++    xs_norm: cuda.Function,
++    proxy4_tc16: cuda.Function,
++    proxy5_tc16: cuda.Function,
++    seed_eval: cuda.Function,
++    compact_suspects: cuda.Function,
++    sparse_rescore: cuda.Function,
++    unpack_best: cuda.Function,
++
++    pub fn resolve(mod: cuda.Module) !Functions {
++        return .{
++            .xs_norm = try mod.function("dsv41_hs_xs_norm"),
++            .proxy4_tc16 = try mod.function("dsv41_hs_proxy4_tc16"),
++            .proxy5_tc16 = try mod.function("dsv41_hs_proxy5_tc16"),
++            .seed_eval = try mod.function("dsv41_hs_seed_eval"),
++            .compact_suspects = try mod.function("dsv41_hs_compact_suspects"),
++            .sparse_rescore = try mod.function("dsv41_hs_sparse_rescore"),
++            .unpack_best = try mod.function("dsv41_hs_unpack_best"),
++        };
++    }
++};
++
++/// Result of a certified shadow screen call; `certified == false` signals fail-closed fallback to exact dense BF16.
++pub const ScreenResult = struct {
++    certified: bool,
++    suspect_count: u32,
++};
++
++/// Certified 4-bit / 5-bit shadow LM-head state for one rank's BF16 head shard `[vocab, dims]`.
++pub const Screen = struct {
++    mode: Mode,
++    vocab: usize,
++    dims: usize,
++    cap: usize,
++    fns: Functions,
++    qlo_t: cuda.DeviceBuffer,
++    qhi_t: ?cuda.DeviceBuffer,
++    sc_t: cuda.DeviceBuffer,
++    bi_t: cuda.DeviceBuffer,
++    err_norm: cuda.DeviceBuffer,
++    xs: cuda.DeviceBuffer,
++    xnorm: cuda.DeviceBuffer,
++    seed_u64: cuda.DeviceBuffer,
++    seed_exact: cuda.DeviceBuffer,
++    best_u64: cuda.DeviceBuffer,
++    ub_out: cuda.DeviceBuffer,
++    susp_m: cuda.DeviceBuffer,
++    susp_col: cuda.DeviceBuffer,
++    susp_logits: cuda.DeviceBuffer,
++    susp_count: cuda.DeviceBuffer,
++    overflow_flag: cuda.DeviceBuffer,
++
++    pub fn init(
++        gpa: std.mem.Allocator,
++        driver: *const cuda.Driver,
++        fns: Functions,
++        mode: Mode,
++        vocab: usize,
++        dims: usize,
++        head_bf16_bytes: []const u8,
++        suspect_cap: usize,
++    ) !*Screen {
++        if (mode == .off or vocab == 0 or dims == 0 or dims % 64 != 0 or suspect_cap == 0) return error.UnexpectedTensor;
++        if (head_bf16_bytes.len != vocab * dims * 2) return error.UnexpectedTensor;
++
++        const kg = dims / 64;
++        const nt8 = (vocab + 7) / 8;
++        const bits = mode.bits();
++
++        const qlo = try gpa.alloc(u32, nt8 * kg * 64);
++        defer gpa.free(qlo);
++        @memset(qlo, 0);
++
++        const qhi: ?[]u16 = if (bits == 5) blk: {
++            const buf = try gpa.alloc(u16, nt8 * kg * 32);
++            @memset(buf, 0);
++            break :blk buf;
++        } else null;
++        defer if (qhi) |b| gpa.free(b);
++
++        const sc_buf = try gpa.alloc(u16, nt8 * kg * 8);
++        defer gpa.free(sc_buf);
++        @memset(sc_buf, 0);
++
++        const bi_buf = try gpa.alloc(u16, nt8 * kg * 8);
++        defer gpa.free(bi_buf);
++        @memset(bi_buf, 0);
++
++        const err_buf = try gpa.alloc(f32, vocab);
++        defer gpa.free(err_buf);
++        @memset(err_buf, 0);
++
++        var failed = std.atomic.Value(bool).init(false);
++        const Ctx = struct {
++            rows: []const u8,
++            dims: usize,
++            kg: usize,
++            bits: u8,
++            qlo: []u32,
++            qhi: ?[]u16,
++            sc: []u16,
++            bi: []u16,
++            err: []f32,
++            failed: *std.atomic.Value(bool),
++        };
++        const ctx: Ctx = .{
++            .rows = head_bf16_bytes,
++            .dims = dims,
++            .kg = kg,
++            .bits = bits,
++            .qlo = qlo,
++            .qhi = qhi,
++            .sc = sc_buf,
++            .bi = bi_buf,
++            .err = err_buf,
++            .failed = &failed,
++        };
++        const Job = struct {
++            c: Ctx,
++            t0: usize,
++            t1: usize,
++            vocab: usize,
++            fn run(j: @This()) void {
++                for (j.t0..j.t1) |tile8| {
++                    if (j.c.failed.load(.acquire)) return;
++                    const qlo_slice = j.c.qlo[tile8 * j.c.kg * 64 ..][0 .. j.c.kg * 64];
++                    const qhi_slice: ?[]u16 = if (j.c.qhi) |qh| qh[tile8 * j.c.kg * 32 ..][0 .. j.c.kg * 32] else null;
++                    const sc_slice = j.c.sc[tile8 * j.c.kg * 8 ..][0 .. j.c.kg * 8];
++                    const bi_slice = j.c.bi[tile8 * j.c.kg * 8 ..][0 .. j.c.kg * 8];
++                    for (0..8) |nl| {
++                        const row = tile8 * 8 + nl;
++                        if (row >= j.vocab) break;
++                        j.c.err[row] = packRow(
++                            j.c.dims,
++                            j.c.rows[row * j.c.dims * 2 ..][0 .. j.c.dims * 2],
++                            j.c.bits,
++                            qlo_slice,
++                            qhi_slice,
++                            sc_slice,
++                            bi_slice,
++                            nl,
++                        ) catch {
++                            j.c.failed.store(true, .release);
++                            return;
++                        };
++                    }
++                }
++            }
++        };
++        const nt: usize = @min(8, nt8);
++        var handles: [8]?std.Thread = @splat(null);
++        for (0..nt) |ti| {
++            const t0 = nt8 * ti / nt;
++            const t1 = nt8 * (ti + 1) / nt;
++            if (ti + 1 == nt) {
++                Job.run(.{ .c = ctx, .t0 = t0, .t1 = t1, .vocab = vocab });
++            } else {
++                handles[ti] = std.Thread.spawn(.{}, Job.run, .{Job{ .c = ctx, .t0 = t0, .t1 = t1, .vocab = vocab }}) catch blk: {
++                    Job.run(.{ .c = ctx, .t0 = t0, .t1 = t1, .vocab = vocab });
++                    break :blk null;
++                };
++            }
++        }
++        for (handles) |h| if (h) |th| th.join();
++        if (failed.load(.acquire)) return error.UnexpectedTensor;
++
++        const out = try gpa.create(Screen);
++        errdefer gpa.destroy(out);
++        out.* = .{
++            .mode = mode,
++            .vocab = vocab,
++            .dims = dims,
++            .cap = suspect_cap,
++            .fns = fns,
++            .qlo_t = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(qlo)),
++            .qhi_t = null,
++            .sc_t = undefined,
++            .bi_t = undefined,
++            .err_norm = undefined,
++            .xs = undefined,
++            .xnorm = undefined,
++            .seed_u64 = undefined,
++            .seed_exact = undefined,
++            .best_u64 = undefined,
++            .ub_out = undefined,
++            .susp_m = undefined,
++            .susp_col = undefined,
++            .susp_logits = undefined,
++            .susp_count = undefined,
++            .overflow_flag = undefined,
++        };
++        errdefer out.qlo_t.free();
++
++        if (qhi) |qh| out.qhi_t = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(qh));
++        errdefer if (out.qhi_t) |*b| b.free();
++
++        out.sc_t = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(sc_buf));
++        errdefer out.sc_t.free();
++        out.bi_t = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(bi_buf));
++        errdefer out.bi_t.free();
++        out.err_norm = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(err_buf));
++        errdefer out.err_norm.free();
++
++        out.xs = try cuda.DeviceBuffer.alloc(driver, tile_rows * kg * 4);
++        errdefer out.xs.free();
++        out.xnorm = try cuda.DeviceBuffer.alloc(driver, tile_rows * 4);
++        errdefer out.xnorm.free();
++        out.seed_u64 = try cuda.DeviceBuffer.alloc(driver, tile_rows * 8);
++        errdefer out.seed_u64.free();
++        out.seed_exact = try cuda.DeviceBuffer.alloc(driver, tile_rows * 4);
++        errdefer out.seed_exact.free();
++        out.best_u64 = try cuda.DeviceBuffer.alloc(driver, tile_rows * 8);
++        errdefer out.best_u64.free();
++        out.ub_out = try cuda.DeviceBuffer.alloc(driver, tile_rows * vocab * 4);
++        errdefer out.ub_out.free();
++        out.susp_m = try cuda.DeviceBuffer.alloc(driver, suspect_cap * 4);
++        errdefer out.susp_m.free();
++        out.susp_col = try cuda.DeviceBuffer.alloc(driver, suspect_cap * 4);
++        errdefer out.susp_col.free();
++        out.susp_logits = try cuda.DeviceBuffer.alloc(driver, suspect_cap * 4);
++        errdefer out.susp_logits.free();
++        out.susp_count = try cuda.DeviceBuffer.alloc(driver, 4);
++        errdefer out.susp_count.free();
++        out.overflow_flag = try cuda.DeviceBuffer.alloc(driver, 4);
++        return out;
++    }
++
++    pub fn deinit(sc: *Screen, gpa: std.mem.Allocator) void {
++        sc.overflow_flag.free();
++        sc.susp_count.free();
++        sc.susp_logits.free();
++        sc.susp_col.free();
++        sc.susp_m.free();
++        sc.ub_out.free();
++        sc.best_u64.free();
++        sc.seed_exact.free();
++        sc.seed_u64.free();
++        sc.xnorm.free();
++        sc.xs.free();
++        sc.err_norm.free();
++        sc.bi_t.free();
++        sc.sc_t.free();
++        if (sc.qhi_t) |*b| b.free();
++        sc.qlo_t.free();
++        gpa.destroy(sc);
++    }
++
++    /// Launches the 4-stage certified 0-ULP screen for `m` rows (1..16) with `log_min_p` (0.0 for greedy,
++    /// ln(min_p) <= 0.0 for exact min_p). Writes `[m, 4]` fp32 best output when `best_out_ptr != 0`, and writes
++    /// exact BF16 suspect logits when `write_suspect_logits == true`. Returns `certified = false` if `overflow_flag != 0`.
++    pub fn runTile(
++        sc: *const Screen,
++        stream: cuda.Stream,
++        x_ptr: u64,
++        w_bf16_ptr: u64,
++        best_out_ptr: u64,
++        m: usize,
++        log_min_p: f32,
++        write_suspect_logits: bool,
++    ) !ScreenResult {
++        if (m == 0 or m > tile_rows) return error.UnexpectedTensor;
++        try sc.seed_u64.fill8(0, stream.handle);
++        try sc.susp_count.fill8(0, stream.handle);
++        try sc.overflow_flag.fill8(0, stream.handle);
++
++        {
++            var a: cuda.Args = .{};
++            a.add(x_ptr);
++            a.add(sc.xs.ptr);
++            a.add(sc.xnorm.ptr);
++            a.add(@as(c_int, @intCast(sc.dims)));
++            try cuda.launch.launch(sc.fns.xs_norm, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, stream, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(x_ptr);
++            a.add(sc.xs.ptr);
++            a.add(sc.xnorm.ptr);
++            a.add(sc.qlo_t.ptr);
++            if (sc.mode == .q5) a.add(sc.qhi_t.?.ptr);
++            a.add(sc.sc_t.ptr);
++            a.add(sc.bi_t.ptr);
++            a.add(sc.err_norm.ptr);
++            a.add(sc.seed_u64.ptr);
++            a.add(sc.ub_out.ptr);
++            a.add(@as(c_int, @intCast(m)));
++            a.add(@as(c_int, @intCast(sc.vocab)));
++            a.add(@as(c_int, @intCast(sc.dims)));
++            const f = if (sc.mode == .q5) sc.fns.proxy5_tc16 else sc.fns.proxy4_tc16;
++            const grid_x: u32 = @intCast((sc.vocab + 31) / 32);
++            try cuda.launch.launch(f, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 128 } }, stream, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(x_ptr);
++            a.add(w_bf16_ptr);
++            a.add(sc.seed_u64.ptr);
++            a.add(sc.seed_exact.ptr);
++            a.add(sc.best_u64.ptr);
++            a.add(@as(c_int, @intCast(sc.dims)));
++            try cuda.launch.launch(sc.fns.seed_eval, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, stream, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(sc.ub_out.ptr);
++            a.add(sc.seed_exact.ptr);
++            a.add(sc.xnorm.ptr);
++            a.add(log_min_p);
++            a.add(sc.susp_m.ptr);
++            a.add(sc.susp_col.ptr);
++            a.add(sc.susp_count.ptr);
++            a.add(sc.overflow_flag.ptr);
++            a.add(@as(c_int, @intCast(m)));
++            a.add(@as(c_int, @intCast(sc.vocab)));
++            a.add(@as(c_int, @intCast(sc.cap)));
++            const grid_x: u32 = @intCast((sc.vocab + 255) / 256);
++            try cuda.launch.launch(sc.fns.compact_suspects, .{ .grid = .{ .x = grid_x, .y = @intCast(m) }, .block = .{ .x = 256 } }, stream, &a);
++        }
++        {
++            var a: cuda.Args = .{};
++            a.add(x_ptr);
++            a.add(w_bf16_ptr);
++            a.add(sc.susp_m.ptr);
++            a.add(sc.susp_col.ptr);
++            a.add(sc.susp_count.ptr);
++            a.add(sc.overflow_flag.ptr);
++            a.add(sc.best_u64.ptr);
++            a.add(if (write_suspect_logits) sc.susp_logits.ptr else @as(u64, 0));
++            a.add(@as(c_int, @intCast(sc.dims)));
++            a.add(@as(c_int, @intCast(sc.cap)));
++            try cuda.launch.launch(sc.fns.sparse_rescore, .{ .grid = .{ .x = 192 }, .block = .{ .x = 128 } }, stream, &a);
++        }
++        if (best_out_ptr != 0) {
++            var a: cuda.Args = .{};
++            a.add(sc.best_u64.ptr);
++            a.add(best_out_ptr);
++            a.add(@as(c_int, @intCast(m)));
++            try cuda.launch.launch(sc.fns.unpack_best, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, stream, &a);
++        }
++
++        try stream.d.check(stream.d.api.cuStreamSynchronize(stream.handle), "cuStreamSynchronize");
++        var ovf: i32 = 0;
++        var cnt: i32 = 0;
++        try sc.overflow_flag.download(0, std.mem.asBytes(&ovf));
++        try sc.susp_count.download(0, std.mem.asBytes(&cnt));
++        return .{
++            .certified = (ovf == 0),
++            .suspect_count = if (cnt > 0) @intCast(cnt) else 0,
++        };
++    }
++
++    /// Certified unmasked greedy argmax across `rows` rows (tiled in chunks of 16).
++    /// Returns `false` if any tile overflowed suspect capacity (fail-closed -> caller runs exact dense BF16).
++    pub fn screenGreedy(
++        sc: *const Screen,
++        stream: cuda.Stream,
++        x_base: u64,
++        w_bf16_ptr: u64,
++        best_out_base: u64,
++        rows: usize,
++    ) !bool {
++        var r0: usize = 0;
++        while (r0 < rows) : (r0 += tile_rows) {
++            const m = @min(tile_rows, rows - r0);
++            const res = try sc.runTile(
++                stream,
++                x_base + r0 * sc.dims * 2,
++                w_bf16_ptr,
++                best_out_base + r0 * 16,
++                m,
++                0.0,
++                false,
++            );
++            if (!res.certified) return false;
++        }
++        return true;
++    }
++
++    /// Certified exact min_p screening for one tile (`1..16` rows); caller reads `susp_m/susp_col/susp_logits[0..suspect_count]`.
++    pub fn screenMinP(
++        sc: *const Screen,
++        stream: cuda.Stream,
++        x_ptr: u64,
++        w_bf16_ptr: u64,
++        best_out_ptr: u64,
++        m: usize,
++        min_p: f32,
++    ) !ScreenResult {
++        if (!std.math.isFinite(min_p) or min_p <= 0.0 or min_p > 1.0) return .{ .certified = false, .suspect_count = 0 };
++        const log_min_p: f32 = @floatCast(@log(@as(f64, min_p)));
++        return sc.runTile(stream, x_ptr, w_bf16_ptr, best_out_ptr, m, log_min_p, true);
++    }
++};
++
++// -----------------------------------------------------------------------------------------------------------------
++// Host unit tests (no CUDA device required)
++
++fn evalPackedProxy(
++    dims: usize,
++    x_bf16: []const u16,
++    bits: u8,
++    qlo_tile: []const u32,
++    qhi_tile: ?[]const u16,
++    sc_tile: []const u16,
++    bi_tile: []const u16,
++    n_local: usize,
++) struct { exact_dot: f32, proxy_dot: f32, xnorm: f32 } {
++    const kg = dims / 64;
++    var exact_acc: f32 = 0;
++    var proxy_acc: f32 = 0;
++    var xsq: f32 = 0;
++    for (0..kg) |g| {
++        const sc = f32FromBf16(sc_tile[g * 8 + n_local]);
++        const bi = f32FromBf16(bi_tile[g * 8 + n_local]);
++        var xs: f32 = 0;
++        var qdot: f32 = 0;
++        for (0..4) |kt| {
++            const lane = n_local * 4 + kt;
++            const wlo0 = qlo_tile[(g * 32 + lane) * 2];
++            const wlo1 = qlo_tile[(g * 32 + lane) * 2 + 1];
++            const whi: u32 = if (bits == 5) qhi_tile.?[g * 32 + lane] else 0;
++            for (0..8) |j| {
++                const idx0 = g * 64 + kt * 16 + j;
++                const idx1 = g * 64 + kt * 16 + 8 + j;
++                const x0 = f32FromBf16(x_bf16[idx0]);
++                const x1 = f32FromBf16(x_bf16[idx1]);
++                xs += x0 + x1;
++                xsq += x0 * x0 + x1 * x1;
++                const q0: u32 = ((wlo0 >> @intCast(4 * j)) & 0xF) | (if (bits == 5) (((whi >> @intCast(j)) & 1) << 4) else 0);
++                const q1: u32 = ((wlo1 >> @intCast(4 * j)) & 0xF) | (if (bits == 5) (((whi >> @intCast(8 + j)) & 1) << 4) else 0);
++                qdot += x0 * @as(f32, @floatFromInt(q0)) + x1 * @as(f32, @floatFromInt(q1));
++            }
++        }
++        proxy_acc = @mulAdd(f32, sc, qdot, @mulAdd(f32, bi, xs, proxy_acc));
++    }
++    _ = &exact_acc;
++    return .{ .exact_dot = exact_acc, .proxy_dot = proxy_acc, .xnorm = @sqrt(xsq) };
++}
++
++test "head_screen: TF_DSV41_HEAD_SCREEN accepts only 0, 4, 5 and defaults off" {
++    const t = std.testing;
++    try t.expectEqual(Mode.off, try setting(null));
++    try t.expectEqual(Mode.off, try setting(""));
++    try t.expectEqual(Mode.off, try setting("0"));
++    try t.expectEqual(Mode.q4, try setting("4"));
++    try t.expectEqual(Mode.q5, try setting("5"));
++    for ([_][]const u8{ "1", "2", "3", "6", "8", "-1", "true", "4b", "bad" }) |bad| {
++        try t.expectError(error.InvalidEnvironment, setting(bad));
++    }
++}
++
++test "head_screen: ScreenGate enforces BF16 head, unmasked/unpenalized, and exact min_p constraints" {
++    const t = std.testing;
++    const base: ScreenGate = .{
++        .mode = .q4,
++        .bf16_head = true,
++        .rows = 8,
++        .masked = false,
++        .logprobs = false,
++        .penalties = false,
++        .min_p = 0.05,
++        .top_p = 1.0,
++        .top_k = 0,
++    };
++    try t.expect(base.greedyAllowed());
++    try t.expect(base.minPAllowed());
++
++    var off = base;
++    off.mode = .off;
++    try t.expect(!off.greedyAllowed());
++    try t.expect(!off.minPAllowed());
++
++    var exl3 = base;
++    exl3.bf16_head = false;
++    try t.expect(!exl3.greedyAllowed());
++
++    var masked = base;
++    masked.masked = true;
++    try t.expect(!masked.greedyAllowed());
++    try t.expect(!masked.minPAllowed());
++
++    var lp = base;
++    lp.logprobs = true;
++    try t.expect(!lp.greedyAllowed());
++
++    var pen = base;
++    pen.penalties = true;
++    try t.expect(!pen.greedyAllowed());
++
++    var top_p = base;
++    top_p.top_p = 0.95;
++    try t.expect(top_p.greedyAllowed());
++    try t.expect(!top_p.minPAllowed());
++
++    var top_k = base;
++    top_k.top_k = 40;
++    try t.expect(!top_k.minPAllowed());
++
++    var zero_minp = base;
++    zero_minp.min_p = 0.0;
++    try t.expect(!zero_minp.minPAllowed());
++
++    var nan_minp = base;
++    nan_minp.min_p = std.math.nan(f32);
++    try t.expect(!nan_minp.minPAllowed());
++}
++
++test "head_screen: 4-bit and 5-bit coalesced TC packRow satisfies Higham certified upper bound" {
++    const t = std.testing;
++    const dims: usize = 256;
++    const kg = dims / 64;
++    var prng = std.Random.DefaultPrng.init(0x5eed1214);
++    const rnd = prng.random();
++
++    var row_bytes: [dims * 2]u8 = undefined;
++    var w_f32: [dims]f32 = undefined;
++    var x_bf16: [dims]u16 = undefined;
++
++    for (0..4) |pattern| {
++        for (0..dims) |k| {
++            const v: f32 = switch (pattern) {
++                0 => 0.0, // all-zero row
++                1 => (rnd.float(f32) * 2.0 - 1.0) * 0.15, // Gaussian-like dense head row
++                2 => if (k == 7) 18.5 else if (k == 131) -21.25 else (rnd.float(f32) * 2.0 - 1.0) * 0.05, // strong outliers
++                else => @as(f32, @floatFromInt(@as(i32, @intCast(k % 19)) - 9)) * 0.03125, // structured steps
++            };
++            const b = bf16FromF32(v);
++            std.mem.writeInt(u16, row_bytes[k * 2 ..][0..2], b, .little);
++            w_f32[k] = f32FromBf16(b);
++        }
++
++        var qlo4: [kg * 64]u32 = @splat(0);
++        var sc4: [kg * 8]u16 = @splat(0);
++        var bi4: [kg * 8]u16 = @splat(0);
++        const err4 = try packRow(dims, &row_bytes, 4, &qlo4, null, &sc4, &bi4, pattern % 8);
++
++        var qlo5: [kg * 64]u32 = @splat(0);
++        var qhi5: [kg * 32]u16 = @splat(0);
++        var sc5: [kg * 8]u16 = @splat(0);
++        var bi5: [kg * 8]u16 = @splat(0);
++        const err5 = try packRow(dims, &row_bytes, 5, &qlo5, &qhi5, &sc5, &bi5, pattern % 8);
++
++        // 5-bit strictly tightens the certified error bound on dense and multi-level rows
++        // (~0.50x on Gaussian rows; exact on 19-level structured rows where 4-bit saturates at 16 levels).
++        if (pattern == 1 or pattern == 3) {
++            try t.expect(err5 < err4 * 0.65);
++        }
++
++        // Verify certified upper bound holds on random and adversarial (aligned with residual) activations.
++        for (0..12) |trial| {
++            var exact_dot: f32 = 0;
++            for (0..dims) |k| {
++                const xv: f32 = if (trial == 0) w_f32[k] else if (trial == 1) -w_f32[k] else (rnd.float(f32) * 2.0 - 1.0) * 1.5;
++                x_bf16[k] = bf16FromF32(xv);
++                exact_dot += f32FromBf16(x_bf16[k]) * w_f32[k];
++            }
++            const exact_bf16 = bfRound(exact_dot);
++            const r4 = evalPackedProxy(dims, &x_bf16, 4, &qlo4, null, &sc4, &bi4, pattern % 8);
++            const r5 = evalPackedProxy(dims, &x_bf16, 5, &qlo5, &qhi5, &sc5, &bi5, pattern % 8);
++            const ub4 = @mulAdd(f32, err4, r4.xnorm, r4.proxy_dot);
++            const ub5 = @mulAdd(f32, err5, r5.xnorm, r5.proxy_dot);
++            try t.expect(ub4 >= exact_bf16);
++            try t.expect(ub5 >= exact_bf16);
++            try t.expect(ub4 >= exact_dot);
++            try t.expect(ub5 >= exact_dot);
++        }
++    }
++}
++
++test "head_screen: packRow rejects non-finite weights and extreme norm overflow" {
++    const t = std.testing;
++    const dims: usize = 64;
++    var row_bytes: [dims * 2]u8 = @splat(0);
++    var qlo: [64]u32 = @splat(0);
++    var sc: [8]u16 = @splat(0);
++    var bi: [8]u16 = @splat(0);
++
++    // NaN weight
++    std.mem.writeInt(u16, row_bytes[0..2], 0x7FC0, .little);
++    try t.expectError(error.UnexpectedTensor, packRow(dims, &row_bytes, 4, &qlo, null, &sc, &bi, 0));
++
++    // +Inf weight
++    std.mem.writeInt(u16, row_bytes[0..2], 0x7F80, .little);
++    try t.expectError(error.UnexpectedTensor, packRow(dims, &row_bytes, 4, &qlo, null, &sc, &bi, 0));
++
++    // Extreme finite magnitude exceeding max_row_norm_sum
++    std.mem.writeInt(u16, row_bytes[0..2], bf16FromF32(1e12), .little);
++    try t.expectError(error.UnexpectedTensor, packRow(dims, &row_bytes, 4, &qlo, null, &sc, &bi, 0));
++
++    // Unsupported bitwidth
++    std.mem.writeInt(u16, row_bytes[0..2], bf16FromF32(1.0), .little);
++    try t.expectError(error.UnexpectedTensor, packRow(dims, &row_bytes, 3, &qlo, null, &sc, &bi, 0));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index a3fa31bab..57b786744 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -11,6 +11,7 @@ pub const replay = @import("kernels_replay.zig");
+ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ pub const plain_blas = @import("plain_blas.zig");
++pub const head_screen = @import("head_screen.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -69,6 +70,12 @@ const X3gmFp8Blob = struct {
+ };
+ pub const x3gm_fp8_image: []const u8 = &X3gmFp8Blob.bytes;
+ 
++/// head_screen.cu (TF_DSV41_HEAD_SCREEN=4|5): optional 0-ULP certified 4-bit/5-bit TC shadow LM-head screen fatbin.
++const HeadScreenBlob = struct {
++    pub const bytes align(16) = @embedFile("dsv41_fatbin_dsv41_head_screen").*;
++};
++pub const head_screen_image: []const u8 = &HeadScreenBlob.bytes;
++
+ /// The release-format images (sm_121a only, zig/build/dsv41_units.zig `release`); empty when the build has none.
+ pub const release_images = struct {
+     pub const proj: []const u8 = &Blob("dsv41_fatbin_dsv41_rel").bytes;
+@@ -102,6 +109,8 @@ pub const Kernels = struct {
+     plain_blas: ?*plain_blas.PlainBlas = null,
+     pfd_fp8_scratch: ?*ops.PfdFp8Scratch = null,
+     x3gm_fp8_mod: ?cuda.Module = null,
++    head_screen_mod: ?cuda.Module = null,
++    head_screen_fns: ?head_screen.Functions = null,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -113,6 +122,8 @@ pub const Kernels = struct {
+         k.plain_blas = null;
+         k.pfd_fp8_scratch = null;
+         k.x3gm_fp8_mod = null;
++        k.head_screen_mod = null;
++        k.head_screen_fns = null;
+         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
+         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
+         var loaded: usize = 0;
+@@ -134,6 +145,8 @@ pub const Kernels = struct {
+         errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
+         try k.loadX3gmFp8(d, optin);
+         errdefer if (k.x3gm_fp8_mod) |*xm| xm.unload();
++        try k.loadHeadScreen(d);
++        errdefer if (k.head_screen_mod) |*hm| hm.unload();
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+@@ -178,6 +191,21 @@ pub const Kernels = struct {
+         std.log.scoped(.dsv41).info("x3gm fp8: native QMMA.16832 routed MoE prefill loaded (TF_DSV41_PF_MOE_FP8=1)", .{});
+     }
+ 
++    /// TF_DSV41_HEAD_SCREEN=4|5: load optional certified shadow LM-head screen fatbin.
++    pub fn loadHeadScreen(k: *Kernels, d: *const cuda.Driver) !void {
++        const mode = try head_screen.enabled();
++        if (mode == .off) return;
++        if (head_screen_image.len == 0) {
++            std.log.scoped(.dsv41).warn("head screen: TF_DSV41_HEAD_SCREEN={d} requested but binary was built without dsv41_head_screen fatbin; staying on full BF16 head", .{mode.bits()});
++            return;
++        }
++        var m = try cuda.Module.load(d, head_screen_image);
++        errdefer m.unload();
++        k.head_screen_fns = try head_screen.Functions.resolve(m);
++        k.head_screen_mod = m;
++        std.log.scoped(.dsv41).info("head screen: 0-ULP certified {d}-bit GS=64 TC shadow LM-head screen loaded (TF_DSV41_HEAD_SCREEN={d})", .{ mode.bits(), mode.bits() });
++    }
++
+     /// TF_DSV41_LIN2: lin2.cu's module and instances (dense.Ops); refused when the build has no lin2 fatbin.
+     pub fn loadLin2(k: *Kernels, d: *const cuda.Driver, mode: dense.Lin2Mode) !void {
+         if (!mode.lanes and !mode.linear and !mode.cluster) return;
+@@ -225,6 +253,7 @@ pub const Kernels = struct {
+         if (k.plain_blas) |pb| pb.deinit();
+         if (k.pfd_fp8_scratch) |sc| sc.deinit();
+         if (k.x3gm_fp8_mod) |*xm| xm.unload();
++        if (k.head_screen_mod) |*hm| hm.unload();
+         if (k.rel) |*r| r.unload();
+         if (k.dense.lin2) |*l| l.module.unload();
+         for (&k.mods) |*m| m.unload();
+@@ -266,6 +295,7 @@ test {
+     std.testing.refAllDecls(ops.Functions);
+     std.testing.refAllDecls(release);
+     std.testing.refAllDecls(release.Ops);
++    std.testing.refAllDecls(head_screen);
+ }
+ 
+ test {
+@@ -275,6 +305,7 @@ test {
+     _ = exl3;
+     _ = kv_glue;
+     _ = release;
++    _ = head_screen;
+     _ = @import("release_split.zig");
+     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
+     _ = @import("kernels_shapes.zig");
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb6424..8d3241923 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -173,6 +173,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
++    .{ .name = "TF_DSV41_HEAD_SCREEN", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 4, 5 }, .forms = "0 (off), 4 (4-bit GS=64 TC certified shadow LM-head screen), or 5 (5-bit GS=64 TC certified shadow LM-head screen)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
