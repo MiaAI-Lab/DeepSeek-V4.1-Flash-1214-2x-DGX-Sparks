@@ -1,0 +1,75 @@
+Subject: [PATCH] dsv41: use warp exchanges for the 512-position sorting network
+
+Group the in-warp strides and retain barriers at every cross-warp exchange.
+The opt-in kernel keeps all other lengths on the original path.
+
+diff --git a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+index 202a6a33..9e1098d6 100644
+--- a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+@@ -157,16 +157,57 @@ extern "C" __global__ void __launch_bounds__(NT) tf_dsv41_top_cached(const long
+     for (int i = c + tid; i < m; i += NT) pos_sh[i] = 0x7FFFFFFF;
+     __syncthreads();
+-    for (int size = 2; size <= m; size <<= 1) {
+-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+-            for (int i = tid; i < m; i += NT) {
+-                const int j = i ^ stride;
+-                if (j > i) {
+-                    const bool asc = (i & size) == 0;
+-                    const int a = pos_sh[i], b = pos_sh[j];
+-                    if (asc ? a > b : a < b) { pos_sh[i] = b; pos_sh[j] = a; }
++    if (c == 512) {
++        // The 512 active threads are complete warps. All threads reach every CTA barrier.
++        if (tid < 512) {
++            int x = pos_sh[tid];
++            #pragma unroll
++            for (int size = 2; size <= 32; size <<= 1) {
++                #pragma unroll
++                for (int d = size / 2; d; d >>= 1) {
++                    const int other = __shfl_xor_sync(0xffffffffu, x, d);
++                    const bool low = ((tid & size) == 0) == ((tid & d) == 0);
++                    x = low ? min(x, other) : max(x, other);
+                 }
+             }
++            pos_sh[tid] = x;
++        }
++        __syncthreads();
++        for (int size = 64; size <= 512; size <<= 1) {
++            for (int d = size / 2; d >= 32; d >>= 1) {
++                if (tid < 512 && !(tid & d)) {
++                    const int peer = tid + d;
++                    const int a = pos_sh[tid], b = pos_sh[peer];
++                    const bool asc = (tid & size) == 0;
++                    pos_sh[tid] = asc ? min(a, b) : max(a, b);
++                    pos_sh[peer] = asc ? max(a, b) : min(a, b);
++                }
++                __syncthreads();
++            }
++            if (tid < 512) {
++                int x = pos_sh[tid];
++                #pragma unroll
++                for (int d = 16; d; d >>= 1) {
++                    const int other = __shfl_xor_sync(0xffffffffu, x, d);
++                    const bool low = ((tid & size) == 0) == ((tid & d) == 0);
++                    x = low ? min(x, other) : max(x, other);
++                }
++                pos_sh[tid] = x;
++            }
+             __syncthreads();
+         }
++    } else {
++        for (int size = 2; size <= m; size <<= 1) {
++            for (int stride = size >> 1; stride > 0; stride >>= 1) {
++                for (int i = tid; i < m; i += NT) {
++                    const int j = i ^ stride;
++                    if (j > i) {
++                        const bool asc = (i & size) == 0;
++                        const int a = pos_sh[i], b = pos_sh[j];
++                        if (asc ? a > b : a < b) { pos_sh[i] = b; pos_sh[j] = a; }
++                    }
++                }
++                __syncthreads();
++            }
++        }
+     }
+     int* o = out + (long long)blockIdx.x * count;

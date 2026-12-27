@@ -1,0 +1,16 @@
+Subject: [PATCH] dsv41: read split winners directly through 32 splits
+
+The same stride applies past 4096 keys. Beyond the shared cache limit
+read winners in place for each radix pass. Retain the gather at 33+.
+
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 1463d039..3e042fbb 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -101,5 +101,5 @@ pub fn merge(s: *State, gpa: std.mem.Allocator, r: *run.Runner, c: *const calls.
+     const ops = r.kernels.others(r.stream);
+     if (ns == 1) return ops.topPositions(try addr(r, x[0].arg), cap, R, k, k, try addr(r, x[1].arg));
+-    if (ns > 1 and ns <= 8 and k == 512 and ops.f.stream_direct)
++    if (ns > 1 and ns <= 32 and k == 512 and ops.f.stream_direct)
+         return ops.topSplit512(try addr(r, x[0].arg), ns, R, try addr(r, x[1].arg));
+     const keys = try addr(r, x[3].arg);

@@ -10,7 +10,7 @@ using namespace dsv41_pfglue;
 
 static void exercise(int rows, int n, int count, bool split, bool timing) {
     const int ns = split ? n / 512 : 1;
-    const bool direct = split && ns >= 2 && ns <= 8;
+    const bool direct = split && ns >= 2 && ns <= 32;
     const int stride = split ? 2 * n : n + 7;
     std::vector<long long> input(rows * stride, LLONG_MAX); // poison unused keys
     std::vector<int> expected(rows * count, -1);
@@ -78,6 +78,6 @@ static void exercise(int rows, int n, int count, bool split, bool timing) {
 int main() {
     for (int n : {1, 511, 512, 513, 2047, 2048, 2049, 4095, 4096, 4097, 8192})
         for (int k : {512, 2048}) exercise(12, n, k, false, false);
-    for (int ns = 1; ns <= 9; ++ns) exercise(12, ns * 512, 512, true, false);
-    for (int ns : {1, 2, 4, 6, 8, 9}) exercise(512, ns * 512, 512, true, true);
+    for (int ns = 1; ns <= 33; ++ns) exercise(12, ns * 512, 512, true, false);
+    for (int ns : {1, 2, 4, 6, 8, 9, 12, 16, 24, 32, 33}) exercise(512, ns * 512, 512, true, true);
 }

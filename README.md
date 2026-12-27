@@ -179,8 +179,8 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `VISION_ADAPTIVE_TOKENS` | `0` | Opt-in (`1` passes `--adaptive-tokens` to `vision_encoder.py`): lowers per-image `vision_max_n_token` to fit each request's `max_rows` cap instead of failing with `too_many_rows` (useful for high-image-count sessions or raised checkpoint `vision_max_n_token`; toggleable live with `./start.sh vision`) |
 | `VISION_IDLE_UNLOAD_S` | `0` (`60` on worker) | Idle timeout in seconds (`0`–`999999`) before `vision_encoder.py` unloads vision weights (`60` by default whenever placed on worker via `VISION_ON_WORKER=1` or `auto`, `0` on head unless set explicitly; nonzero also skips startup `VISION_PRELOAD` so weights stay off the host during boot; forwarded as `--idle-unload-s`) |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
-| `TOP_CACHE` | `0` | Cache up to 4,096 keys per row during final selection and terminate radix passes once the winners are known. |
-| `STREAM_DIRECT` | `0` | Skip the gather for 2–8 splits of 512 winners. Requires `TOP_CACHE=1`. Other cases retain the existing layout. |
+| `TOP_CACHE` | `0` | Cache up to 4,096 keys per row during final selection and terminate radix passes once the winners are known. Sort 512 positions with warp shuffles. |
+| `STREAM_DIRECT` | `0` | Skip the gather for 2–32 splits of 512 winners. Requires `TOP_CACHE=1`. Other cases retain the existing layout. |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
 | `LOOKUP_MAX_ROWS` | unset (`16`) | Optional per-stream lookup/copy window including current token (`2`–`16`, maps to `TF_DSV41_MAX_ROWS`; smaller windows can trade copy throughput for batch stability) |
