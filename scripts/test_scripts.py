@@ -1642,6 +1642,31 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests &&", out)
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
 
+    def test_session_disk_floor_and_prefill_owe_alone_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": "12.5", "PREFILL_OWE_ALONE": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_DISK_FLOOR_GIB=12.5", out)
+        self.assertIn("TF_DSV41_PREFILL_OWE_ALONE=0", out)
+        for bad in ("-1", "abc", "17179869184"):   # the last: past the engine's own limit, which stops it at boot
+            c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": bad})
+            self.assertNotEqual(c, 0, o)
+            self.assertIn("SESSION_DISK_FLOOR_GIB must be a", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREFILL_OWE_ALONE": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("PREFILL_OWE_ALONE must be 0 or 1", o)
+
+    def test_session_async_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_SESSION_ASYNC", out)   # unset: the engine's own default
+        for value in ("0", "1"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": value})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"TF_DSV41_SESSION_ASYNC={value}"), 2, out)   # both ranks alike
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": "2"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("SESSION_ASYNC must be 0 or 1", out)
+
 
 if __name__ == "__main__":
     unittest.main()

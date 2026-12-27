@@ -1,10 +1,10 @@
 Subject: [PATCH] sessions: 0158 an admission waits only for the writes whose pages it needs
 
 diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
-index 611114c6..e18485d5 100644
+index de810118..889aaf04 100644
 --- a/zig/src/families/deepseek_v41/sessions_gpu.zig
 +++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
-@@ -558,8 +558,9 @@ pub const Sessions = struct {
+@@ -561,8 +561,9 @@ pub const Sessions = struct {
  
      fn applyAdmit(s: *Sessions, need: u32, spills: []const u32) !void {
          for (spills) |id| _ = try s.store.evict(id);
@@ -17,10 +17,10 @@ index 611114c6..e18485d5 100644
          s.kx.slot.reserve(need);
      }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index eb450210..3d880ef8 100644
+index 00bbc438..8c205248 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
-@@ -414,6 +414,17 @@ pub const Store = struct {
+@@ -445,6 +445,17 @@ pub const Store = struct {
          }
      }
  
@@ -38,7 +38,7 @@ index eb450210..3d880ef8 100644
      /// Settles, in submission order, the parks every rank has finished and returns without waiting for the others; only
      /// past `most` in flight does it wait for the oldest. One vote a job, so every rank settles the same ones at the
      /// same point of the plan. Without a tier thread nothing is ever pending here.
-@@ -614,7 +625,7 @@ pub const Store = struct {
+@@ -650,7 +661,7 @@ pub const Store = struct {
      }
  
      /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
@@ -48,7 +48,7 @@ index eb450210..3d880ef8 100644
          out.clearRetainingCapacity();
          var avail = s.pool.available();
 diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
-index 1bcfc68a..3fad2c36 100644
+index ea04eef1..8af9bedd 100644
 --- a/zig/src/sessions/store_test.zig
 +++ b/zig/src/sessions/store_test.zig
 @@ -680,6 +680,28 @@ test "background writes: a queued restore jumps ahead of queued parks on the sin
