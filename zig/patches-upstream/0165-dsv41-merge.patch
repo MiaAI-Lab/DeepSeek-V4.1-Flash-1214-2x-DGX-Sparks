@@ -1,0 +1,287 @@
+Subject: [PATCH] dsv41 0165 Cache radix keys and read split search winners directly
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+Jay Leaton / Robert Wojciechowski https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/931f99a61364b697de1ab35459512032e0240027/zig/patches-upstream/0116-dsv41-cache-n-4096-keys-in-SMEM-and-skip-early-exit-.patch
+Jay Leaton / Robert Wojciechowski https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/931f99a61364b697de1ab35459512032e0240027/zig/patches-upstream/0121-contract-dsv41-refresh-top_positions_kernel-sm_121-u.patch
+
+Controls
+  TF_DSV41_TOP_CACHE
+  TF_DSV41_STREAM_DIRECT
+
+diff --git a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+index 4ad758d8..202a6a33 100644
+--- a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+@@ -91,6 +91,91 @@ __global__ void __launch_bounds__(NT) top_positions_kernel(const long long* __re
+     }
+ }
+
++// In the split layout, each 512 winners are followed by 512 unused keys.
++constexpr int KEY_CACHE = 4096;
++__device__ __forceinline__ int decode_pos(long long k) {
++    if (k == KEY_NONE) return 0x7FFFFFFF;
++    const long long p = 0x7FFFFFFFll - (k & 0xFFFFFFFFll);
++    return p < 0 ? 0x7FFFFFFF : static_cast<int>(p);
++}
++
++// One CTA a row: radix select of the c-th largest key (c = min(count, n)), bitonic sort ascending, -1 padded.
++extern "C" __global__ void __launch_bounds__(NT) tf_dsv41_top_cached(const long long* __restrict__ keys, long long ld, int n,
++                                                           int count, int* __restrict__ out, int split512) {
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ int s_need, s_n, s_eq, s_done;
++    __shared__ int pos_sh[CMAX];
++    __shared__ unsigned long long key_sh[KEY_CACHE];
++    const int tid = threadIdx.x;
++    const long long* row = keys + (long long)blockIdx.x * ld;
++    const int c = n < count ? n : count;
++    if (n <= count) {
++        for (int i = tid; i < c; i += NT) pos_sh[i] = decode_pos(row[split512 ? i + ((i >> 9) << 9) : i]);
++        __syncthreads();
++    } else if (c > 0) {
++        const bool cached = n <= KEY_CACHE;
++        if (cached) {
++            for (int i = tid; i < n; i += NT) key_sh[i] = ukey(row[split512 ? i + ((i >> 9) << 9) : i]);
++        }
++        if (tid == 0) { s_prefix = 0; s_mask = 0; s_need = c; s_done = 0; }
++        __syncthreads();
++        for (int shift = 56; shift >= 0; shift -= 8) {
++            if (tid < 256) hist[tid] = 0;
++            __syncthreads();
++            const unsigned long long prefix = s_prefix, mask = s_mask;
++            for (int i = tid; i < n; i += NT) {
++                const unsigned long long u = cached ? key_sh[i] : ukey(row[split512 ? i + ((i >> 9) << 9) : i]);
++                if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
++            }
++            __syncthreads();
++            if (tid == 0) {
++                int need = s_need, d = 255;
++                for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++                s_need = need;                               // how many keys equal to the c-th are taken
++                s_prefix = prefix | ((unsigned long long)d << shift);
++                s_mask = mask | (255ull << shift);
++                if (hist[d] == need) s_done = 1;
++            }
++            __syncthreads();
++            if (s_done) break;
++        }
++        const unsigned long long kth = s_prefix;
++        if (tid == 0) { s_n = 0; s_eq = 0; }
++        __syncthreads();
++        // winners: every key above the c-th, and `need` keys equal to it (or all equal on early exit)
++        for (int i = tid; i < n; i += NT) {
++            const unsigned long long u = cached ? key_sh[i] : ukey(row[split512 ? i + ((i >> 9) << 9) : i]);
++            bool take = u > kth;
++            if (!take && u == kth) take = s_done ? true : (atomicAdd(&s_eq, 1) < s_need);
++            if (take) pos_sh[atomicAdd(&s_n, 1)] = decode_pos(static_cast<long long>(u ^ 0x8000000000000000ull));
++        }
++        __syncthreads();
++    }
++    int m = 1;
++    while (m < c) m <<= 1;
++    for (int i = c + tid; i < m; i += NT) pos_sh[i] = 0x7FFFFFFF;
++    __syncthreads();
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < m; i += NT) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool asc = (i & size) == 0;
++                    const int a = pos_sh[i], b = pos_sh[j];
++                    if (asc ? a > b : a < b) { pos_sh[i] = b; pos_sh[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    int* o = out + (long long)blockIdx.x * count;
++    for (int i = tid; i < count; i += NT) {
++        const int p = i < c ? pos_sh[i] : 0x7FFFFFFF;
++        o[i] = p == 0x7FFFFFFF ? -1 : p;
++    }
++}
++
+ // blocks [R, nb] (row stride ld) -> out [R, nb * bs]
+ __global__ void __launch_bounds__(256) cand_keys_kernel(const int* __restrict__ blocks, long long ld, int R, int nb,
+                                                         int bs, int* __restrict__ out) {
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index f101ff44..f4777095 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -25,6 +25,7 @@ const entries = [_]Entry{
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
+     entry("dsv41_router_gemv", "tf_dsv41_router_select_logits", 256, 0, 1, false, 76, 0, 256),
++    entry("dsv41_pfglue", "tf_dsv41_top_cached", 1024, 0, 1, false, 50, 42016, 1024),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index e554bdd6..56e13f28 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -105,6 +105,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
++    @import("catalog_geometry.zig").note(try m[25].function("tf_dsv41_top_cached"), 1024, 0, 1);
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d2416870..7822e2b1 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -2,7 +2,7 @@
+ const dk = @import("dsv41_kernels");
+ const cuda = @import("cuda");
+ const catalog = @import("catalog.zig");
+-fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
++pub fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
+     const e = &catalog.entries[@intFromPtr(f.handle.?) - 1];
+     e.threads = @max(e.threads, threads);
+     e.shared = @max(e.shared, shared);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 0e60e03f..8c704471 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 135, 75, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index a3fa31ba..0e585556 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -128,6 +128,11 @@ pub const Kernels = struct {
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        const settings = @import("sys").environment;
++        k.ops.stream_direct = try settings.read(bool, "TF_DSV41_STREAM_DIRECT", false);
++        if (try settings.read(bool, "TF_DSV41_TOP_CACHE", false)) {
++            k.ops.top_cached = try m[25].function("tf_dsv41_top_cached");
++        } else if (k.ops.stream_direct) return error.StreamDirectNeedsTopCache;
+         try k.ops.resolveEngramFp8(m[11], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+         k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 9fab7e9e..a8472fde 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -421,6 +421,16 @@ pub fn pfGo(o: Ops, kind: pfglue.Kind, n: u64, args: *cuda.Args) !void {
+
+ /// Each of R rows' `count` largest int64 keys as ascending positions, -1 padded: out int32 [R, count].
+ pub fn topPositions(o: Ops, keys: u64, ld: usize, R: usize, n: usize, count: usize, out: u64) !void {
++    return topImpl(o, keys, ld, R, n, count, out, false);
++}
++
++/// Stream scratch holds [rows, splits, 1024] with 512 valid entries per split.
++pub fn topSplit512(o: Ops, keys: u64, splits: usize, R: usize, out: u64) !void {
++    if (o.f.top_cached == null or splits < 2) return error.Shape;
++    return topImpl(o, keys, splits * 1024, R, splits * 512, 512, out, true);
++}
++
++fn topImpl(o: Ops, keys: u64, ld: usize, R: usize, n: usize, count: usize, out: u64, split: bool) !void {
+     if (count < 1 or count > pfglue.max_count) return error.Shape;
+     if (R == 0) return;
+     var a: cuda.Args = .{};
+@@ -429,6 +439,10 @@ pub fn topPositions(o: Ops, keys: u64, ld: usize, R: usize, n: usize, count: usi
+     a.add(@as(c_int, @intCast(n)));
+     a.add(@as(c_int, @intCast(count)));
+     a.add(out);
++    if (o.f.top_cached) |fast| {
++        a.add(@as(c_int, @intFromBool(split)));
++        return o.go(fast, .{ R, 1, 1 }, 1024, 0, null, &a);
++    }
+     try o.go(o.f.pfglue[@backingInt(pfglue.Kind.top_positions)], .{ R, 1, 1 }, 1024, 0, null, &a);
+ }
+
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..8c3ebc03 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,8 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+
+ pub const Functions = struct {
++    top_cached: ?cuda.Function = null,
++    stream_direct: bool = false,
+     attn: [8]cuda.Function,
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+@@ -98,6 +100,8 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.top_cached = null;
++        f.stream_direct = false;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+         inline for (f.attn, 0..) |fun, i| {
+             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+@@ -953,6 +957,7 @@ pub const Ops = struct {
+     pub const widenF32 = glue_ops.widenF32;
+     pub const pfGo = glue_ops.pfGo;
+     pub const topPositions = glue_ops.topPositions;
++    pub const topSplit512 = glue_ops.topSplit512;
+     pub const candKeys = glue_ops.candKeys;
+     pub const visibleCounts = glue_ops.visibleCounts;
+     pub const gmPicks = glue_ops.gmPicks;
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 2f99a8d2..c86396e3 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 74), checked);
++    try t.expectEqual(@as(usize, 75), checked);
+ }
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index c75dc00c..1463d039 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -100,6 +100,8 @@ pub fn merge(s: *State, gpa: std.mem.Allocator, r: *run.Runner, c: *const calls.
+     if (cap != 2 * k or x[1].arg.t.shape[1] != k) return error.BadGlue;
+     const ops = r.kernels.others(r.stream);
+     if (ns == 1) return ops.topPositions(try addr(r, x[0].arg), cap, R, k, k, try addr(r, x[1].arg));
++    if (ns > 1 and ns <= 8 and k == 512 and ops.f.stream_direct)
++        return ops.topSplit512(try addr(r, x[0].arg), ns, R, try addr(r, x[1].arg));
+     const keys = try addr(r, x[3].arg);
+     try ops.kvGather(try addr(r, x[0].arg), @intCast(8 * k), try s.evenRows(gpa, r, R * ns), @intCast(R * ns), keys);
+     return ops.topPositions(keys, ns * k, R, ns * k, k, try addr(r, x[1].arg));
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..d315e6ff 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -328,6 +328,8 @@ pub const Served = struct {
+             if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
++        if (env.Process.get(.{}, "TF_DSV41_TOP_CACHE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("TOP_CACHE\x00");
++        if (env.Process.get(.{}, "TF_DSV41_STREAM_DIRECT")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("STREAM_DIRECT\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 3e622844..a6dec6fa 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -93,6 +93,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SPLIT_EARLY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_SPLIT_HISTORY", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFILL_ADAPT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_TOP_CACHE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_STREAM_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

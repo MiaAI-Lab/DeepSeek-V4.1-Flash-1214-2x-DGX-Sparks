@@ -1,0 +1,101 @@
+ArcFlash-DSV41-1214-4M-2x-Spark (v1.3.0)
+Modifications Copyright 2026 Robert Wojciechowski (@wojo)
+Derived from DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks with TensorFold (Copyright 2026 MiaAI-Lab)
+
+This project's own code, scripts and documentation are licensed under the Apache License, Version 2.0 (see
+LICENSE). If you redistribute this project or a modified version of it, keep this NOTICE file (and
+licenses/NOTICE.jayleaton) and state what you changed (Apache-2.0, section 4).
+
+==============================================================================
+Project Modifications (wojo/ArcFlash-DSV41-1214-4M-2x-Spark v1.0.0..v1.3.0, 2026-12)
+==============================================================================
+
+Built from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (v1.5.2..v1.6.1+, f8a3630..1035d447 & PRs #324/#325/#327/#331/#334/#338/#339/#340/#341/#342/#344),
+updating the TensorFold engine base to ashhart/TensorFold @ 1ce28b9630b8 and combining
+jayleaton's PF_8K kernel patch series (0001..0147) with ported MiaAI-Lab, PLI Labs, and
+TensorFold upstream patches (0148..0165, 0174..0179, 0182..0189, 0197..0200, 0204..0220,
+0236..0247, 0259..0260) and ArcFlash patches (0166..0173, 0180..0181, 0190..0196, 0201..0203,
+0221..0235, 0248..0258) -- 260 patches total. Summary of changes:
+
+  - Updated zig/Dockerfile (with BuildKit support) to build ashhart/TensorFold @ 1ce28b9630b8
+    and apply zig/patches-upstream/0001..0260 + zig/pfdense-table.json.
+  - Included verbatim patches 0001..0147 from jayleaton/deepseek-v41-tensorfold-spark @ 5e5598003aba
+    (verbatim upstream NOTICE preserved in licenses/NOTICE.jayleaton).
+  - Ported MiaAI-Lab v1.5.2..v1.6.1+ overlay and community PRs onto 1ce28b9630b8 (0148..0165,
+    0176..0177, 0182..0189, 0197..0200, 0220, 0236..0244, 0259..0260, plus start.sh PR #340
+    and scripts/session_cache.py PR #342), preserving original PR authors (@volfco, @Xza85hrf,
+    hackenschere, m4rcde, krunkosaurus, NiloLemos, lxman, olivierzach, alessio-ds,
+    NguyenPhan2810, npushkarev, ProprietaryLegal, MiaAI-Lab, wojo).
+  - Adapted PLI Labs (ProprietaryLegal) kernel and runtime optimizations (0204..0219) and
+    upstream TensorFold patches (0174, 0175, 0178, 0179, 0211, 0245, 0246, 0247: ashhart,
+    hackenschere, ajbmachon, npushkarev, Joshua Warren).
+  - Added ArcFlash 4M, BeastLlama k2=16, and v1.3.0 optimization patches (0166..0173, 0180..0181,
+    0190..0196, 0201..0203, 0221..0235, 0248..0258, wojo), including CQSP-64 Stage A+B row-owned
+    encoder attention (0256/0257, inspired by ds41-fast MIT), PF_16K workspace fallback (0229/0231),
+    register-resident attn_pf softmax (0254), two-tile ROT_FOLD LIN2_ROT (0250), compact live
+    x3ld tiles (0258), HYBRID_FULL_HISTORY 1M suffix index (0255), numeric reasoning_effort
+    1..100 (0228), GRAPHS_PRIME (0253), DS_HEAD2_MAX_ROWS (0249), ENGRAM_OWN_PF (0248),
+    PTX acq_rel down-projection synchronization (0234), and session rewind/fairness/profiling.
+  - Added 6 built-in presets (turbo/quality/rb-quality/sprint/balanced/strict), scripts/switch.sh,
+    scripts/session_cache.py, unencrypted direct CX7 fabric sync, aot-needs.stamp caching,
+    tools/vision/vision_proxy.py, and tools/capability_supplement.py.
+
+==============================================================================
+Upstream & Third-Party Notices
+==============================================================================
+
+TensorFold
+  https://github.com/ashhart/TensorFold (commit 1ce28b9630b8)
+  Copyright 2026 TensorFold contributors (including ashhart, hackenschere, ajbmachon, npushkarev, Joshua Warren).
+  Apache License, Version 2.0.
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001..0260
+  (Apache-2.0; code modified and quoted as diff context stays under its authors' license).
+
+jayleaton/deepseek-v41-tensorfold-spark (patches 0001..0147 & zig/pfdense-table.json)
+  https://github.com/jayleaton/deepseek-v41-tensorfold-spark (commit 5e5598003aba)
+  Copyright 2026 Jay Leaton and contributors (including Haki0x, unpopulist/TensorPop,
+  kindlingai, and others listed in the verbatim upstream notice).
+  Apache License, Version 2.0. Full upstream NOTICE preserved verbatim at:
+  licenses/NOTICE.jayleaton
+
+MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks (recipe scripts, vision sidecar, patches 0148..0165, 0176..0177, 0182..0189, 0197..0200, 0220, 0236..0244, 0259..0260)
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+  Copyright 2026 MiaAI-Lab and contributors (including @volfco, @Xza85hrf, hackenschere, m4rcde,
+  krunkosaurus, NiloLemos, lxman, olivierzach, alessio-ds, NguyenPhan2810, npushkarev,
+  ProprietaryLegal, wojo). Apache License, Version 2.0.
+
+PLI Labs (ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2)
+  https://github.com/ProprietaryLegal/DGX-2X-AmPLIfy-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2
+  Apache License, Version 2.0.
+
+ds41-fast (CQSP-64 row-owned encoder attention architectural inspiration)
+  MIT License.
+
+BeastLlama (optional EXL3 3.00 bpw checkpoint)
+  https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-1214-BeastLlama
+  Copyright 2026 Random Llama Software, LLC. MIT License.
+
+Plus-Ten (optional EXL3 2.8 bpw checkpoint)
+  https://huggingface.co/Plus-Ten/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw
+
+DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+  Copyright (c) 2023-2026 DeepSeek. MIT License.
+  Engram tables (shards 47 and 48) are downloaded by scripts/prepare.sh, not distributed here.
+
+EXL3 (quantization format and EXL3 checkpoints)
+  https://github.com/turboderp-org/exllamav3
+  Copyright (c) 2025-2026 turboderp and ExLlamaV3 contributors. MIT License.
+
+xgrammar (structured output & tool-call grammar library, built into container image)
+  https://github.com/mlc-ai/xgrammar (v0.2.8)
+  Copyright 2024-2026 xgrammar contributors. Apache License, Version 2.0.
+
+b12x / RoCEnante (kernel/RDMA inspiration credited in upstream TensorFold & jayleaton)
+  https://github.com/lapp0/b12x
+
+spark-attic (optional GB10 display carveout lending)
+  https://github.com/bertholomus/spark-attic
+
+libjpeg-turbo & libwebp (image decoding libraries installed in vision container)
+  BSD-3-Clause / IJG / zlib (libjpeg-turbo) and BSD-3-Clause (libwebp).

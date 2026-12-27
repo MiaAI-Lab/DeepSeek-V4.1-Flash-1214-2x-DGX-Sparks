@@ -615,6 +615,23 @@ detect_links() {
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
 
 
+class MergeControls(ScriptTest):
+    def test_opt_in_forwarding(self):
+        for short in ['TOP_CACHE', 'STREAM_DIRECT']:
+            full = "TF_DSV41_" + short
+            on, off = {
+                "CALIB_FILE": ("/cache/calib/one.json", "/cache/calib/two.json"),
+                "X3LD_EPI_PD_GU": ("2", "1"),
+                "X3LD_EPI_GU_FILL": ("4", "0"),
+            }.get(short, ("1", "0"))
+            for env, value in [({}, None), ({full: on}, on), ({short: on}, on), ({full: on, short: off}, off)]:
+                with self.subTest(control=short, env=env):
+                    code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', env)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual([s for s in out.splitlines() if s.startswith(full + "=")],
+                                     [] if value is None else [full + "=" + value])
+
+
 class ProgramLimit(ScriptTest):
     """PROGRAMS_MAX defaults to 64, accepts zero (unlimited), and respects TF_DSV41_PROGRAMS_MAX precedence."""
 

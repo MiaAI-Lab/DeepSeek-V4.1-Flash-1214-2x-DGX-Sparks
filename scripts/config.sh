@@ -647,6 +647,8 @@ dsv41_engine_env() {
   [[ -z "${ROCE_EXT_VERBS:-${TF_TP_ROCE_EXT_VERBS:-}}" ]] || _out+=("TF_TP_ROCE_EXT_VERBS=${ROCE_EXT_VERBS:-$TF_TP_ROCE_EXT_VERBS}")
   [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
   [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
+  [[ -z "${TOP_CACHE:-${TF_DSV41_TOP_CACHE:-}}" ]] || _out+=("TF_DSV41_TOP_CACHE=${TOP_CACHE:-$TF_DSV41_TOP_CACHE}")
+  [[ -z "${STREAM_DIRECT:-${TF_DSV41_STREAM_DIRECT:-}}" ]] || _out+=("TF_DSV41_STREAM_DIRECT=${STREAM_DIRECT:-$TF_DSV41_STREAM_DIRECT}")
   [[ -z "${TF_DSV41_BOOT_TRACE:-}" ]] || _out+=("TF_DSV41_BOOT_TRACE=$TF_DSV41_BOOT_TRACE")
   [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
   [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
