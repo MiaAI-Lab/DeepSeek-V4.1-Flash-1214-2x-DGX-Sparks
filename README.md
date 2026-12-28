@@ -181,6 +181,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
 | `LOOKUP_MAX_ROWS` | unset (`16`) | Optional per-stream lookup/copy window including current token (`2`–`16`, maps to `TF_DSV41_MAX_ROWS`; smaller windows can trade copy throughput for batch stability) |
+| `GAP` | unset (`0`) | `1` runs the host work between two decode rounds beside the GPU's draft pass instead of in front of the next window (`TF_DSV41_GAP`; same replies). Also takes words separated by commas: `count` (only counts), `collect`, `head` (needs `ROUND_GRAPH=1`, the default), `shared_keep`, `spec_warm` |
 | `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning (see [tool-call troubleshooting](#tool-call-troubleshooting)) |
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` dense prefill |
 | `PF_MOE_FP8` | `0` | Opt-in native `sm_89+`/`sm_121` FP8 Tensor Core (`QMMA.16832`) routed MoE EXL3 prefill (`0129`, `TF_DSV41_PF_MOE_FP8`, all 7 widths `K2 ∈ {3,4,5,6,7,8,10}`; requires `GM_V2 != 0`) |

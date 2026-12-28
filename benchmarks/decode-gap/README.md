@@ -1,0 +1,24 @@
+# Host work between two decode rounds beside the GPU (`GAP=1`)
+
+On December 28, 2026 UTC, `GAP=1` took **0.25 to 0.27 ms less a round** with one writer on two DGX Sparks: 67.8 to 68.3 tokens/s (+0.7%). All 50 replies were the same token for token.
+
+Run `python3 -IB reproduce.py` in this folder to recompute the table from `replies.csv`. Each row is one fresh start of both ranks. Every reply is compared with the same reply of a control. "Equal" means the same tokens and the same number of rounds.
+
+| Start | Setting | tokens/s | ms a round against A1 | against A2 | Equal replies |
+|---|---|---:|---:|---:|---:|
+| A1 | off | 67.78 | | -0.021 | 50/50 |
+| A2 | off | 67.74 | +0.021 | | 50/50 |
+| **B1** | **`GAP=1`** | **68.28** | **-0.249** | **-0.269** | **50/50** |
+
+The standard error of each difference is about 0.02 ms. Two starts of one setting lay 0.02 to 0.05 ms apart.
+
+## Setup
+
+- Two GB10 (SM121), TP2, dual-port 200 Gb/s RoCE. DeepSeek-V4.1-Flash-1214-DERISKED EXL3 2.9 bpw, `CONTEXT=1048576`, `PARALLEL=6`, `VISION=1`, `EXPERT_TOPP=0.85`, `DRAFTS=1`.
+- One writer on a cached context of 100K nominal tokens, temperature 1, `top_k` 20, 50 replies of 192 tokens a start, a fixed seed for each reply, and a fixed table of draft costs, so that every start drafts alike.
+- The engine was v1.6.1 (`1035d44`, TensorFold `83b5b7f1`) plus #316 and further patches that are not in `main`. The same faster settings were on in every start: `ENGRAM_X8=1`, `IX_WP_KERNEL=1`, `MHC_BOUND_WAITERS=1`, `ROUTER_MATCH=1`, `ATTN_WRITE_FEW=1`, `MARKOV_SNAKE=1`, `DRAFT_ATTN_SPLIT_ROWS=5`, the three `X3LD_EPI` settings of #328 (2, 1, 4), `L2PF_X_MB=9`, and three prompt patches. Expect other absolute speeds on `main`.
+
+## Limits
+
+- One start with the setting on, one benchmark text, one writer, one pair of Sparks.
+- The measured engine had an earlier form of this patch. It differs only where other patches of that engine meet it. The form in this repository was not started on Sparks yet.

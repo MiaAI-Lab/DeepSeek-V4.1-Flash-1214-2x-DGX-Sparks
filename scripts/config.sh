@@ -559,6 +559,7 @@ dsv41_engine_env() {
   [[ "$PF_WS_KEEP" != "1" ]] || _out+=("TF_DSV41_PF_WS_KEEP=1")
   [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
   [[ -z "$ROUND_GRAPH_HEAD" ]] || _out+=("TF_DSV41_ROUND_GRAPH_HEAD=$ROUND_GRAPH_HEAD")
+  [[ -z "${GAP:-${TF_DSV41_GAP:-}}" ]] || _out+=("TF_DSV41_GAP=${GAP:-$TF_DSV41_GAP}")
   [[ -z "$DEPTH_JOINT" ]] || _out+=("TF_DSV41_DEPTH_JOINT=$DEPTH_JOINT")
   [[ -z "$DEPTH_HOST_MS" ]] || _out+=("TF_DSV41_DEPTH_HOST_MS=$DEPTH_HOST_MS")
   [[ -z "$DEPTH_FAIR" ]] || _out+=("TF_DSV41_DEPTH_FAIR=$DEPTH_FAIR")
