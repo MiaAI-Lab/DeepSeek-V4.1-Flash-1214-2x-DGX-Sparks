@@ -10,6 +10,7 @@ in windows of up to 16 rows on two ranks. Every column is computed once, at the 
 Needs TF_DSV41_R1=1, TF_DSV41_KV_NORM_STORE=1 and TF_DSV41_MHC_DEFER=1, without TF_DSV41_COEF_LATE; else the windows stay
 whole and the log says why. Unset, every launch and argument stays. Both ranks must set the same.
 Two new kernels in dsv41_mhc: rebuild that image.
+
 diff --git a/docs/environment-names.md b/docs/environment-names.md
 index 97d6966d..9e5b6b49 100644
 --- a/docs/environment-names.md
@@ -23,14 +24,14 @@ index 97d6966d..9e5b6b49 100644
  | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
  | `TF_DSV41_GEN_STREAMS` | tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8..d8367743 100644
+index 1a5e3aa8..fda61849 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -645,6 +645,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
  | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
  | `TF_DSV41_PF_TBO` | 0 or 1 |
-+| `TF_DSV41_FRONT_SPLIT` | 0 or off, probe, mhc, wkv, `mhc,wkv` (both of them) or all (case-insensitive; default off; the same value on both ranks). In decode windows of up to 16 rows on two ranks: `mhc` has each rank add up only its part of the mHC outputs and send the finished numbers with the next exchange, `wkv` halves the KV projection of the 32 layers without an indexer and gathers it on the side stream, `all` does both and halves `wq_a` too, behind one exchange of its own a layer. The same bits. `probe`, for measuring, adds only that exchange. Needs `TF_DSV41_R1=1`, `TF_DSV41_KV_NORM_STORE=1` and `TF_DSV41_MHC_DEFER=1`, else it has no effect and the log says why. With `mhc`, `mhc,wkv` and `all` the start refuses `TF_DSV41_PACK12=2` and `=3` |
++| `TF_DSV41_FRONT_SPLIT` | 0 or off, probe, mhc, wkv, `mhc,wkv` (both of them) or all (case-insensitive; default off; the same value on both ranks). In decode windows of up to 16 rows on two ranks: `mhc` has each rank add up only its part of the mHC outputs and send the finished numbers with the next exchange, `wkv` halves the KV projection of the 32 layers without an indexer and gathers it on the side stream, `all` does both and halves `wq_a` too, behind one exchange of its own a layer. The same bits. `probe`, for measuring, adds only that exchange. Needs `TF_DSV41_R1=1`, `TF_DSV41_KV_NORM_STORE=1` and `TF_DSV41_MHC_DEFER=1`, else it has no effect and the log says why. `mhc` leaves windows whole that project the mHC coefficients on the deferred stream: with `TF_DSV41_MHC_PROJ_DEFER` on, those of `TF_DSV41_MHC_PROJ_MIN_ROWS` rows or more |
  | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
  | `TF_DSV41_X3LD_EPI` | 0 or 1 |
  | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
