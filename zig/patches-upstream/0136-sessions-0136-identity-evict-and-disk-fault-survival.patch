@@ -1,5 +1,5 @@
 diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
-index bfbd0bf88..357ad0fe1 100644
+index bfbd0bf8..357ad0fe 100644
 --- a/zig/src/families/deepseek_v41/forward.zig
 +++ b/zig/src/families/deepseek_v41/forward.zig
 @@ -477,6 +477,7 @@ pub const Forward = struct {
@@ -11,7 +11,7 @@ index bfbd0bf88..357ad0fe1 100644
      /// The session store's side: commits and restores run in the leader's order.
      pub const Sess = struct {
 diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
-index 14a5da87b..f5414e6fe 100644
+index 14a5da87..f5414e6f 100644
 --- a/zig/src/families/deepseek_v41/forward_follow.zig
 +++ b/zig/src/families/deepseek_v41/forward_follow.zig
 @@ -34,7 +34,7 @@ pub const op_tree_drop: i64 = 20;
@@ -41,7 +41,7 @@ index 14a5da87b..f5414e6fe 100644
  
 diff --git a/zig/src/families/deepseek_v41/session_admit_test.zig b/zig/src/families/deepseek_v41/session_admit_test.zig
 new file mode 100644
-index 000000000..6e6ca3b2d
+index 00000000..6e6ca3b2
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/session_admit_test.zig
 @@ -0,0 +1,197 @@
@@ -243,7 +243,7 @@ index 000000000..6e6ca3b2d
 +    try t.expectEqual(@as(u64, 1), s.stats.damaged);
 +}
 diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
-index cb8fb7d1e..e23f8b91b 100644
+index cb8fb7d1..e23f8b91 100644
 --- a/zig/src/families/deepseek_v41/session_protocol.zig
 +++ b/zig/src/families/deepseek_v41/session_protocol.zig
 @@ -2,8 +2,8 @@
@@ -258,7 +258,7 @@ index cb8fb7d1e..e23f8b91b 100644
  /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
  /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
 diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
-index 25d78d2e6..5e94dcf5e 100644
+index 25d78d2e..1437b2bc 100644
 --- a/zig/src/families/deepseek_v41/sessions_gpu.zig
 +++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
 @@ -19,6 +19,7 @@ const dspark_emit = @import("dspark_emit.zig");
@@ -362,7 +362,7 @@ index 25d78d2e6..5e94dcf5e 100644
          const pos = e.pos;
          if (e.ram) {
 diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
-index 825f18d97..aea5884f7 100644
+index 825f18d9..aea5884f 100644
 --- a/zig/src/families/deepseek_v41/state_test.zig
 +++ b/zig/src/families/deepseek_v41/state_test.zig
 @@ -15,6 +15,7 @@ test {
@@ -374,7 +374,7 @@ index 825f18d97..aea5884f7 100644
      _ = @import("ced_test.zig");
      _ = @import("longpf_test.zig");
 diff --git a/zig/src/sessions/disk.zig b/zig/src/sessions/disk.zig
-index d5a30e0b8..1608bd322 100644
+index d5a30e0b..1608bd32 100644
 --- a/zig/src/sessions/disk.zig
 +++ b/zig/src/sessions/disk.zig
 @@ -134,6 +134,27 @@ pub const Stats = struct {
@@ -406,7 +406,7 @@ index d5a30e0b8..1608bd322 100644
      gpa: std.mem.Allocator,
      io: Io,
 diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
-index 2d43203e3..660fd7b8c 100644
+index 2d43203e..660fd7b8 100644
 --- a/zig/src/sessions/pool.zig
 +++ b/zig/src/sessions/pool.zig
 @@ -140,8 +140,9 @@ pub const Slot = struct {
@@ -448,10 +448,10 @@ index 2d43203e3..660fd7b8c 100644
      try std.testing.expectEqual(@as(u32, 0), admitted.over);
 diff --git a/zig/src/sessions/ranks_test.zig b/zig/src/sessions/ranks_test.zig
 new file mode 100644
-index 000000000..597566b30
+index 00000000..01da9cdf
 --- /dev/null
 +++ b/zig/src/sessions/ranks_test.zig
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,406 @@
 +//! Two split ranks under the leader's session operations while one rank's disk fails: what a follower does is never
 +//! fatal, every restored row is the chat's own, and both ranks keep the same conversations in RAM.
 +
@@ -825,8 +825,41 @@ index 000000000..597566b30
 +        try startedAgain(rank, fault);
 +    };
 +}
++
++test "ranks: async_io park write fault drops entry and records failed_parks instead of failing settle" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try st.tmpRoot(gpa, &tmp, "async-write-fault");
++    defer gpa.free(root);
++    var r: st.Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .async_io = true, .skip_covered = false, .delta = false });
++    const saved_dir = r.disk.dir.handle;
++    defer {
++        r.disk.dir.handle = saved_dir;
++        r.deinit();
++    }
++    const slot = try r.pool.newSlot(64 * page);
++    const ids = try st.chatIds(gpa, 1, 6 * page + 10);
++    defer gpa.free(ids);
++    try slot.ensure(ids.len);
++    r.write(slot, 1, 0);
++    const saved = (try r.store.save(slot, try st.HostBounded.make(gpa, 1, ids.len), ids, 1, 0)).?;
++    _ = try slot.releaseAll();
++
++    // Break disk before async eviction; evict submits background park, settleAll catches isWriteFault cleanly
++    r.disk.dir.handle = -1;
++    const job = (try r.store.evict(saved)).?;
++    try testing.expectEqual(@as(usize, 1), r.store.pending.items.len);
++    try testing.expect(r.store.entry(saved).extra.job == job);
++    try r.store.settleAll();
++    try testing.expectEqual(@as(usize, 0), r.store.pending.items.len);
++    try testing.expectEqual(@as(u64, 1), r.store.stats.failed_parks);
++    try testing.expect(!r.store.entry(saved).ram);
++    try testing.expect(!r.store.entry(saved).extra.file);
++}
 diff --git a/zig/src/sessions/restore.zig b/zig/src/sessions/restore.zig
-index 393acd54b..53df1522c 100644
+index 393acd54..53df1522 100644
 --- a/zig/src/sessions/restore.zig
 +++ b/zig/src/sessions/restore.zig
 @@ -1,4 +1,4 @@
@@ -886,7 +919,7 @@ index 393acd54b..53df1522c 100644
      const t = std.testing;
      const w: Want = .{ .pos = 80160, .key = @splat(255) };
 diff --git a/zig/src/sessions/sessions.zig b/zig/src/sessions/sessions.zig
-index 3306a4aa0..d6687e509 100644
+index 3306a4aa..d6687e50 100644
 --- a/zig/src/sessions/sessions.zig
 +++ b/zig/src/sessions/sessions.zig
 @@ -38,4 +38,5 @@ test {
@@ -896,7 +929,7 @@ index 3306a4aa0..d6687e509 100644
 +    _ = @import("ranks_test.zig");
  }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index 7434d7410..1637ae156 100644
+index 7434d741..b2121609 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
 @@ -14,6 +14,8 @@ const jobs = @import("jobs.zig");
@@ -943,7 +976,24 @@ index 7434d7410..1637ae156 100644
          }
          if (d.opts.world > 1 and e.extra.bounded.?.logical_bytes == null) return error.MissingLogicalCharge;
          const page = s.pool.page;
-@@ -431,9 +443,7 @@ pub const Store = struct {
+@@ -333,7 +345,15 @@ pub const Store = struct {
+                 if (j.src.base) |b| d.get(b).?.refs -= 1;
+                 const e = s.index.get(j.entry);
+                 e.extra.job = null;
+-                if (j.err) |err| return err; // the entry stays in RAM; the .tmp is gone
++                if (j.err) |err| {
++                    // this rank's file was not written: drop from RAM under both sync and async_io so requests survive
++                    if (!disk_mod.isWriteFault(err)) return err; // non-write fault: entry stays in RAM; the .tmp is gone
++                    s.stats.failed_parks += 1;
++                    // said at the first, then ever more rarely: a full disk would otherwise only look slow
++                    if (!quiet and @popCount(s.stats.failed_parks) == 1) std.log.warn("sessions: rank {d}'s disk refused the file of a conversation of {d} tokens ({t}); it leaves the cache ({d} so far)", .{ d.opts.rank, e.pos, err, s.stats.failed_parks });
++                    try s.drop(j.entry);
++                    return null;
++                }
+                 _ = try d.register(&j.src, j.size);
+                 e.extra.file = true;
+                 s.stats.parks += 1;
+@@ -431,9 +451,7 @@ pub const Store = struct {
      pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
          var gone: ?u32 = null;
          if (want) |w| {
@@ -954,24 +1004,7 @@ index 7434d7410..1637ae156 100644
          } else if (s.index.has(id) and s.index.get(id).live) gone = id;
          const tid = gone orelse return;
          if (s.index.get(tid).ram) try s.drop(tid);
-@@ -454,13 +464,27 @@ pub const Store = struct {
-         }
-         if (s.disk) |d| if (d.accepts(e.pos)) {
-             const j = try s.beginPark(id) orelse return null;
--            if (!s.policy.async_io) _ = try s.settle(j);
--            return if (s.policy.async_io) j else null;
-+            if (s.policy.async_io) return j;
-+            _ = s.settle(j) catch |err| {
-+                // this rank's file was not written: the entry leaves RAM all the same, as where the write went through
-+                if (!disk_mod.isWriteFault(err)) return err;
-+                s.stats.failed_parks += 1;
-+                // said at the first, then ever more rarely: a full disk would otherwise only look slow
-+                if (!quiet and @popCount(s.stats.failed_parks) == 1) std.log.warn("sessions: rank {d}'s disk refused the file of a conversation of {d} tokens ({t}); it leaves the cache ({d} so far)", .{ d.opts.rank, s.index.get(id).pos, err, s.stats.failed_parks });
-+                try s.drop(id);
-+            };
-+            return null;
-         };
-         try s.drop(id);
+@@ -461,6 +479,12 @@ pub const Store = struct {
          return null;
      }
  
@@ -985,7 +1018,7 @@ index 7434d7410..1637ae156 100644
      pub fn trimRam(s: *Store, keep: u32) !void {
          var id = s.oldest;
 diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
-index cb3e2dd4a..ffdf587cb 100644
+index cb3e2dd4..ffdf587c 100644
 --- a/zig/src/sessions/store_ram.zig
 +++ b/zig/src/sessions/store_ram.zig
 @@ -31,6 +31,7 @@ pub fn save(s: *Store, slot: *Slot, bounded: Bounded, ids: []const i32, tag: u32
@@ -997,7 +1030,7 @@ index cb3e2dd4a..ffdf587cb 100644
      const nbytes = bounded.vtable.nbytes(bounded.ptr);
      s.bounded_total += nbytes;
 diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
-index 03d408d58..fa8b3c979 100644
+index 03d408d5..fa8b3c97 100644
 --- a/zig/src/sessions/store_test.zig
 +++ b/zig/src/sessions/store_test.zig
 @@ -12,7 +12,7 @@ const store_mod = @import("store.zig");
