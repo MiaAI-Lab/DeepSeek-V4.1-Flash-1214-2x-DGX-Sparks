@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0750 two ranks share the mHC sums and the KV projection of small windows (TF_DSV41_FRONT_SPLIT, off)
+Subject: [PATCH] dsv41: 0179 two ranks share the mHC sums and the KV projection of small windows (TF_DSV41_FRONT_SPLIT, off)
 
 In a decode window both ranks compute the same mHC sums and the same KV projection. TF_DSV41_FRONT_SPLIT shares them out
 in windows of up to 16 rows on two ranks. Every column is computed once, at the K split of the whole group, so the bits stay.

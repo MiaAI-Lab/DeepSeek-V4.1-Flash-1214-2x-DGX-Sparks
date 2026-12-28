@@ -16,7 +16,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
 # MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
-# FRONT_SPLIT=mhc,wkv            # 0750 both Sparks share the mHC sums and the KV projection of small decode windows (unset: off; same bits)
+# FRONT_SPLIT=mhc,wkv            # 0179 both Sparks share the mHC sums and the KV projection of small decode windows (unset: off; same bits)
 # Optional default sampling & auto tool-grammar settings (unset / 0 keep engine defaults; lower TEMPERATURE e.g. 0.6 with TOP_P=0.95 / TOP_K=20 can reduce long-context DSML delimiter slips):
 # TOOL_GRAMMAR=0                 # 1 passes TENSORFOLD_TOOL_GRAMMAR=1 to enforce grammar on tool_choice="auto" requests
 # TEMPERATURE=                   # optional default --temperature (e.g. 0.6; unset = engine default 1.0)
