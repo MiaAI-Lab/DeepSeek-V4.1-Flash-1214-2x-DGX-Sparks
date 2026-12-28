@@ -1,0 +1,241 @@
+Subject: [PATCH] dsv41: 0177 the Engram reader leaves the plan thread's CPU
+
+With TF_TP_PLAN_PIN the engine's thread pins itself to one CPU at its first plan. The Engram gate's reader and the
+NVMe keepalive start later from that thread and inherit the pin. All three then share one CPU, and a round whose
+rows the reader could not fetch in time waits on the GPU. These threads now move to the other fast CPUs, off the
+plan thread's and the RoCE proxy's. Without a pin nothing changes. No tensor, launch or message is touched.
+
+diff --git a/zig/src/fabric/tp/planlink.zig b/zig/src/fabric/tp/planlink.zig
+index 809ca48a..2204b1b6 100644
+--- a/zig/src/fabric/tp/planlink.zig
++++ b/zig/src/fabric/tp/planlink.zig
+@@ -5,6 +5,7 @@ const sock = @import("sock.zig");
+ const builtin = @import("builtin");
+ const config = @import("config.zig");
+ const linux = std.os.linux;
++const plan_cpu = @import("sys").plan_cpu;
+ 
+ pub const max_ranks = 64;
+ 
+@@ -241,11 +242,13 @@ pub const PlanLink = struct {
+                 return;
+             },
+         };
++        const before = plan_cpu.allowed();
+         pinTo(cpu) catch |e| {
+             log.warn("[tensorfold] tp: TF_TP_PLAN_PIN: CPU {d} refused ({t}); the plan thread stays unpinned", .{ cpu, e });
+             return;
+         };
+         pinned_cpu.store(@intCast(cpu), .release);
++        plan_cpu.pinned(cpu, before, p.avoid);
+         log.info("[tensorfold] tp: plan link rank {d} pinned to CPU {d}", .{ p.rank, cpu });
+     }
+ 
+@@ -277,7 +280,7 @@ pub fn bestCpu(avoid: ?u32) ?u32 {
+         while (bits != 0) : (bits &= bits - 1) {
+             const cpu: u32 = @intCast(wi * @bitSizeOf(usize) + @ctz(bits));
+             if (avoid == cpu) continue;
+-            const c = capacity(cpu) orelse continue;
++            const c = plan_cpu.capacity(cpu) orelse continue;
+             low_cap = @min(low_cap, c);
+             if (best == null or c > best_cap) {
+                 best = cpu;
+@@ -288,17 +291,42 @@ pub fn bestCpu(avoid: ?u32) ?u32 {
+     return if (best != null and best_cap > low_cap) best else null;
+ }
+ 
+-fn capacity(cpu: u32) ?u32 {
+-    var pb: [64]u8 = undefined;
+-    const path = std.fmt.bufPrintSentinel(&pb, "/sys/devices/system/cpu/cpu{d}/cpu_capacity", .{cpu}, 0) catch return null;
+-    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+-    if (linux.errno(rc) != .SUCCESS) return null;
+-    const fd: i32 = @intCast(rc);
+-    defer _ = linux.close(fd);
+-    var b: [16]u8 = undefined;
+-    const n = linux.read(fd, &b, b.len);
+-    if (linux.errno(n) != .SUCCESS) return null;
+-    return std.fmt.parseInt(u32, std.mem.trim(u8, b[0..n], " \n"), 10) catch null;
++test "a thread started by the pinned plan thread leaves its CPU" {
++    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
++    const Pair = struct {
++        cpu: u32,
++        inherited: linux.cpu_set_t = undefined,
++        after: linux.cpu_set_t = undefined,
++        left: bool = false,
++        fn child(s: *@This()) void {
++            s.inherited = plan_cpu.allowed();
++            s.left = plan_cpu.leave();
++            s.after = plan_cpu.allowed();
++        }
++        fn planThread(s: *@This()) void {
++            var p = PlanLink.init(0, 1, @splat(-1));
++            p.pin = .{ .cpu = s.cpu };
++            p.pinOnce();
++            const t = std.Thread.spawn(.{}, child, .{s}) catch return;
++            t.join();
++        }
++    };
++    var one: linux.cpu_set_t = @splat(0);
++    var n: usize = 0;
++    var s: Pair = .{ .cpu = 0 };
++    for (plan_cpu.allowed(), 0..) |word, wi| {
++        n += @popCount(word);
++        if (word == 0) continue;
++        one = @splat(0);
++        one[wi] = @as(usize, 1) << @intCast(@ctz(word));
++        s.cpu = @intCast(wi * @bitSizeOf(usize) + @ctz(word));
++    }
++    if (n < 2) return error.SkipZigTest;
++    const t = try std.Thread.spawn(.{}, Pair.planThread, .{&s});
++    t.join();
++    try std.testing.expectEqual(one, s.inherited);
++    try std.testing.expect(s.left);
++    for (one, s.after) |a, b| try std.testing.expectEqual(@as(usize, 0), a & b);
+ }
+ 
+ test "plans arrive whole and in order; a closed rank 0 ends the follower" {
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 23a933b4..a7dab584 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -336,6 +336,7 @@ pub const Gate = struct {
+     // -- the worker ------------------------------------------------------------------------------------------------
+ 
+     fn loop(g: *Gate) void {
++        if (@import("sys").plan_cpu.leave()) log.info("engram gate: rank {d}'s reader left the plan thread's CPU", .{g.rank});
+         while (true) {
+             _ = std.c.pthread_mutex_lock(&g.mu);
+             while (g.jobs.items.len == 0 and !g.stop) _ = std.c.pthread_cond_wait(&g.work, &g.mu);
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index c92ddb9a..6f874ac0 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -456,6 +456,7 @@ pub const Keepalive = struct {
+     }
+ 
+     fn keepaliveMain(ka: *Keepalive) void {
++        _ = @import("sys").plan_cpu.leave();
+         _ = std.c.pthread_mutex_lock(&ka.mu);
+         defer _ = std.c.pthread_mutex_unlock(&ka.mu);
+         while (!ka.stop) {
+@@ -547,6 +548,7 @@ pub fn stopPool(r: *Rows) void {
+ 
+ /// A reader thread: extents off the queue until `stop` (the queue drained first).
+ pub fn worker(r: *Rows) void {
++    _ = @import("sys").plan_cpu.leave();
+     const p = r.pool.?;
+     while (true) {
+         p.lock();
+diff --git a/zig/src/platform/plan_cpu.zig b/zig/src/platform/plan_cpu.zig
+new file mode 100644
+index 00000000..5c2f5492
+--- /dev/null
++++ b/zig/src/platform/plan_cpu.zig
+@@ -0,0 +1,95 @@
++//! The CPU the plan thread pinned itself to (TF_TP_PLAN_PIN), and the way off it for threads that thread starts.
++
++const std = @import("std");
++const builtin = @import("builtin");
++const linux = std.os.linux;
++const Set = linux.cpu_set_t;
++
++/// Written once, before `plan`: what the plan thread was allowed until then, and the RoCE proxy's CPU.
++var before: Set = @splat(0);
++var proxy: ?u32 = null;
++var plan: std.atomic.Value(i32) = .init(-1);
++
++/// The CPUs the calling thread may run on; none where Linux does not say.
++pub fn allowed() Set {
++    var set: Set = @splat(0);
++    if (comptime builtin.os.tag == .linux) _ = linux.sched_getaffinity(0, @sizeOf(Set), &set);
++    return set;
++}
++
++/// The plan thread is now on `cpu` alone; it was allowed `set` before.
++pub fn pinned(cpu: u32, set: Set, avoid: ?u32) void {
++    before = set;
++    proxy = avoid;
++    plan.store(@intCast(cpu), .release);
++}
++
++/// First call of a thread the plan thread may have started: it inherits the pin and would wait for the plan thread.
++/// Moves the caller to the other fast CPUs; false when no plan thread is pinned or no other CPU is allowed.
++pub fn leave() bool {
++    if (comptime builtin.os.tag != .linux) return false;
++    const cpu = plan.load(.acquire);
++    if (cpu < 0) return false;
++    const set = others(before, @intCast(cpu), proxy, capacity) orelse return false;
++    linux.sched_setaffinity(0, &set) catch return false;
++    return true;
++}
++
++/// The CPUs of `set` but `cpu` and `avoid`, without those nearer the lowest capacity; null when none is left.
++fn others(set: Set, cpu: u32, avoid: ?u32, capacityOf: *const fn (u32) ?u32) ?Set {
++    var low: u32 = std.math.maxInt(u32);
++    var high: u32 = 0;
++    for (0..linux.CPU_SETSIZE) |i| if (has(set, i)) {
++        const c = capacityOf(@intCast(i)) orelse continue;
++        low = @min(low, c);
++        high = @max(high, c);
++    };
++    var out: Set = @splat(0);
++    var n: usize = 0;
++    for (0..linux.CPU_SETSIZE) |i| if (has(set, i) and i != cpu and avoid != @as(u32, @intCast(i))) {
++        if (capacityOf(@intCast(i))) |c| if (c - low < high - c) continue;
++        out[i / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(i % @bitSizeOf(usize));
++        n += 1;
++    };
++    return if (n > 0) out else null;
++}
++
++fn has(set: Set, i: usize) bool {
++    return set[i / @bitSizeOf(usize)] >> @intCast(i % @bitSizeOf(usize)) & 1 != 0;
++}
++
++/// Linux's cpu_capacity of one CPU; null where the system does not tell them apart.
++pub fn capacity(cpu: u32) ?u32 {
++    var pb: [64]u8 = undefined;
++    const path = std.fmt.bufPrintSentinel(&pb, "/sys/devices/system/cpu/cpu{d}/cpu_capacity", .{cpu}, 0) catch return null;
++    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
++    if (linux.errno(rc) != .SUCCESS) return null;
++    const fd: i32 = @intCast(rc);
++    defer _ = linux.close(fd);
++    var b: [16]u8 = undefined;
++    const n = linux.read(fd, &b, b.len);
++    if (linux.errno(n) != .SUCCESS) return null;
++    return std.fmt.parseInt(u32, std.mem.trim(u8, b[0..n], " \n"), 10) catch null;
++}
++
++test "threads of the plan thread get the other fast CPUs, not its own or the proxy's" {
++    const Spark = struct { // 0-4 and 10-14 slow; 5-9 and 15-19 fast, in small steps
++        fn of(c: u32) ?u32 {
++            return if (c % 10 < 5) 718 else 990 + c;
++        }
++        fn same(_: u32) ?u32 {
++            return 1024;
++        }
++        fn unknown(_: u32) ?u32 {
++            return null;
++        }
++    };
++    var all: Set = @splat(0);
++    all[0] = 0xFFFFF;
++    try std.testing.expectEqual(@as(usize, 0x703E0), others(all, 19, 15, Spark.of).?[0]);
++    try std.testing.expectEqual(@as(usize, 0x783E0), others(all, 19, null, Spark.of).?[0]);
++    try std.testing.expectEqual(@as(usize, 0x7FFFF), others(all, 19, null, Spark.same).?[0]);
++    try std.testing.expectEqual(@as(usize, 0x7FFFF), others(all, 19, null, Spark.unknown).?[0]);
++    all[0] = 1 << 19;
++    try std.testing.expectEqual(@as(?Set, null), others(all, 19, null, Spark.of));
++}
+diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
+index 22d7b6d8..6b16efb2 100644
+--- a/zig/src/platform/sys.zig
++++ b/zig/src/platform/sys.zig
+@@ -15,6 +15,7 @@ pub const environment = @import("environment.zig");
+ pub const tune_catalog = @import("tune_catalog.zig");
+ pub const atomic_file = @import("atomic_file.zig");
+ pub const folder_lock = @import("folder_lock.zig");
++pub const plan_cpu = @import("plan_cpu.zig");
+ /// Original-span matching through arbitrarily nested percent encoding.
+ pub const credential = @import("credential.zig");
+ /// The rank group's key and the proof every rank connection makes before its first protocol byte.
