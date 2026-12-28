@@ -1,6 +1,6 @@
 # Verification of Engram X8 on two DGX Sparks
 
-On December 27, 2026 UTC, the median one-writer decode round fell from **38.184 to 37.336 ms** with X8. The fractional change was −2.22% with a 95% bootstrap interval of −2.76% to −1.17%. The largest within-arm difference was 0.28%. This measures the optional projection from [#325](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/325). Both arms included the same launch catalog changes. Those changes do not select a different kernel or change a default.
+On December 27, 2026 UTC, the median one-writer decode round fell from **38.184 to 37.336 ms** with X8. The fractional change was −2.22% with a 95% bootstrap interval of −2.76% to −1.17%. The largest within-arm difference was 0.28%. This measures the optional projection from [#325](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/325). Both arms included the same launch catalog changes. Those changes do not select a different kernel or change a default. The launch checks measured here have since been split into `0160` (routers, the same file as in #351) and `0161` (Engram X8, which now also refuses a matrix whose output count is not a multiple of 64). Both kernels compile to the same machine code as before; the pair was not measured again.
 
 ## Reproduce the comparison
 

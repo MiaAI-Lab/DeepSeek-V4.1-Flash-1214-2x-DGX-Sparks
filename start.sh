@@ -338,6 +338,9 @@ done
 [[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
 [[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
 [[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
+engram_x8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
+[[ "$engram_x8" =~ ^(0|1)$ ]] || die "ENGRAM_X8 must be 0 or 1, not $engram_x8"
+[[ "$engram_x8" == 0 || "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-0}}" == 0 ]] || die "ENGRAM_X8=1 needs the 16-bit matrices that ENGRAM_WKV_FP8=1 replaces; set only one of them"
 nccl_extra_collect
 check_workers
 need_workers

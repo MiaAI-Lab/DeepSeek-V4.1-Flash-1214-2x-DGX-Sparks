@@ -1,0 +1,102 @@
+Subject: [PATCH] dsv41: 0161 Record the Engram X8 launch limits and refuse a matrix the kernel cannot cover
+
+Collect both kernels that TF_DSV41_ENGRAM_X8 resolves and record their CUDA 13.3 SM 121
+resources. The linear kernel works on 64 output columns a thread block and does not check
+its bounds, so refuse a matrix whose output count is not a multiple of 64. The two matrices
+of the release have 12800 and 25600. The kernels compile to the same machine code as in 0142.
+
+diff --git a/zig/kernels/cuda/deepseek_v41/engram_x8.cuh b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
+index 0f167388..e0bb3eb9 100644
+--- a/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
++++ b/zig/kernels/cuda/deepseek_v41/engram_x8.cuh
+@@ -1,4 +1,4 @@
+-// TF_DSV41_ENGRAM_X8: engram.wkv in 8 bits with every weight unchanged, for decode windows of 1-16 rows.
++// TF_DSV41_ENGRAM_X8: engram.wkv in 8 bits with every weight unchanged, for decode windows of 2-16 rows.
+ //
+ // The release stores these two matrices as FP8 with a power-of-two scale; the checkpoint's 16-bit values are those
+ // numbers written out, so each 32 x 32 block is E4M3 codes times one 2^s, exactly. tf_dsv41_engram_x8_pack finds s, writes the
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index f101ff44..3f5334f8 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -25,6 +25,8 @@ const entries = [_]Entry{
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
+     entry("dsv41_router_gemv", "tf_dsv41_router_select_logits", 256, 0, 1, false, 76, 0, 256),
++    entry("dsv41_router_gemv", "tf_dsv41_engram_x8_pack", 256, 0, 1, false, 28, 3072, 256),
++    entry("dsv41_router_gemv", "tf_dsv41_engram_x8", 128, 0, 1, false, 63, 0, 128),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index e554bdd6..bd7bf3ab 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -105,6 +105,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
++    @import("catalog_geometry.zig").engramX8(try dk.engram_x8.Functions.resolve(m[11]));
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d2416870..52e353f8 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -8,6 +8,10 @@ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
+     e.shared = @max(e.shared, shared);
+     e.cluster = @max(e.cluster, cluster);
+ }
++pub fn engramX8(f: dk.engram_x8.Functions) void {
++    note(f.pack, 256, 0, 1);
++    note(f.linear, 128, 0, 1);
++}
+ pub fn operators(f: dk.ops.Functions) void {
+     const o = dk.ops;
+     for (f.attn) |fun| note(fun, o.attn.NT, o.attn.SMEM, 1);
+diff --git a/zig/src/families/deepseek_v41/engram_x8.zig b/zig/src/families/deepseek_v41/engram_x8.zig
+index 4f90711c..accd3524 100644
+--- a/zig/src/families/deepseek_v41/engram_x8.zig
++++ b/zig/src/families/deepseek_v41/engram_x8.zig
+@@ -13,6 +13,7 @@ const log = std.log.scoped(.dsv41);
+ pub const rows_min = 2;
+ pub const rows_max = 16;
+ const block = 32; // both sides of the blocks that share a scale
++const launch_columns = 64; // output columns of one thread block of the linear kernel, which does not check its bounds
+ 
+ pub const Functions = struct {
+     pack: cuda.Function,
+@@ -72,7 +73,7 @@ pub const Twin = struct {
+ 
+ /// Packs the BF16 matrix at `w` into `codes` (Twin.bytes); a value that does not come back bit for bit is an error.
+ pub fn pack(d: *const cuda.Driver, f: Functions, s: cuda.Stream, w: u64, n: u64, k: u64, codes: u64) !Twin {
+-    if (n == 0 or k == 0 or n % block != 0 or k % block != 0) return error.Shape;
++    if (n == 0 or k == 0 or n % launch_columns != 0 or k % block != 0) return error.Shape;
+     var bad = try cuda.DeviceBuffer.allocVia(d, 256, null);
+     defer bad.free();
+     try bad.fill8(0, null);
+@@ -126,6 +127,12 @@ test "the orders the kernel follows, and no other" {
+         try std.testing.expectError(error.EngramX8UnknownOrder, Order.of(.{ .parts = x[0], .scheme = x[1] }, 6144));
+ }
+ 
++test "a matrix that does not fill whole thread blocks of the linear kernel is refused before anything is launched" {
++    for ([_]u64{ 0, 32, 12800 + 32 }) |n|
++        try std.testing.expectError(error.Shape, pack(undefined, undefined, undefined, 4096, n, 6144, 8192));
++    try std.testing.expectError(error.Shape, pack(undefined, undefined, undefined, 4096, 12800, 6144 + 16, 8192));
++}
++
+ test "a twin stands in for its own matrix at 2-16 rows" {
+     const t: Twin = .{ .w = 4096, .n = 12800, .k = 6144, .codes = 8192, .linear = undefined };
+     try std.testing.expect(t.standsFor(4096, 2, 12800, 6144) and t.standsFor(4096, 16, 12800, 6144));
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 2f99a8d2..13e167fb 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 74), checked);
++    try t.expectEqual(@as(usize, 76), checked);
+ }
