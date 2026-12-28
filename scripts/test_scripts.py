@@ -909,15 +909,15 @@ class Pack12Weights(StartRestart):
         for extra, want in [
             ({}, []),
             ({"PACK12": ""}, []),
-            ({"PACK12": "3"}, ["TF_DSV41_PACK12=3"]),
-            ({"TF_DSV41_PACK12": "3"}, ["TF_DSV41_PACK12=3"]),
-            ({"TF_DSV41_PACK12": "3", "PACK12": "0"}, ["TF_DSV41_PACK12=0"]),
+            ({"PACK12": "both"}, ["TF_DSV41_PACK12=both"]),
+            ({"TF_DSV41_PACK12": "both"}, ["TF_DSV41_PACK12=both"]),
+            ({"TF_DSV41_PACK12": "both", "PACK12": "0"}, ["TF_DSV41_PACK12=0"]),
         ]:
             with self.subTest(extra=extra):
                 code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
                 self.assertEqual(code, 0, out)
                 self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PACK12=")], want)
-        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "PACK12": "3"})
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "PACK12": "both"})
         self.assertEqual(code, 0, out)
         self.assertEqual(out.count("TF_DSV41_PACK12="), 2, out)
 

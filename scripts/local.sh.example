@@ -40,7 +40,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds on engine ranks (~1.4 GiB heap reclaimed)
 # ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
 # EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
-# PACK12=3                       # 0180 router gates (1), mHC mixers (2) or both (3) also held in 12 bits (unset: off; same bits, ~183 MB more per Spark)
+# PACK12=both                    # 0180 router gates (router), mHC mixers (mhc) or both also held in 12 bits (unset: off; same bits, ~183 MB more per Spark)
 # STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
