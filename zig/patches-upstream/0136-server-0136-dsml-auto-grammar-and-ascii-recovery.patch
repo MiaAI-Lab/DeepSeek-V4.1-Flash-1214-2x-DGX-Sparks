@@ -1,21 +1,5 @@
-From 93f9caeb6d1ad5195b207650828bdffabf9cfec5 Mon Sep 17 00:00:00 2001
-From: Zero <nik@mail.com>
-Date: Mon, 28 Dec 2026 00:40:48 +0300
-Subject: [PATCH] server: 0136 trigger DSML auto grammar on native calls,
- recover ASCII drift and unclosed multi-block DSML (#329)
-
----
- zig/src/server/reply_text.zig                 |  64 ++++++-
- zig/src/server/stream_dsml_test.zig           | 168 ++++++++++++++++++
- zig/src/server/tool_dsml.zig                  |  67 ++++++-
- zig/src/server/tool_dsml_stream_test.zig      |   4 +-
- zig/src/server/tool_grammar.zig               |  61 +++++--
- zig/src/server/tool_grammar_xgrammar_test.zig |  43 +++++
- zig/src/server/tool_parse.zig                 | 123 ++++++++++++-
- 7 files changed, 496 insertions(+), 34 deletions(-)
-
 diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
-index b1d4e57f..1d28b915 100644
+index b1d4e57f..9a741cdc 100644
 --- a/zig/src/server/reply_text.zig
 +++ b/zig/src/server/reply_text.zig
 @@ -24,9 +24,10 @@ pub const calls = [_][2][]const u8{
@@ -30,7 +14,7 @@ index b1d4e57f..1d28b915 100644
  
  /// The call openers a stream watches for, with their payload leads.
  pub const Openers = struct { calls: []const [2][]const u8, leads: []const []const []const u8 };
-@@ -280,12 +281,61 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
+@@ -280,12 +281,60 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
              },
          }
          try out.appendSlice(a, text[pos..start.?]);
@@ -88,7 +72,6 @@ index b1d4e57f..1d28b915 100644
 +            end_pos = e + o.calls[which][1].len;
 +        }
 +        if (resync_at) |next_open| {
-+            if (defer_closed) return out.items;
 +            try out.appendSlice(a, text[start.?..next_open]);
 +            pos = next_open;
 +            search = pos;
@@ -99,10 +82,10 @@ index b1d4e57f..1d28b915 100644
              // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
              if (finished) try out.appendSlice(a, text[start.?..]);
 diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
-index 2e5b5999..f14a7f1b 100644
+index 2e5b5999..04b4f5d9 100644
 --- a/zig/src/server/stream_dsml_test.zig
 +++ b/zig/src/server/stream_dsml_test.zig
-@@ -618,3 +618,171 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
+@@ -618,3 +618,217 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
      try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
      try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
  }
@@ -273,6 +256,52 @@ index 2e5b5999..f14a7f1b 100644
 +    const p9 = try tool_parse.parse(a, unclosed_then_unoffered, two_tools, null);
 +    try std.testing.expect(p9.calls == null);
 +    try std.testing.expectEqual(@as(usize, 1), p9.kept_unoffered);
++}
++
++test "unwrapToolCallWrapper respects case-insensitive offered TOOL_CALL and validates string arguments (#329)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tool_parse = @import("tool_parse.zig");
++
++    const upper_tools = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"TOOL_CALL","parameters":{"type":"object","properties":{"calls":{"type":"object"}}}}},
++        \\ {"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
++    )).ok.array;
++    const wrapped =
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"tool_call\">\n" ++
++        "<｜DSML｜ parameter name=\"calls\" string=\"false\">{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</｜DSML｜ parameter>\n" ++
++        "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++    const p_upper = try tool_parse.parse(a, wrapped, upper_tools, null);
++    try std.testing.expect(p_upper.calls != null);
++    try std.testing.expectEqual(@as(usize, 1), p_upper.calls.?.len);
++    try std.testing.expectEqualStrings("TOOL_CALL", p_upper.calls.?[0].get("function").?.strField("name").?);
++
++    // Stringified JSON object arguments for a function tool decode cleanly instead of double-quoting
++    const fn_tools = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]
++    )).ok.array;
++    const wrapped_str_obj =
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"tool_call\">\n" ++
++        "<｜DSML｜ parameter name=\"calls\" string=\"false\">{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}</｜DSML｜ parameter>\n" ++
++        "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++    const p_str_obj = try tool_parse.parse(a, wrapped_str_obj, fn_tools, null);
++    try std.testing.expect(p_str_obj.calls != null);
++    try std.testing.expectEqual(@as(usize, 1), p_str_obj.calls.?.len);
++    try std.testing.expectEqualStrings("read_file", p_str_obj.calls.?[0].get("function").?.strField("name").?);
++    try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", p_str_obj.calls.?[0].get("function").?.strField("arguments").?);
++
++    // Non-JSON string arguments for a function tool are rejected instead of producing malformed double-quoted strings
++    const wrapped_bad_str =
++        "<｜DSML｜ calls>\n" ++
++        "<｜DSML｜ invoke name=\"tool_call\">\n" ++
++        "<｜DSML｜ parameter name=\"calls\" string=\"false\">{\"name\":\"read_file\",\"arguments\":\"not json\"}</｜DSML｜ parameter>\n" ++
++        "</｜DSML｜ invoke>\n</｜DSML｜ calls>";
++    const p_bad = try tool_parse.parse(a, wrapped_bad_str, fn_tools, null);
++    try std.testing.expect(p_bad.calls == null);
++    try std.testing.expectEqual(@as(usize, 1), p_bad.kept_unoffered);
 +}
 diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
 index 951c48cb..8abd53fc 100644
@@ -521,7 +550,7 @@ index e86389ac..697f522a 100644
      _ = @import("structural_tag_xgrammar_test.zig");
  }
 diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
-index fbc1fdb1..c25f73a2 100644
+index fbc1fdb1..ba3a3bc5 100644
 --- a/zig/src/server/tool_parse.zig
 +++ b/zig/src/server/tool_parse.zig
 @@ -56,6 +56,23 @@ fn allSpace(s: []const u8) bool {
@@ -613,7 +642,7 @@ index fbc1fdb1..c25f73a2 100644
              break :blk null;
          };
 +        const effective: ?[]const Call = if (parsed) |list|
-+            (if (dsml_block != null) try unwrapToolCallWrapper(a, list, &known) else list)
++            (if (dsml_block != null) try unwrapToolCallWrapper(a, list, &known, custom, functions) else list)
 +        else
 +            null;
          const reject: enum { none, unoffered, malformed } = blk: {
@@ -631,7 +660,7 @@ index fbc1fdb1..c25f73a2 100644
              if (max_calls != null and calls.items.len >= max_calls.?) continue;
              if (!tool_params.finiteDecoded(c.arguments)) {
                  try residue.appendSlice(a, text[env.start..env.end]);
-@@ -217,9 +268,63 @@ pub const Suppressed = struct {
+@@ -217,9 +268,75 @@ pub const Suppressed = struct {
  };
  
  fn hasDsmlInvoke(text: []const u8) bool {
@@ -647,11 +676,15 @@ index fbc1fdb1..c25f73a2 100644
 +
 +/// Unwraps DeepSeek-V4.1's mutated DSML ``invoke name="tool_call"`` wrapper with ``parameter name="calls"``
 +/// containing JSON ``{"name": ..., "arguments": ...}`` or an array of such objects (#329), only when
-+/// ``tool_call`` is not itself an offered tool. Every unwrapped call still undergoes normal offered-tool validation.
++/// ``tool_call`` is not itself an offered tool (``known`` keys are already lowercased by ``parseMode``).
++/// Every unwrapped call validates/decodes its arguments via ``tool_custom.arguments`` and undergoes normal
++/// offered-tool validation.
 +fn unwrapToolCallWrapper(
 +    a: Allocator,
 +    list: []const Call,
 +    known: *const std.StringArrayHashMapUnmanaged([]const u8),
++    custom: []const []const u8,
++    functions: []const []const u8,
 +) Allocator.Error![]const Call {
 +    if (list.len == 0 or known.contains("tool_call")) return list;
 +    var any = false;
@@ -672,13 +705,13 @@ index fbc1fdb1..c25f73a2 100644
 +        const inner = c.arguments.object.get("calls") orelse return list;
 +        switch (inner) {
 +            .object => {
-+                const one = extractWrappedCall(inner) orelse return list;
++                const one = (try extractWrappedCall(a, inner, custom, functions)) orelse return list;
 +                try out.append(a, one);
 +            },
 +            .array => |arr| {
 +                if (arr.len == 0) return list;
 +                for (arr) |item| {
-+                    const one = extractWrappedCall(item) orelse return list;
++                    const one = (try extractWrappedCall(a, item, custom, functions)) orelse return list;
 +                    try out.append(a, one);
 +                }
 +            },
@@ -688,16 +721,21 @@ index fbc1fdb1..c25f73a2 100644
 +    return out.items;
 +}
 +
-+fn extractWrappedCall(item: Value) ?Call {
++fn extractWrappedCall(
++    a: Allocator,
++    item: Value,
++    custom: []const []const u8,
++    functions: []const []const u8,
++) Allocator.Error!?Call {
 +    if (item != .object) return null;
 +    const n = item.strField("name") orelse return null;
 +    if (strip(n).len == 0) return null;
-+    const args = item.get("arguments") orelse return null;
-+    if (args != .object and args != .string) return null;
++    const raw_args = item.get("arguments") orelse return null;
++    const args = tool_custom.arguments(a, n, raw_args, custom, functions, true) catch |err| switch (err) {
++        error.OutOfMemory => return error.OutOfMemory,
++        error.Invalid => return null,
++    };
 +    return .{ .name = n, .arguments = args };
  }
  
  /// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
--- 
-2.54.0
-
