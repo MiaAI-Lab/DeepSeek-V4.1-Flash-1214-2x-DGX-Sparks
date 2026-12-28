@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0720 host work between two rounds runs beside the draft pass (TF_DSV41_GAP, off)
+Subject: [PATCH] dsv41: 0178 host work between two rounds runs beside the draft pass (TF_DSV41_GAP, off)
 
 Between two verify windows the GPU waits for host work that does not have to come first. TF_DSV41_GAP moves that work
 beside the running DSpark pass or beside the next window's head, and counts what it gave. Same tokens, drafts and depths.
