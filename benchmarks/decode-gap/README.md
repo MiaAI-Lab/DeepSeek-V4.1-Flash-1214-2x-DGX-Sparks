@@ -20,5 +20,8 @@ The standard error of each difference is about 0.02 ms. Two starts of one settin
 
 ## Limits
 
+- **"Equal" means between starts that served the same requests before.** In another test, 17 of 50 replies differed between a start with 12 short requests first and one without, also without this patch. The cause is not known yet.
+- **Energy:** no change shown. 1.754 J a token with `GAP=1`, against 1.733 and 1.757 for the controls (GPUs only, equal starts differ by about 1%).
+- **Draft costs:** the saved table of draft costs is not measured again when `GAP` changes, because it holds the times of the GPU's windows, which stay the same.
 - One start with the setting on, one benchmark text, one writer, one pair of Sparks.
 - The measured engine had an earlier form of this patch. It differs only where other patches of that engine meet it. The form in this repository was not started on Sparks yet.

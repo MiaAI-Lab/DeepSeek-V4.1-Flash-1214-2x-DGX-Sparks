@@ -11,6 +11,7 @@ beside the running DSpark pass or beside the next window's head, and counts what
 
 Unset, no clock is read and every launch, message and copy goes out as before. Both ranks must set the same: the words are
 five bits of the boot frame, 0 when unset.
+
 diff --git a/docs/environment-names.md b/docs/environment-names.md
 index 97d6966d..989c89fd 100644
 --- a/docs/environment-names.md
@@ -1192,10 +1193,10 @@ index 063bdf55..fc5b1e9a 100644
      defer arena.deinit();
 diff --git a/zig/src/families/deepseek_v41/draft/gap.zig b/zig/src/families/deepseek_v41/draft/gap.zig
 new file mode 100644
-index 00000000..004e26c7
+index 00000000..e6f05cd5
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/draft/gap.zig
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,376 @@
 +//! TF_DSV41_GAP: host work between two verify windows moved beside the GPU's, and the counters of what that gave.
 +const std = @import("std");
 +const iface = @import("iface.zig");
@@ -1240,6 +1241,9 @@ index 00000000..004e26c7
 +    _ = std.c.clock_gettime(.MONOTONIC, &ts);
 +    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 +}
++
++/// Under `count` the counters also go to the log each time this many windows have passed, not only at a clean stop.
++pub const log_every = 4096;
 +
 +/// Durations in 512 bins of `step` ns; one past the last bin (other work came between) is only counted, as `over`.
 +pub fn Span(comptime step: u64) type {
@@ -1320,6 +1324,7 @@ index 00000000..004e26c7
 +    committed: u64 = 0, // the newest commit
 +    waited: u64 = 0, // blocked on the running pass since then
 +    ready: u64 = 0, // the pass's results came in (0: a window took them)
++    windows: u64 = 0, // all windows, for `log_every`
 +    asked: bool = false, // the engine asked whether this round's collect may move
 +    warmed_slots: [16]?WarmMark = @splat(null), // `spec_warm` pending-row marks per slot
 +    choice: Span(20 * us) = .{}, // the commit to the next depth choice, as TF_DSV41_ACCEPT_LOG times them
@@ -1364,6 +1369,8 @@ index 00000000..004e26c7
 +
 +    pub fn window(g: *Rounds, alone: bool) void {
 +        defer g.ready = 0;
++        g.windows += 1;
++        if (g.set.count and !quiet and g.windows % log_every == 0) g.report();
 +        if (alone and g.ready != 0) g.turn.add(nowNs() - g.ready);
 +    }
 +
@@ -1460,6 +1467,7 @@ index 00000000..004e26c7
 +    out: u64 = 0, // its first graph launched (0: none yet)
 +    first: Span(us) = .{}, // the window's call to its first graph launched: the GPU idles
 +    rest: Span(us) = .{}, // the host work after it, beside the GPU
++    windows: u64 = 0, // all windows, for `log_every`
 +    early: u64 = 0, // windows whose head graph went out first
 +    late: std.EnumArray(Late, u64) = .initFill(0),
 +
@@ -1477,6 +1485,8 @@ index 00000000..004e26c7
 +
 +    pub fn done(g: *Launches) void {
 +        if (g.out != 0) g.rest.add(nowNs() - g.out);
++        g.windows += 1;
++        if (g.set.count and !quiet and g.windows % log_every == 0) g.print("so far");
 +    }
 +
 +    pub fn stay(g: *Launches, y: Late) void {
@@ -1497,10 +1507,15 @@ index 00000000..004e26c7
 +    }
 +
 +    pub fn log(g: *const Launches, rank: u32) void {
++        var b: [16]u8 = undefined;
++        g.print(std.fmt.bufPrint(&b, "rank {d}", .{rank}) catch "rank");
++    }
++
++    fn print(g: *const Launches, who: []const u8) void {
 +        var buf: [512]u8 = undefined;
 +        var w: std.Io.Writer = .fixed(&buf);
 +        g.describe(&w) catch {};
-+        std.log.scoped(.dsv41).info("gap (rank {d}): {s}", .{ rank, w.buffered() });
++        std.log.scoped(.dsv41).info("gap ({s}): {s}", .{ who, w.buffered() });
 +    }
 +};
 +
