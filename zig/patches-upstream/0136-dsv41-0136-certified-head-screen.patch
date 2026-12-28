@@ -1,5 +1,5 @@
 diff --git a/zig/build/dsv41_units.zig b/zig/build/dsv41_units.zig
-index f8738511a..0573c3b01 100644
+index f8738511..0573c3b0 100644
 --- a/zig/build/dsv41_units.zig
 +++ b/zig/build/dsv41_units.zig
 @@ -37,6 +37,7 @@ pub const optional = [_]cuda_build.Kernel{
@@ -12,7 +12,7 @@ index f8738511a..0573c3b01 100644
  /// The release-format set (release_fp8 checkpoints): sm_121a's block-scaled mma only, IEEE glue arithmetic.
 diff --git a/zig/kernels/cuda/deepseek_v41/head_screen.cu b/zig/kernels/cuda/deepseek_v41/head_screen.cu
 new file mode 100644
-index 000000000..5c58cd41c
+index 00000000..5c58cd41
 --- /dev/null
 +++ b/zig/kernels/cuda/deepseek_v41/head_screen.cu
 @@ -0,0 +1,431 @@
@@ -448,7 +448,7 @@ index 000000000..5c58cd41c
 +    OUT[r * 4 + 3] = 0.0f;
 +}
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e8..a355ba1e8 100644
+index 4182666e..a355ba1e 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
@@ -472,10 +472,10 @@ index 4182666e8..a355ba1e8 100644
 +}
 diff --git a/zig/src/families/deepseek_v41/head_screen.zig b/zig/src/families/deepseek_v41/head_screen.zig
 new file mode 100644
-index 000000000..e96ff7a6d
+index 00000000..ea8bd618
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/head_screen.zig
-@@ -0,0 +1,840 @@
+@@ -0,0 +1,891 @@
 +//! TF_DSV41_HEAD_SCREEN: 0-ULP certified 4-bit / 5-bit GS=64 coalesced Tensor Core shadow LM-head screen
 +//! with exact BF16 seed evaluation, fail-closed suspect compaction (greedy + exact min_p), and sparse BF16 rescore.
 +
@@ -523,7 +523,8 @@ index 000000000..e96ff7a6d
 +    masked: bool,
 +    logprobs: bool,
 +    penalties: bool,
-+    /// Sampling parameters for exact min_p screening.
++    /// Sampling parameters for exact min_p screening (sample.cu applies min_p post-temperature).
++    temperature: f32 = 1.0,
 +    min_p: f32 = 0.0,
 +    top_p: f32 = 1.0,
 +    top_k: u32 = 0,
@@ -534,14 +535,17 @@ index 000000000..e96ff7a6d
 +        return true;
 +    }
 +
-+    /// True iff unmasked, unpenalized greedy argmax can use the certified 0-ULP screen.
++    /// True iff unmasked, unpenalized greedy argmax can use the shadow screen.
 +    pub fn greedyAllowed(g: ScreenGate) bool {
 +        return g.commonAllowed();
 +    }
 +
-+    /// True iff exact min_p sampling (without top_k / top_p < 1 / penalties / masks) can use the certified screen.
++    /// True iff exact min_p sampling (finite temperature > 0, no top_k / top_p < 1 / penalties / masks)
++    /// can use the shadow screen. TensorFold's sample.cu divides logits by temperature before min_p,
++    /// so `screenMinP` scales `ln(min_p)` by `temperature` into raw-logit space.
 +    pub fn minPAllowed(g: ScreenGate) bool {
 +        if (!g.commonAllowed()) return false;
++        if (!std.math.isFinite(g.temperature) or g.temperature <= 0.0) return false;
 +        if (!std.math.isFinite(g.min_p) or g.min_p <= 0.0 or g.min_p > 1.0) return false;
 +        if (!std.math.isFinite(g.top_p) or g.top_p < 1.0) return false;
 +        if (g.top_k != 0) return false;
@@ -558,7 +562,9 @@ index 000000000..e96ff7a6d
 +    return nu / (1.0 - nu);
 +}
 +
-+/// Exact BF16 MMA accumulation error factor over K dims: >= 2*gamma_K (floored at 1e-3).
++/// Conservative BF16 MMA accumulation error factor over K dims: max(2*gamma_K, 1e-3).
++/// Models `mma.sync.f32.bf16.bf16.f32` via a sequential FP32 bound (empirically validated at
++/// `bf16_diff=0` on sm_121; note sparse BF16 rescore reduces sequentially in FP32 vs cuBLASLt's tree).
 +pub fn gammaMma(dims: usize) f64 {
 +    return @max(2.0 * gamma32(dims), 1e-3);
 +}
@@ -970,9 +976,11 @@ index 000000000..e96ff7a6d
 +        gpa.destroy(sc);
 +    }
 +
-+    /// Launches the 4-stage certified 0-ULP screen for `m` rows (1..16) with `log_min_p` (0.0 for greedy,
-+    /// ln(min_p) <= 0.0 for exact min_p). Writes `[m, 4]` fp32 best output when `best_out_ptr != 0`, and writes
-+    /// exact BF16 suspect logits when `write_suspect_logits == true`. Returns `certified = false` if `overflow_flag != 0`.
++    /// Launches the 4-stage shadow screen for `m` rows (1..16) over this rank's vocab shard with raw-logit
++    /// margin `log_min_p` (0.0 for greedy, `temperature * ln(min_p) <= 0.0` for exact post-temperature min_p).
++    /// Writes `[m, 4]` fp32 shard-local best output when `best_out_ptr != 0`, and writes exact BF16 suspect
++    /// logits when `write_suspect_logits == true`. Returns `certified = false` if `overflow_flag != 0`.
++    /// Note: performs per-tile `cuStreamSynchronize` + host readback, so it is not CUDA-graph capturable.
 +    pub fn runTile(
 +        sc: *const Screen,
 +        stream: cuda.Stream,
@@ -1074,8 +1082,9 @@ index 000000000..e96ff7a6d
 +        };
 +    }
 +
-+    /// Certified unmasked greedy argmax across `rows` rows (tiled in chunks of 16).
-+    /// Returns `false` if any tile overflowed suspect capacity (fail-closed -> caller runs exact dense BF16).
++    /// Shard-local unmasked greedy argmax across `rows` rows (tiled in chunks of 16).
++    /// Under TP > 1, each rank outputs its local `(max_logit, local_col)`; callers merge across ranks with
++    /// shard column offsets. Returns `false` on suspect-buffer overflow (fail-closed -> exact dense BF16).
 +    pub fn screenGreedy(
 +        sc: *const Screen,
 +        stream: cuda.Stream,
@@ -1101,7 +1110,23 @@ index 000000000..e96ff7a6d
 +        return true;
 +    }
 +
-+    /// Certified exact min_p screening for one tile (`1..16` rows); caller reads `susp_m/susp_col/susp_logits[0..suspect_count]`.
++    /// Converts post-temperature `min_p` (as applied in `sample.cu`: `L[i] / T >= max(L) / T + ln(min_p)`)
++    /// into a strictly conservative raw-logit margin `<= T * ln(min_p)` in f32 (stepping 1 ULP toward -inf
++    /// when negative so rounding can never exclude a valid min_p survivor). Returns `null` on invalid inputs.
++    pub fn rawMinPLogitDelta(min_p: f32, temperature: f32) ?f32 {
++        if (!std.math.isFinite(min_p) or min_p <= 0.0 or min_p > 1.0) return null;
++        if (!std.math.isFinite(temperature) or temperature <= 0.0) return null;
++        const delta_f64 = @as(f64, temperature) * @log(@as(f64, min_p));
++        if (!std.math.isFinite(delta_f64)) return null;
++        if (delta_f64 == 0.0) return 0.0;
++        const delta_f32: f32 = @floatCast(delta_f64);
++        if (!std.math.isFinite(delta_f32)) return null;
++        return if (@as(f64, delta_f32) > delta_f64) std.math.nextAfter(f32, delta_f32, -std.math.inf(f32)) else delta_f32;
++    }
++
++    /// Exact post-temperature min_p screening for one tile (`1..16` rows) on this rank's vocab shard;
++    /// caller reads `susp_m/susp_col/susp_logits[0..suspect_count]`. Under TP > 1, the shard-local seed
++    /// is a conservative lower bound on the global max, producing a safe superset of suspects.
 +    pub fn screenMinP(
 +        sc: *const Screen,
 +        stream: cuda.Stream,
@@ -1110,9 +1135,9 @@ index 000000000..e96ff7a6d
 +        best_out_ptr: u64,
 +        m: usize,
 +        min_p: f32,
++        temperature: f32,
 +    ) !ScreenResult {
-+        if (!std.math.isFinite(min_p) or min_p <= 0.0 or min_p > 1.0) return .{ .certified = false, .suspect_count = 0 };
-+        const log_min_p: f32 = @floatCast(@log(@as(f64, min_p)));
++        const log_min_p = rawMinPLogitDelta(min_p, temperature) orelse return .{ .certified = false, .suspect_count = 0 };
 +        return sc.runTile(stream, x_ptr, w_bf16_ptr, best_out_ptr, m, log_min_p, true);
 +    }
 +};
@@ -1316,8 +1341,34 @@ index 000000000..e96ff7a6d
 +    std.mem.writeInt(u16, row_bytes[0..2], bf16FromF32(1.0), .little);
 +    try t.expectError(error.UnexpectedTensor, packRow(dims, &row_bytes, 3, &qlo, null, &sc, &bi, 0));
 +}
++
++test "head_screen: ScreenGate.minPAllowed validates temperature and rawMinPLogitDelta scales by T" {
++    const t = std.testing;
++    const base: ScreenGate = .{ .mode = .q5, .bf16_head = true, .rows = 4, .masked = false, .logprobs = false, .penalties = false, .min_p = 0.05, .temperature = 1.0 };
++    try t.expect(base.minPAllowed());
++
++    for ([_]f32{ 0.6, 1.0, 1.5 }) |temp| {
++        var g = base;
++        g.temperature = temp;
++        try t.expect(g.minPAllowed());
++        const d = Screen.rawMinPLogitDelta(0.05, temp).?;
++        const exact = @as(f64, temp) * @log(@as(f64, 0.05));
++        try t.expect(@as(f64, d) <= exact);
++        try t.expect(@abs(@as(f64, d) - exact) < 1e-5);
++    }
++    try t.expectEqual(@as(?f32, 0.0), Screen.rawMinPLogitDelta(1.0, 0.7));
++
++    for ([_]f32{ 0.0, -0.5, std.math.nan(f32), std.math.inf(f32) }) |bad_t| {
++        var g = base;
++        g.temperature = bad_t;
++        try t.expect(!g.minPAllowed());
++        try t.expectEqual(@as(?f32, null), Screen.rawMinPLogitDelta(0.05, bad_t));
++    }
++    try t.expectEqual(@as(?f32, null), Screen.rawMinPLogitDelta(0.0, 1.0));
++    try t.expectEqual(@as(?f32, null), Screen.rawMinPLogitDelta(1.1, 1.0));
++}
 diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
-index a3fa31bab..57b786744 100644
+index a3fa31ba..57b78674 100644
 --- a/zig/src/families/deepseek_v41/kernels.zig
 +++ b/zig/src/families/deepseek_v41/kernels.zig
 @@ -11,6 +11,7 @@ pub const replay = @import("kernels_replay.zig");
@@ -1415,7 +1466,7 @@ index a3fa31bab..57b786744 100644
      std.testing.refAllDecls(@import("kernels_replay_release.zig"));
      _ = @import("kernels_shapes.zig");
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb6424..8d3241923 100644
+index cc6cb642..8d324192 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -173,6 +173,7 @@ pub const rules = [_]Rule{
