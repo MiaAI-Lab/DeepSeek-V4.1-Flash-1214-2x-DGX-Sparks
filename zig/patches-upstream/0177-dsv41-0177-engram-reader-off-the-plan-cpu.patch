@@ -128,10 +128,10 @@ index c92ddb9a..6f874ac0 100644
          p.lock();
 diff --git a/zig/src/platform/plan_cpu.zig b/zig/src/platform/plan_cpu.zig
 new file mode 100644
-index 00000000..5c2f5492
+index 00000000..7eb11315
 --- /dev/null
 +++ b/zig/src/platform/plan_cpu.zig
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,107 @@
 +//! The CPU the plan thread pinned itself to (TF_TP_PLAN_PIN), and the way off it for threads that thread starts.
 +
 +const std = @import("std");
@@ -169,23 +169,30 @@ index 00000000..5c2f5492
 +    return true;
 +}
 +
-+/// The CPUs of `set` but `cpu` and `avoid`, without those nearer the lowest capacity; null when none is left.
++/// The CPUs of `set` but `cpu` and `avoid`: the fast ones (nearer the highest capacity), else all; null when none is left.
 +fn others(set: Set, cpu: u32, avoid: ?u32, capacityOf: *const fn (u32) ?u32) ?Set {
 +    var low: u32 = std.math.maxInt(u32);
 +    var high: u32 = 0;
-+    for (0..linux.CPU_SETSIZE) |i| if (has(set, i)) {
++    for (0..@bitSizeOf(Set)) |i| if (has(set, i)) {
 +        const c = capacityOf(@intCast(i)) orelse continue;
 +        low = @min(low, c);
 +        high = @max(high, c);
 +    };
-+    var out: Set = @splat(0);
-+    var n: usize = 0;
-+    for (0..linux.CPU_SETSIZE) |i| if (has(set, i) and i != cpu and avoid != @as(u32, @intCast(i))) {
++    var fast: Set = @splat(0);
++    var any: Set = @splat(0);
++    var n: [2]usize = .{ 0, 0 };
++    for (0..@bitSizeOf(Set)) |i| if (has(set, i) and i != cpu and avoid != @as(u32, @intCast(i))) {
++        add(&any, i);
++        n[1] += 1;
 +        if (capacityOf(@intCast(i))) |c| if (c - low < high - c) continue;
-+        out[i / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(i % @bitSizeOf(usize));
-+        n += 1;
++        add(&fast, i);
++        n[0] += 1;
 +    };
-+    return if (n > 0) out else null;
++    return if (n[0] > 0) fast else if (n[1] > 0) any else null;
++}
++
++fn add(set: *Set, i: usize) void {
++    set[i / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(i % @bitSizeOf(usize));
 +}
 +
 +fn has(set: Set, i: usize) bool {
@@ -226,6 +233,11 @@ index 00000000..5c2f5492
 +    try std.testing.expectEqual(@as(usize, 0x7FFFF), others(all, 19, null, Spark.unknown).?[0]);
 +    all[0] = 1 << 19;
 +    try std.testing.expectEqual(@as(?Set, null), others(all, 19, null, Spark.of));
++    all[0] = 1 << 19 | 1 << 15 | 0x1F; // a container with slow CPUs only beside the two that are taken
++    try std.testing.expectEqual(@as(usize, 0x1F), others(all, 19, 15, Spark.of).?[0]);
++    all = @splat(0);
++    all[2] = 0b1100; // CPUs 130 and 131
++    try std.testing.expectEqual(@as(usize, 0b1000), others(all, 130, null, Spark.same).?[2]);
 +}
 diff --git a/zig/src/platform/sys.zig b/zig/src/platform/sys.zig
 index 22d7b6d8..6b16efb2 100644

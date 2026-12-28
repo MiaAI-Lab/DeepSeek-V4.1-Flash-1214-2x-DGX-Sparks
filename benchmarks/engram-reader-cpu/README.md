@@ -1,6 +1,6 @@
 # The Engram reader shared the engine thread's CPU
 
-On December 28, 2026 UTC, moving two threads off the engine thread's CPU took **0.39 ms less a round** (standard error 0.02) with one writer on two DGX Sparks: 68.2 to 69.0 tokens/s (+1.2%). All 50 replies were the same token for token, and each of the 50 was faster.
+On December 28, 2026 UTC, moving two threads off the engine thread's CPU took **0.32 to 0.39 ms less a round** with one writer on two DGX Sparks: 68.2 to 69.0 tokens/s (+1.2%). All 50 replies were the same token for token, and each of the 50 was faster.
 
 ## What was wrong
 
@@ -24,7 +24,9 @@ Run `python3 -IB reproduce.py` in this folder to recompute it from `replies.csv`
 
 W and M are fresh starts of the same image. Both first answered 12 short requests, because the threads exist only after a first request. In M the two threads were then moved by hand with `taskset -pc 16-18 TID` on both Sparks, before the 50 replies. Patch `0177` does the same from inside the engine.
 
-Two more starts, A1 and A2, had no short requests first. They lay 0.021 ms apart, which shows the noise between starts.
+Two more starts, A1 and A2, had no short requests first. They lay 0.021 ms apart, which shows the noise between starts. Against the mean of these two, M is 0.32 ms faster and W 0.07 ms slower, so 0.39 is the upper end.
+
+**The short requests also change the replies.** 17 of the 50 replies differ between W and A1, although nothing but those 12 requests differs. We do not know why yet. "Equal" on this page therefore means: between starts that served the same requests before.
 
 **It only helps rounds that read rows from the drive.** When the same 50 replies were repeated in a running server, their rows were already in memory, and moving the threads made no difference (0.004 ms).
 
@@ -38,3 +40,4 @@ Two more starts, A1 and A2, had no short requests first. They lay 0.021 ms apart
 
 - One start with the threads moved, one benchmark text, one writer, one pair of Sparks.
 - Measured by moving the threads by hand. Patch `0177` itself was not started on Sparks yet.
+- A container that may use only one fast CPU was not measured. There the threads move to a slower CPU.
