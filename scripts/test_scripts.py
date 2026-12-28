@@ -1654,8 +1654,15 @@ class SharedBf16PlanKnob(StartRestart):
         self.assertEqual(code, 0, out)
         self.assertIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN=1", out)
 
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "TF_DSV41_PLAIN_BF16_SHARED_PLAN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN=1", out)
+
         for bad in ("2", "yes"):
             code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SHARED_BF16_PLAN": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "TF_DSV41_PLAIN_BF16_SHARED_PLAN": bad})
             self.assertNotEqual(code, 0, out)
             self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
 

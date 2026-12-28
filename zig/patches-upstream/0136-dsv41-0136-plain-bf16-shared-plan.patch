@@ -1,5 +1,5 @@
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e8..0e60e03fe 100644
+index 4182666e..0e60e03f 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
@@ -12,19 +12,21 @@ index 4182666e8..0e60e03fe 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
-index 0c6597a3a..3e45b110d 100644
+index 0c6597a3..f45dc88c 100644
 --- a/zig/src/families/deepseek_v41/plain_blas.zig
 +++ b/zig/src/families/deepseek_v41/plain_blas.zig
-@@ -1,5 +1,8 @@
+@@ -1,5 +1,10 @@
  //! cuBLASLt BF16 Tensor Core GEMM for TF_DSV41_FLOAT_LINEAR `.plain` projections.
  //! Replaces the 1-element-per-CTA FP64 Triton `_plain` kernel with FP32-accumulating BF16 GEMM.
-+//! Opt-in `TF_DSV41_PLAIN_BF16_SHARED_PLAN=1` (#160): reuses a single non-split-K 2-row heuristic
-+//! cuBLASLt algorithm across decode widths m <= 16 (validated per shape with cublasLtMatmulAlgoCheck)
-+//! so M=1 solo undrafted, drafted, and multi-stream decode execute the same reduction order.
++//! Opt-in `TF_DSV41_PLAIN_BF16_SHARED_PLAN=1` (#160): best-effort reuse of a single non-split-K
++//! 2-row heuristic cuBLASLt algorithm across decode widths m <= 16 (validated per shape with
++//! cublasLtMatmulAlgoCheck) so M=1 solo undrafted, drafted, and multi-stream decode share reduction
++//! order where supported. Any width that fails AlgoCheck falls back cleanly to the stock per-shape
++//! heuristic (logging once per shared key).
  
  const std = @import("std");
  const cuda = @import("cuda");
-@@ -7,7 +10,10 @@ const lt_mod = cuda.cublaslt;
+@@ -7,7 +12,10 @@ const lt_mod = cuda.cublaslt;
  
  pub const PlainBlas = struct {
      const capacity = 256;
@@ -35,7 +37,7 @@ index 0c6597a3a..3e45b110d 100644
      pub const workspace_bytes: usize = 8 * 1024 * 1024;
  
      const Key = struct {
-@@ -19,6 +25,20 @@ pub const PlainBlas = struct {
+@@ -19,6 +27,20 @@ pub const PlainBlas = struct {
          out_dt: lt_mod.DataType,
      };
  
@@ -56,13 +58,14 @@ index 0c6597a3a..3e45b110d 100644
      const Entry = struct {
          key: Key,
          gemm: lt_mod.Gemm,
-@@ -32,11 +52,23 @@ pub const PlainBlas = struct {
+@@ -32,11 +54,24 @@ pub const PlainBlas = struct {
      ws: [max_streams]cuda.DeviceBuffer,
      streams: [max_streams]cuda.abi.Stream = @splat(null),
      n_streams: usize = 0,
 +    shared_plan: bool = false,
 +    shared_algos: [shared_capacity]SharedEntry = undefined,
 +    shared_len: usize = 0,
++    shared_next: usize = 0,
      entries: [capacity]Entry = undefined,
      len: usize = 0,
      next_evict: usize = 0,
@@ -80,16 +83,17 @@ index 0c6597a3a..3e45b110d 100644
          const pb = try std.heap.page_allocator.create(PlainBlas);
          errdefer std.heap.page_allocator.destroy(pb);
          pb.lt = try lt_mod.Library.open();
-@@ -51,6 +83,8 @@ pub const PlainBlas = struct {
+@@ -51,6 +86,9 @@ pub const PlainBlas = struct {
          }
          pb.streams = @splat(null);
          pb.n_streams = 0;
 +        pb.shared_plan = shared_plan;
 +        pb.shared_len = 0;
++        pb.shared_next = 0;
          pb.len = 0;
          pb.next_evict = 0;
          // Tiny warmup on scratch inside ws[0] so cuBLASLt initializes its context before any graph capture.
-@@ -73,6 +107,9 @@ pub const PlainBlas = struct {
+@@ -73,6 +111,9 @@ pub const PlainBlas = struct {
              d.synchronize() catch {};
          } else |_| {}
          std.log.scoped(.dsv41).info("plain_blas: cuBLASLt BF16 Tensor Core GEMM enabled ({d}x{d} MiB per-stream workspaces)", .{ max_streams, workspace_bytes >> 20 });
@@ -99,7 +103,7 @@ index 0c6597a3a..3e45b110d 100644
          return pb;
      }
  
-@@ -106,6 +143,118 @@ pub const PlainBlas = struct {
+@@ -106,6 +147,121 @@ pub const PlainBlas = struct {
          return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
      }
  
@@ -130,6 +134,7 @@ index 0c6597a3a..3e45b110d 100644
 +    }
 +
 +    /// Build a cuBLASLt Gemm pinned to `algo`, verifying compatibility and workspace via cublasLtMatmulAlgoCheck.
++    /// Shared-plan reuse is best-effort per width; callers fall back to stock heuristics if this returns an error.
 +    fn initGemmWithAlgo(pb: *PlainBlas, s: lt_mod.Spec, algo: lt_mod.Algo, ws_limit: usize) !lt_mod.Gemm {
 +        if (s.m == 0 or s.n == 0 or s.k == 0 or s.batch == 0) return error.Invalid;
 +        if (s.lda < s.k or s.ldb < s.k or s.ldc < s.m) return error.Invalid;
@@ -172,8 +177,10 @@ index 0c6597a3a..3e45b110d 100644
 +            pb.shared_algos[idx] = .{ .key = sk, .algo = algo };
 +            return &pb.shared_algos[idx];
 +        }
-+        pb.shared_algos[0] = .{ .key = sk, .algo = algo };
-+        return &pb.shared_algos[0];
++        const slot = pb.shared_next;
++        pb.shared_next = (pb.shared_next + 1) % shared_capacity;
++        pb.shared_algos[slot] = .{ .key = sk, .algo = algo };
++        return &pb.shared_algos[slot];
 +    }
 +
 +    fn planGemm(pb: *PlainBlas, key: Key, ws_limit: usize) !lt_mod.Gemm {
@@ -218,7 +225,7 @@ index 0c6597a3a..3e45b110d 100644
      fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
          const ws = try pb.workspaceFor(stream);
          const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
-@@ -114,19 +263,7 @@ pub const PlainBlas = struct {
+@@ -114,19 +270,7 @@ pub const PlainBlas = struct {
                  return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
              }
          }
@@ -239,7 +246,7 @@ index 0c6597a3a..3e45b110d 100644
          const slot = if (pb.len < capacity) blk: {
              const idx = pb.len;
              pb.len += 1;
-@@ -141,3 +278,15 @@ pub const PlainBlas = struct {
+@@ -141,3 +285,15 @@ pub const PlainBlas = struct {
          return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
      }
  };
@@ -256,14 +263,14 @@ index 0c6597a3a..3e45b110d 100644
 +    try testing.expectEqual(true, try PlainBlas.sharedPlanEnabled());
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb6424..d4477f0d4 100644
+index cc6cb642..20eb779a 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
 @@ -172,6 +172,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
      .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
      .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
-+    .{ .name = "TF_DSV41_PLAIN_BF16_SHARED_PLAN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in #160: reuse a single split-K=1 2-row cuBLASLt heuristic plan across decode widths m<=16 for batch-invariant greedy BF16 GEMMs; default 0)" },
++    .{ .name = "TF_DSV41_PLAIN_BF16_SHARED_PLAN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in #160: best-effort reuse of a single split-K=1 2-row cuBLASLt heuristic plan across decode widths m<=16 for batch-invariant BF16 GEMMs, falling back per-width on AlgoCheck failure; default 0)" },
      .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
      .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
      .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
