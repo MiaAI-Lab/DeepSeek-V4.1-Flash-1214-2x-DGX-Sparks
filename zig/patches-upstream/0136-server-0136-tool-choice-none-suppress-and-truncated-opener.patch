@@ -1,20 +1,3 @@
-From 03b16bbb3f9002599eb12803ce001dd0a3fe8013 Mon Sep 17 00:00:00 2001
-From: Nikolay Pushkarev <npushkarev@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 18:39:18 +0300
-Subject: [PATCH] server: 0136 tool_choice none suppression grammar and
- truncated DSML opener stripping (#336)
-
----
- .../deepseek_v41/env_validate_test.zig        |  8 ++++--
- zig/src/platform/environment_dsv41_rules.zig  |  1 +
- zig/src/server/chat.zig                       |  6 +++++
- zig/src/server/server.zig                     |  2 +-
- zig/src/server/stream_dsml_test.zig           | 22 ++++++++++++++++
- zig/src/server/tool_grammar.zig               | 26 +++++++++++++++++++
- zig/src/server/tool_grammar_xgrammar_test.zig | 16 ++++++++++++
- zig/src/server/tool_parse.zig                 | 22 +++++++++++++---
- 8 files changed, 96 insertions(+), 7 deletions(-)
-
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
 index 4182666e..f73a7b03 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
@@ -61,7 +44,7 @@ index cc6cb642..580034e2 100644
      .{ .name = "TF_DSV41_REPLAY_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_JOIN_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 6d05950d..9a4e3ba8 100644
+index 6d05950d..7bda3d1e 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
 @@ -515,6 +515,12 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
@@ -69,7 +52,7 @@ index 6d05950d..9a4e3ba8 100644
      if (request.handoff != null) request.max_tokens = @min(request.max_tokens, 1);
      try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
 +    if (input.suppressesTools() and request.structure == null and srv.info.capability(.structures) and srv.grammarCompiler() != null) {
-+        const suppress_none = @import("tool_grammar.zig").suppressNoneEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_NONE_GRAMMAR: expected 0 or 1", .{});
++        const suppress_none = @import("tool_grammar.zig").suppressNoneEnv() catch return cx.fail(.server, "invalid TENSORFOLD_TOOL_NONE_GRAMMAR / TF_DSV41_TOOL_NONE_GRAMMAR: expected 0 or 1", .{});
 +        if (suppress_none) {
 +            request.structure = try @import("tool_grammar.zig").noCallStructure(srv, cx, reasoning);
 +        }
@@ -91,10 +74,10 @@ index aeabf976..0aa9a7f7 100644
      }
  
 diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
-index 2e5b5999..800492ee 100644
+index 2e5b5999..8ccceec1 100644
 --- a/zig/src/server/stream_dsml_test.zig
 +++ b/zig/src/server/stream_dsml_test.zig
-@@ -618,3 +618,25 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
+@@ -618,3 +618,55 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
      try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
      try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
  }
@@ -114,24 +97,59 @@ index 2e5b5999..800492ee 100644
 +    try std.testing.expectEqualStrings("Answer:", s2.content);
 +    try std.testing.expectEqual(@as(usize, 1), s2.incomplete);
 +
++    const s2b = try tool_parse.stripSuppressed(a, "Answer:\n<｜DSML｜ calls>\n<｜DSML｜in");
++    try std.testing.expectEqualStrings("Answer:", s2b.content);
++    try std.testing.expectEqual(@as(usize, 1), s2b.incomplete);
++
++    const s2c = try tool_parse.stripSuppressed(a, "Answer:\n<｜DSML｜function_calls>\n<｜DSML｜ in");
++    try std.testing.expectEqualStrings("Answer:", s2c.content);
++    try std.testing.expectEqual(@as(usize, 1), s2c.incomplete);
++
 +    const prose = "Use <｜DSML｜function_calls> to open a block.";
 +    const s3 = try tool_parse.stripSuppressed(a, prose);
 +    try std.testing.expectEqualStrings(prose, s3.content);
 +    try std.testing.expectEqual(@as(usize, 0), s3.suppressed);
 +    try std.testing.expectEqual(@as(usize, 0), s3.incomplete);
 +}
++
++test "suppressNoneEnv strictly validates TENSORFOLD_TOOL_NONE_GRAMMAR (#336)" {
++    const tg = @import("tool_grammar.zig");
++    const sys = @import("sys");
++    _ = sys.env.unsetenv("TENSORFOLD_TOOL_NONE_GRAMMAR");
++    _ = sys.env.unsetenv("TF_DSV41_TOOL_NONE_GRAMMAR");
++    defer {
++        _ = sys.env.unsetenv("TENSORFOLD_TOOL_NONE_GRAMMAR");
++        _ = sys.env.unsetenv("TF_DSV41_TOOL_NONE_GRAMMAR");
++    }
++    try std.testing.expectEqual(false, try tg.suppressNoneEnv());
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", "0", 1));
++    try std.testing.expectEqual(false, try tg.suppressNoneEnv());
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", " 1 ", 1));
++    try std.testing.expectEqual(true, try tg.suppressNoneEnv());
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", "", 1));
++    try std.testing.expectEqual(false, try tg.suppressNoneEnv());
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", "garbage", 1));
++    try std.testing.expectError(error.InvalidEnvironment, tg.suppressNoneEnv());
++    try std.testing.expectEqual(@as(c_int, 0), sys.env.setenv("TENSORFOLD_TOOL_NONE_GRAMMAR", "2", 1));
++    try std.testing.expectError(error.InvalidEnvironment, tg.suppressNoneEnv());
++}
 diff --git a/zig/src/server/tool_grammar.zig b/zig/src/server/tool_grammar.zig
-index 9e496027..a5ba12a7 100644
+index 9e496027..338dfab3 100644
 --- a/zig/src/server/tool_grammar.zig
 +++ b/zig/src/server/tool_grammar.zig
-@@ -114,6 +114,32 @@ pub fn autoAllEnv() !bool {
+@@ -114,6 +114,37 @@ pub fn autoAllEnv() !bool {
      return @import("sys").environment.read(bool, "TF_DSV41_TOOL_GRAMMAR", false);
  }
  
 +/// TENSORFOLD_TOOL_NONE_GRAMMAR=1 (legacy TF_DSV41_TOOL_NONE_GRAMMAR): under tool_choice "none" with tools,
 +/// prevent DeepSeek from emitting DSML call openers during decode instead of stripping afterwards (#336).
 +pub fn suppressNoneEnv() !bool {
-+    if (std.c.getenv("TENSORFOLD_TOOL_NONE_GRAMMAR")) |v| return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v), " "), "1");
++    if (std.c.getenv("TENSORFOLD_TOOL_NONE_GRAMMAR")) |v| {
++        const trimmed = std.mem.trim(u8, std.mem.span(v), " ");
++        if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0")) return false;
++        if (std.mem.eql(u8, trimmed, "1")) return true;
++        return error.InvalidEnvironment;
++    }
 +    return @import("sys").environment.read(bool, "TF_DSV41_TOOL_NONE_GRAMMAR", false);
 +}
 +
@@ -185,25 +203,34 @@ index e86389ac..6183646c 100644
      _ = @import("structural_tag_xgrammar_test.zig");
  }
 diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
-index fbc1fdb1..dfc6d757 100644
+index fbc1fdb1..5c863f1c 100644
 --- a/zig/src/server/tool_parse.zig
 +++ b/zig/src/server/tool_parse.zig
-@@ -217,9 +217,23 @@ pub const Suppressed = struct {
+@@ -216,10 +216,36 @@ pub const Suppressed = struct {
+     incomplete: usize = 0,
  };
  
++const dsml_invoke_prefixes = [_][]const u8{
++    "<｜DSML｜invoke",
++    "<｜DSML｜ invoke",
++    "< | DSML | invoke",
++};
++
  fn hasDsmlInvoke(text: []const u8) bool {
 -    if (tool_dsml.openedBy(text) == null) return false;
 -    return std.mem.indexOf(u8, text, "<｜DSML｜invoke") != null or
 -        std.mem.indexOf(u8, text, "<｜DSML｜ invoke") != null;
 +    const sp = tool_dsml.openedBy(text) orelse return false;
-+    return std.mem.indexOf(u8, text, sp.invoke_open) != null or
-+        std.mem.indexOf(u8, text, "<｜DSML｜invoke") != null or
-+        std.mem.indexOf(u8, text, "<｜DSML｜ invoke") != null or
-+        std.mem.indexOf(u8, text, "< | DSML | invoke") != null;
++    if (std.mem.indexOf(u8, text, sp.invoke_open) != null) return true;
++    for (dsml_invoke_prefixes) |p| {
++        if (std.mem.indexOf(u8, text, p) != null) return true;
++    }
++    return false;
 +}
 +
 +/// True when an unclosed DSML envelope at the end of a reply was cut off before its invoke finished (#336):
-+/// either an invoke already started, or nothing but whitespace / a partial invoke tag follows the opener.
++/// either an invoke already started, or nothing but whitespace / a partial invoke tag (matching any DSML
++/// invoke spacing variant) follows the opener.
 +/// Prose mentioning the opener (e.g. "Use <｜DSML｜function_calls> to open a block.") returns false.
 +fn isTruncatedDsmlEnvelope(text: []const u8, env: Envelope) bool {
 +    const sp = tool_dsml.openedBy(env.payload) orelse return false;
@@ -211,11 +238,15 @@ index fbc1fdb1..dfc6d757 100644
 +    if (env.end != text.len) return false;
 +    const rest = strip(env.payload[sp.open.len..]);
 +    if (rest.len == 0) return true;
-+    return std.mem.startsWith(u8, sp.invoke_open, rest);
++    if (std.mem.startsWith(u8, sp.invoke_open, rest)) return true;
++    for (dsml_invoke_prefixes) |p| {
++        if (std.mem.startsWith(u8, p, rest)) return true;
++    }
++    return false;
  }
  
  /// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
-@@ -236,7 +250,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
+@@ -236,7 +262,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
          cursor = env.end;
          if (env.complete) {
              suppressed += 1;
@@ -224,6 +255,3 @@ index fbc1fdb1..dfc6d757 100644
              incomplete += 1;
          } else {
              try residue.appendSlice(a, text[env.start..env.end]);
--- 
-2.54.0
-
