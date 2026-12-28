@@ -771,6 +771,22 @@ class ResidentLimit(ScriptTest):
                 self.assertIn("SESSION_RESIDENT_GIB must be", out)
 
 
+class PrefillW2Combine(ScriptTest):
+    """PF_W2_COMBINE is off by default and forwards TF_DSV41_PF_W2_COMBINE only when it is 1."""
+
+    def test_only_one_is_forwarded(self):
+        for extra, want in [
+            ({}, []),
+            ({"PF_W2_COMBINE": ""}, []),
+            ({"PF_W2_COMBINE": "0"}, []),
+            ({"PF_W2_COMBINE": "1"}, ["TF_DSV41_PF_W2_COMBINE=1"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PF_W2_COMBINE=")], want)
+
+
 class LookupRows(ScriptTest):
     """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
 

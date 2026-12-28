@@ -47,6 +47,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Changing this can require new Triton kernels. Let ./start.sh restart prepare
 # and sync them on both nodes. Do not skip preparation with PREPARE=0.
 # PREFILL_ROWS=1024
+# PF_W2_COMBINE=1                # 0174 opt-in (default 0): one prefill kernel for the shared expert's last projection and the expert sum
 
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
