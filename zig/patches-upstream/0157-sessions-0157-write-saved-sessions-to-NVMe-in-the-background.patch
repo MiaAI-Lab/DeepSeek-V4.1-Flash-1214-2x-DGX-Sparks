@@ -521,7 +521,7 @@ index 955ef0f2..1b1b2483 100644
      try testing.expectEqual(@as(u32, 0b11111), out.hits[1] >> 7);
  }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index 27cb2b5d..00bbc438 100644
+index 27cb2b5d..28a30c67 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
 @@ -197,7 +197,9 @@ pub const Store = struct {
@@ -535,6 +535,15 @@ index 27cb2b5d..00bbc438 100644
          return .{ .id = id, .ram = e.ram, .pos = pos };
      }
  
+@@ -424,7 +426,7 @@ pub const Store = struct {
+         s.stats.park_failures += 1;
+         const odd = if (j.err) |e| !diskFault(e) else false; // not the disk's: said every time
+         if (!@import("builtin").is_test and (odd or s.stats.park_failures == 1 or s.stats.park_failures % 64 == 0))
+-            std.log.warn("sessions: rank {d}: an entry of {d} tokens was not written to NVMe ({s}); it is dropped on every rank and the request goes on ({d} so far)", .{ s.pool.rank, j.src.pos, if (j.err) |e| @errorName(e) else "another rank refused it", s.stats.park_failures });
++            std.log.warn("sessions: rank {d}: an entry of {d} tokens was not written to NVMe ({s}); it is dropped on every rank and the request goes on ({d} so far)", .{ d.opts.rank, j.src.pos, if (j.err) |e| @errorName(e) else "another rank refused it", s.stats.park_failures });
+         // logical bytes, alike on every rank: the tier trims the same files everywhere
+         const room = 2 * @import("disk_charge.zig").charge(&j.src, @max(2, s.pool.world), 0);
+         const e = s.index.get(j.entry);
 @@ -443,6 +445,35 @@ pub const Store = struct {
          }
      }
