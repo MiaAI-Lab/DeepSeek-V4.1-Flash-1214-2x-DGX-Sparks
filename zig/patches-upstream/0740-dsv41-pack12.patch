@@ -1,0 +1,2249 @@
+Subject: [PATCH] dsv41: 0740 router gates and mHC mixers also held in 12 bits, exact (TF_DSV41_PACK12, off)
+
+Decode windows of up to 16 rows read the router's gates (1), the mHC mixers (2) or both (3) from a second copy in 12 bits:
+about 0.76 of the bytes. Every value comes back bit for bit. Values that no code can hold are kept beside the codes, and a
+matrix with too many of them stays in BF16. The kernels add up the same numbers in the same order, so the output bits stay.
+At the start the GPU reads every value back and refuses the start at the first difference; the ranks compare what they packed.
+
+The BF16 weights stay loaded: about 183 MB more a rank with 3. Unset, nothing is packed and every launch and argument stays.
+New kernels in dsv41_router_gemv and dsv41_mhc: rebuild both images.
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 97d6966d..5735a857 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -495,6 +495,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_NEEDS_POOL` | tool, test | other |
+ | `TF_DSV41_NUCLEUS` | tool, test | other |
+ | `TF_DSV41_OWN_PREFILL` | tool, test | other |
++| `TF_DSV41_PACK12` | tool, test | other |
+ | `TF_DSV41_PF_4K` | tool, test | other |
+ | `TF_DSV41_PF_4K_MEMORY_OK` | tool, test | other |
+ | `TF_DSV41_PF_DENSE` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 1a5e3aa8..ab0b77b1 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -603,6 +603,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_GATE_ROWS` | a whole count 1..4294967295 (default 128) |
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
++| `TF_DSV41_PACK12` | 0 (default, off), 1 (the router's gates), 2 (the mHC mixers) or 3 (both): the weights are also held in 12 bits, every value unchanged, and windows of up to 16 rows read those: about 0.76 of the bytes, about 183 MB more a rank with both. Values a code cannot hold are kept beside the codes. The start is refused if the GPU reads one value back differently, or if the ranks are set differently. More than 16 rows, and mixers in windows of `TF_DSV41_MHC_PROJ_MIN_ROWS` rows and more, stay on the 16-bit weights. The L2 prefetch then holds the packed gate, so keep `TF_DSV41_L2PF_ROWS` at 16 |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
+ | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+ | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+index 2f3367a4..4b78e03c 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+@@ -40,6 +40,7 @@ struct Args {
+     float* part; uint16_t* c;                    // [R, 4, NB, 32] fp32, the collapsed row [R, D] bf16
+     uint16_t* tap; long long ts;                 // [R, D] row stride ts (or null)
+     const void* nw; int nwbf16;                  // norm weight [D] bf16 / fp32
++    int lines;                                   // a packed fn's lines at a tile's head (mhc_pack12.cuh); formerly padding
+     uint16_t* out;                               // the next sublayer's input [R, D] bf16
+     float* opre; float* opost; float* ocomb;     // the next site's coefficients (MIX)
+     int* cnt;                                    // [0] the ticket, [1] the tail's items, [2] exits (self-cleaning)
+@@ -278,6 +279,7 @@ __device__ void finish(const Args& a, float* rowv, float4* st, int t) {
+ }
+ 
+ #include "mhc_tail.cuh"
++#include "mhc_pack12.cuh"
+ 
+ // DEFER: a row's coefficient item on its own CTA, on a side stream that joins before the next boundary
+ __global__ void __launch_bounds__(NT) coef_kernel(const Args a) {
+@@ -364,7 +366,7 @@ __global__ void __launch_bounds__(NT, 4) proj_coef_kernel(const Args a) {
+ }
+ 
+ // POST: post from gathered partials; COLL 1 / 2: c = stream 0 / pre-mix; MIX: next site; ALL4: a CTA writes 4 streams
+-template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32, bool TAIL = false>
++template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32, bool TAIL = false>    // COLL + PACKED: fn in 12 bits
+ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     extern __shared__ float4 dyn[];                          // R x ROWB: the finish's row sums
+     __shared__ __align__(16) unsigned char sm[Smem<FN32, MIX, TAIL>::BYTES];
+@@ -376,7 +378,10 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     void* fns = cs + MAXR * PB;                              // this CTA's fn columns
+     constexpr int FV = FN32 ? 6 : 3;                         // 16-byte fn vectors a thread
+     uint4 fr[FV];
+-    if (MIX) {                                               // in flight through phase A
++    PackedFn pf;
++    if constexpr (COLL > PACKED) {
++        pf.ask(a, j, b, t);
++    } else if (MIX) {                                        // in flight through phase A
+ #pragma unroll
+         for (int i = 0; i < FV; ++i) {
+             const int v = t + i * NT, m = v / (FN32 ? 32 : 16), q = v % (FN32 ? 32 : 16);
+@@ -432,7 +437,7 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+         if (MIX) *reinterpret_cast<uint4*>(xs + r * PB + q * 8) = pack8(vj);
+         if (lead) {
+             float cv[8];
+-            if (COLL == 2) {
++            if (COLL % PACKED == 2) {
+                 const float q0 = __ldg(a.pre + r * 4), q1 = __ldg(a.pre + r * 4 + 1);
+                 const float q2 = __ldg(a.pre + r * 4 + 2), q3 = __ldg(a.pre + r * 4 + 3);
+ #pragma unroll
+@@ -455,7 +460,9 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+             }
+         }
+     }
+-    if (MIX) {
++    if constexpr (COLL > PACKED) {
++        pf.lay(static_cast<uint16_t*>(fns), t);
++    } else if (MIX) {
+ #pragma unroll
+         for (int i = 0; i < FV; ++i) {
+             const int v = t + i * NT, m = v / (FN32 ? 32 : 16), q = v % (FN32 ? 32 : 16);
+@@ -628,3 +635,6 @@ template __global__ void dsv41_mhc::boundary_kernel<false, 2, true, false, true,
+ template __global__ void dsv41_mhc::boundary_kernel<false, 2, true, false, true, true>(const dsv41_mhc::Args);
+ template __global__ void dsv41_mhc::boundary_kernel<true, 2, false, true, false, false>(const dsv41_mhc::Args);
+ template __global__ void dsv41_mhc::boundary_kernel<true, 2, false, true, false, true>(const dsv41_mhc::Args);
++template __global__ void dsv41_mhc::boundary_kernel<true, 2 + dsv41_mhc::PACKED, true, false, false, true>(const dsv41_mhc::Args);
++template __global__ void dsv41_mhc::boundary_kernel<false, 1 + dsv41_mhc::PACKED, true, false, false, true>(const dsv41_mhc::Args);
++template __global__ void dsv41_mhc::boundary_kernel<false, 2 + dsv41_mhc::PACKED, true, false, false, true>(const dsv41_mhc::Args);
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pack12.cuh b/zig/kernels/cuda/deepseek_v41/mhc_pack12.cuh
+new file mode 100644
+index 00000000..ea815586
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pack12.cuh
+@@ -0,0 +1,53 @@
++// boundary_kernel's fn in 12 bits (TF_DSV41_PACK12): the same values laid in shared memory at the same places.
++#pragma once
++#include "pack12.cuh"
++
++constexpr int PACKED = 4;                                    // added to COLL: fn is packed
++
++// a CTA's tile (pack12.zig): `lines` lines of 128 bytes, then a thread's 3 x 8 values in 9 words (16 + 16 + 4 bytes)
++struct PackedFn {
++    uint4 v0, v1;
++    uint32_t v2;
++    uint32_t low;                                            // what kinds m, m + 8 and m + 16 count from, a byte each
++    uint32_t odd;                                            // no code reaches it: BF16 << 16 | 128 kind + column
++
++    __device__ __forceinline__ void ask(const Args& a, int j, int b, int t) {
++        const char* at = static_cast<const char*>(a.fn) + static_cast<size_t>(j * NB + b) * (128 * a.lines + 36 * NT);
++        low = tf_common::ld_nc32(at + (t >> 4) * 4);
++        odd = t < 32 * a.lines - 8 ? tf_common::ld_nc32(at + 32 + t * 4) : 0xffffu;
++        at += 128 * a.lines;
++        v0 = ld_stream(at + t * 16);
++        v1 = ld_stream(at + (NT + t) * 16);
++        v2 = tf_common::ld_nc32(at + 2 * NT * 16 + t * 4);
++    }
++    __device__ __forceinline__ void lay(uint16_t* fns, int t) const {
++        const uint32_t w[9] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, v2};
++#pragma unroll
++        for (int i = 0; i < 3; ++i)
++            reinterpret_cast<uint4*>(fns)[((t >> 4) + 8 * i) * (PB / 8) + (t & 15)] =
++                dsv41_p12::bf16x8(w[3 * i], w[3 * i + 1], w[3 * i + 2], ((low >> (8 * i)) & 255u) * 0x00800080u);
++        __syncthreads();                                     // the odd values go over what their codes gave
++        const uint32_t at = odd & 0xffffu;
++        if (at < NMIX * CB) fns[(at >> 7) * PB + (at & 127)] = static_cast<uint16_t>(odd >> 16);
++    }
++};
++
++// how many of a packed mixer's values, laid down as boundary_kernel lays them, are not the BF16 mixer's bit for bit
++extern "C" __global__ void __launch_bounds__(NT)
++tf_dsv41_mhc_pack12_check(const uint16_t* fn16, const void* packed, int* bad, int lines) {
++    __shared__ __align__(16) uint16_t fns[NMIX * PB];
++    const int b = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
++    Args a{};
++    a.fn = packed;
++    a.lines = lines;
++    PackedFn fn;
++    fn.ask(a, j, b, t);
++    fn.lay(fns, t);
++    __syncthreads();
++    int lost = 0;
++    for (int i = t; i < NMIX * CB; i += NT) {
++        const long long at = static_cast<long long>(i >> 7) * 4 * D + j * D + b * CB + (i & 127);
++        lost += fns[(i >> 7) * PB + (i & 127)] != fn16[at];
++    }
++    if (lost) atomicAdd(bad, lost);
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/pack12.cuh b/zig/kernels/cuda/deepseek_v41/pack12.cuh
+new file mode 100644
+index 00000000..df110fc7
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/pack12.cuh
+@@ -0,0 +1,33 @@
++// TF_DSV41_PACK12: eight BF16 values in three words, every one unchanged (pack12.zig packs them).
++#pragma once
++#include <cuda_runtime.h>
++#include <stdint.h>
++
++namespace dsv41_p12 {
++
++// a word's own two values: in each half the sign (bit 15), four exponent bits (10..7) and the mantissa (6..0)
++constexpr uint32_t KEEP = 0x87ff87ffu;
++
++// the last two values: bits 14..11 of the three words' halves, the lowest four first (unused bits hold what they may)
++__device__ __forceinline__ uint32_t last_pair(uint32_t a, uint32_t b, uint32_t c) {
++    const uint32_t low = ((a >> 11) & 0x000f000fu) | ((b >> 7) & ~0x000f000fu);
++    const uint32_t high = ((c << 1) & 0x80008000u) | ((c >> 3) & ~0x80008000u);
++    return (low & 0x00ff00ffu) | (high & ~0x00ff00ffu);
++}
++
++// as fp32: the fp32 with those fields times `scale`, a power of two; exact, subnormal codes and -0 included
++__device__ __forceinline__ void widen8(uint32_t a, uint32_t b, uint32_t c, float scale, float (&f)[8]) {
++    const uint32_t w[4] = {a, b, c, last_pair(a, b, c)};
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        f[2 * i] = __fmul_rn(__uint_as_float((w[i] << 16) & 0x87ff0000u), scale);
++        f[2 * i + 1] = __fmul_rn(__uint_as_float(w[i] & 0x87ff0000u), scale);
++    }
++}
++
++// as BF16, two a word: `low` is the exponent the four bits count from, in both halves
++__device__ __forceinline__ uint4 bf16x8(uint32_t a, uint32_t b, uint32_t c, uint32_t low) {
++    return make_uint4((a & KEEP) + low, (b & KEEP) + low, (c & KEEP) + low, (last_pair(a, b, c) & KEEP) + low);
++}
++
++}  // namespace dsv41_p12
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index c301fc48..89f05891 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -386,6 +386,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
+ }
+ 
+ #include "router_narrow.cuh"
++#include "router_pack12.cuh"
+ 
+ template <int RT, int NW>
+ cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
+@@ -558,6 +559,18 @@ template __global__ void dsv41_rg::narrow_kernel<6, 8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
++// TF_DSV41_PACK12: narrow_kernel over a gate in 12 bits, at the row tiles of routerCfg.
++template __global__ void dsv41_rg::packed_kernel<1, 4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<2, 4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<3, 4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<4, 8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<5, 8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<6, 8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<8, 8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<9, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<10, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<12, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::packed_kernel<16, 2>(const dsv41_rg::Args);
+ 
+ // 0112 (TF_DSV41_PF_ROUTER_TC): select top-K (and optional prune) from precomputed fp32 logits (1 warp/row, 8 rows/CTA).
+ extern "C" __global__ void __launch_bounds__(256)
+diff --git a/zig/kernels/cuda/deepseek_v41/router_pack12.cuh b/zig/kernels/cuda/deepseek_v41/router_pack12.cuh
+new file mode 100644
+index 00000000..88aa67cf
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_pack12.cuh
+@@ -0,0 +1,149 @@
++// router_gemv.cu's narrow_kernel over a gate in 12 bits (TF_DSV41_PACK12): the same sums in the same order.
++#pragma once
++#include "pack12.cuh"
++
++constexpr int P_GROUPS = NV / 4;                                       // a row's groups: 4 vectors, 3 reads a lane
++// the packed gate (pack12.zig) in bytes: a head a row, a row's codes, then the groups kept in BF16
++constexpr int P_HEAD = 64, P_CODES = P_GROUPS * 3 * 512, P_KEPT = 4 * 512;
++
++// one lane's share of a packed row: two groups in flight, handed out in order
++struct PackedRow {
++    const uint8_t* codes;
++    const uint8_t* kept;
++    uint64_t pol;
++    float scale;                                                       // a head's bytes 0..31: its exponent, by lane
++    uint2 wide;                                                        // bytes 32..39: groups kept, the first's place
++    uint4 ring[2][3];
++
++    __device__ __forceinline__ void ask(int g) {
++#pragma unroll
++        for (int q = 0; q < 3; ++q)
++            ring[g & 1][q] = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(codes + (3 * g + q) * 512), pol);
++    }
++    __device__ __forceinline__ void open(const uint16_t* w, int E, int e, int lane) {
++        const uint8_t* at = reinterpret_cast<const uint8_t*>(w);
++        const uint8_t* head = at + (size_t)e * P_HEAD;
++        codes = at + (size_t)E * P_HEAD + (size_t)e * P_CODES + lane * 16;
++        kept = at + (size_t)E * (P_HEAD + P_CODES) + lane * 16;
++        pol = tf_common::ld_nc_evict_pol();
++        scale = __uint_as_float((uint32_t)__ldg(head + lane) << 23);
++        wide = __ldg(reinterpret_cast<const uint2*>(head + 32));
++        ask(0);
++        ask(1);
++    }
++    // group g's 4 x 8 weights; groups are taken in order
++    __device__ __forceinline__ void next(int g, float (&f)[4][8]) {
++        const uint4 (&c)[3] = ring[g & 1];
++        dsv41_p12::widen8(c[0].x, c[0].y, c[0].z, scale, f[0]);
++        dsv41_p12::widen8(c[0].w, c[1].x, c[1].y, scale, f[1]);
++        dsv41_p12::widen8(c[1].z, c[1].w, c[2].x, scale, f[2]);
++        dsv41_p12::widen8(c[2].y, c[2].z, c[2].w, scale, f[3]);
++        if (g + 2 < P_GROUPS) ask(g + 2);
++        if (__builtin_expect((wide.x >> g) & 1u, 0)) {                 // a handful a gate, one warp in fifty
++            const uint8_t* at = kept + (size_t)(wide.y + __popc(wide.x & ((1u << g) - 1u))) * P_KEPT;
++#pragma unroll
++            for (int v = 0; v < 4; ++v)
++                widen8(ldg_stream(reinterpret_cast<const uint16_t*>(at + v * 512)), f[v]);
++        }
++    }
++};
++
++template <int RT, int NW>
++__global__ void __launch_bounds__(NW * 32) packed_kernel(const Args a) {
++    constexpr int T = NW * 32;
++    constexpr bool USE_SHX = (RT >= 4 && NW >= 4);
++    union Smem {
++        uint16_t xsh[USE_SHX ? 2 : 1][USE_SHX ? RT : 1][USE_SHX ? CK : 1];
++        int tail_sh[GROUP_INTS];
++    };
++    __shared__ __align__(16) Smem smem;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int r0 = blockIdx.y * RT;
++    const int nr = min(RT, a.R - r0);
++    const int e = blockIdx.x * NW + warp;
++    const bool live = e < a.E;
++
++    float bias_warm = 0.0f;                                            // as narrow_kernel: warm for the tail
++    if (a.select && lane == 0 && live) bias_warm = __ldg(a.bias + e);
++    PackedRow w;
++    w.open(a.w, a.E, live ? e : 0, lane);
++
++    float acc[RT];
++#pragma unroll
++    for (int r = 0; r < RT; ++r) acc[r] = 0.0f;
++    auto load_xchunk = [&](int c) {
++        constexpr int XU = RT * (CK / 8);
++        for (int u = tid; u < XU; u += T) {
++            const int row = u >> 6, col8 = u & 63;
++            uint4 v = make_uint4(0u, 0u, 0u, 0u);
++            if (row < nr)
++                v = __ldg(reinterpret_cast<const uint4*>(a.x + (size_t)(r0 + row) * a.xs + c * CK + col8 * 8));
++            *reinterpret_cast<uint4*>(&smem.xsh[c & 1][row][col8 * 8]) = v;
++        }
++    };
++    if constexpr (USE_SHX) {
++        load_xchunk(0);
++        __syncthreads();
++    }
++#pragma unroll
++    for (int g = 0; g < P_GROUPS; ++g) {
++        float wf[4][8];
++        w.next(g, wf);
++#pragma unroll
++        for (int v = 0; v < 4; ++v) {
++            const int j = g * 4 + v, c = j / JC, jj = j % JC;
++            if constexpr (USE_SHX) if (jj == 0 && c + 1 < NC) load_xchunk(c + 1);
++#pragma unroll
++            for (int r = 0; r < RT; ++r) {
++                float xf[8];
++                if constexpr (USE_SHX) {
++                    widen8(*reinterpret_cast<const uint4*>(&smem.xsh[c & 1][r][(jj * 32 + lane) * 8]), xf);
++                } else {
++                    if (!(live && r < nr)) continue;
++                    widen8(ldg_keep(a.x + (size_t)(r0 + r) * a.xs + (size_t)(j * 32 + lane) * 8), xf);
++                }
++#pragma unroll
++                for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(xf[i], wf[v][i], acc[r]);
++            }
++            if constexpr (USE_SHX) if (jj == JC - 1 && c + 1 < NC) __syncthreads();
++        }
++    }
++
++    const bool pre_s = (a.select != 0 && a.group != 0);
++#pragma unroll
++    for (int r = 0; r < RT; ++r) {
++        float v = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
++        if (lane == r && r < nr && live) {
++            if (pre_s) v = __fsqrt_rn(softplus(v));
++            a.lg[(size_t)(r0 + r) * a.E + e] = v;
++        }
++    }
++    if (a.select) {
++        if (pre_s) tail<NW, true, true>(a, r0, nr, tid, smem.tail_sh);
++        else tail<NW, true, false>(a, r0, nr, tid, smem.tail_sh);
++    }
++    (void)bias_warm;
++}
++
++// how many of a packed gate's values, read as packed_kernel reads them, are not the BF16 gate's bit for bit
++extern "C" __global__ void __launch_bounds__(32)
++tf_dsv41_router_pack12_check(const uint16_t* gate, const uint16_t* packed, int* bad, int E) {
++    const int lane = threadIdx.x, e = blockIdx.x;
++    PackedRow w;
++    w.open(packed, E, e, lane);
++    int lost = 0;
++#pragma unroll
++    for (int g = 0; g < P_GROUPS; ++g) {
++        float wf[4][8], want[8];
++        w.next(g, wf);
++#pragma unroll
++        for (int v = 0; v < 4; ++v) {
++            widen8(__ldg(reinterpret_cast<const uint4*>(gate + (size_t)e * D + ((g * 4 + v) * 32 + lane) * 8)), want);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) lost += __float_as_uint(want[i]) != __float_as_uint(wf[v][i]);
++        }
++    }
++    if (lost) atomicAdd(bad, lost);
++}
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 8543d47a..b20c6ba3 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -21,6 +21,22 @@ fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32,
+ 
+ // Launch geometry from the wrappers, then registers, static bytes and the compiled thread bound.
+ const entries = [_]Entry{
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi1ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 102, 5376, 128),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi2ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 107, 5376, 128),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi3ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 104, 5376, 128),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi4ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 107, 8320, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 102, 10368, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 99, 12416, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi8ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 104, 16512, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi9ELi2EEEvNS_4ArgsE", 64, 0, 1, false, 146, 5376, 64),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi10ELi2EEEvNS_4ArgsE", 64, 0, 1, false, 181, 5376, 64),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi12ELi2EEEvNS_4ArgsE", 64, 0, 1, false, 176, 5376, 64),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg13packed_kernelILi16ELi2EEEvNS_4ArgsE", 64, 0, 1, false, 194, 5376, 64),
++    entry("dsv41_router_gemv", "tf_dsv41_router_pack12_check", 32, 0, 1, false, 86, 0, 32),
++    entry("dsv41_mhc", "_ZN9dsv41_mhc15boundary_kernelILb1ELi6ELb1ELb0ELb0ELb1EEEvNS_4ArgsE", 128, 2048, 1, false, 110, 20656, 128),
++    entry("dsv41_mhc", "_ZN9dsv41_mhc15boundary_kernelILb0ELi5ELb1ELb0ELb0ELb1EEEvNS_4ArgsE", 128, 2048, 1, false, 80, 20656, 128),
++    entry("dsv41_mhc", "_ZN9dsv41_mhc15boundary_kernelILb0ELi6ELb1ELb0ELb0ELb1EEEvNS_4ArgsE", 128, 2048, 1, false, 80, 20656, 128),
++    entry("dsv41_mhc", "tf_dsv41_mhc_pack12_check", 128, 0, 1, false, 36, 6528, 128),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index e554bdd6..cf121275 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -105,6 +105,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
++    @import("catalog_geometry.zig").pack12(try dk.pack12.Functions.resolve(m[11], m[9]));
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 14e5d9e8..d5cfeef4 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -222,3 +222,11 @@ pub fn base(image: []const u8, symbol: []const u8) void {
+         }
+     }
+ }
++
++pub fn pack12(f: dk.pack12.Functions) void {
++    const o = dk.ops;
++    for (f.gate, dk.pack12.row_tiles) |fun, t| note(fun, t[1] * 32, 0, 1);
++    for (f.mixer) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
++    note(f.gate_check, 32, 0, 1);
++    note(f.mixer_check, o.mhc.NT, 0, 1);
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 67c0399d..aa838d51 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -33,6 +33,7 @@ const gg = @import("grammar_gpu.zig");
+ const dspark_rows = @import("dspark_rows.zig");
+ const dspark_slots = @import("dspark_slots.zig");
+ const l2pf_mod = @import("l2pf.zig");
++const pack12_load = @import("pack12_load.zig");
+ const iface = @import("draft/iface.zig");
+ const cuda_stage = @import("cuda_stage.zig");
+ const stage = @import("stage_range.zig");
+@@ -227,8 +228,11 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        const pack12: dk.pack12.Parts = @bitCast(try @import("serve_knobs.zig").pack12(&@import("serve_knobs.zig").env));
++        var wire = protocol.imageWire(vision.images, vision.bias);
++        wire = protocol.withSetting(wire, protocol.pack12_bit, @as(u2, @bitCast(pack12)));
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_PACK12 must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -363,6 +367,7 @@ pub const Model = struct {
+             ko.carve = m.carve;
+             // the long-prompt stream scratch the buffer plan will hold (not in the measured terms)
+             ko.resident = if ((try longpf.lazyEnv())) 0 else @import("serve_knobs.zig").streamScratch(&m.cfg, m.f.opts.limit, m.f.opts.prefill_rows);
++            ko.resident += pack12_load.resident(&m.weights, backbone.len, pack12);
+             // TF_DSV41_PF_4K / _PF_TBO: the prefill workspace a long prompt allocates, priced on top of the worst point
+             if (o.own_prefill) ko.workspace = try @import("forward_prefill.zig").workspaceBytes(&m.f, @intCast(m.f.opts.prefill_rows));
+             tr.step("forward", cuda.usage(false));
+@@ -411,6 +416,7 @@ pub const Model = struct {
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
+         tr.step("forms", cuda.usage(false));
++        if (pack12 != dk.pack12.Parts{}) try pack12_load.install(a, &m.driver, &m.kernels, &m.weights, &m.runner, backbone, pack12, m.tcfg.rank);
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+@@ -429,6 +435,11 @@ pub const Model = struct {
+             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off, the store needs the paged pool (TF_DSV41_POOL_TOKENS)", .{});
+         // Sync ranks before boot-time RoCE/mailbox collectives so load skew cannot trip RoCE's 120s timeout.
+         if (world > 1) try comm.barrier();
++        // the same matrices packed on every rank, so that every rank runs the same kernels
++        if (m.kernels.ops.pack12) |p| protocol.agree(&m.session.plan, .{ protocol.identity[0], @bitCast(p.digest) }) catch |err| {
++            std.log.err("TF_DSV41_PACK12: the ranks packed different matrices ({s}): their weights are not the same", .{@errorName(err)});
++            return err;
++        };
+         if (m.f.kv != null and so.enabled and several_ok) {
+             // the drafter's blocks (the snapshot carries their rows: the RAM tier's measure)
+             var dsb: [8]u32 = undefined;
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..c285d403 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -5,6 +5,7 @@ test {
+     _ = @import("stage_cache.zig");
+     _ = @import("front_sync.zig");
+     _ = @import("load_test.zig");
++    _ = @import("pack12_load_test.zig");
+     _ = @import("load_chunk_test.zig");
+     _ = @import("named.zig");
+     inline for (.{ @import("cuda_weights.zig"), @import("cuda_weights.zig").Weights, @import("forms.zig"), @import("forms_inplace.zig"), @import("ex_stacks.zig"), @import("triton_capture.zig"), @import("host_stage.zig").Stage }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4182666e..2c0362d3 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 132, 76, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/fixtures/pack12-slices.b64 b/zig/src/families/deepseek_v41/fixtures/pack12-slices.b64
+new file mode 100644
+index 00000000..a44620be
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/fixtures/pack12-slices.b64
+@@ -0,0 +1,189 @@
++DT2KvYw81jvnPPG9qTwCvYE6Ib0aOlS9qr0Lu9A8xLwNPWK8UT2IvYq8yjxcvUs9d72gvRm9Gz33vJA94LsRPMg8QD0WveO8nL2mPBO9g7zXPB271Lzu
++vD69Ob0GPX+8h71vvA27gjxKPeC8gb0oPdc7q7ycPSO9kbxnvaA7UzsBPQE9DD1mOjU8Er1KPQs9xjyUOaU9Pj24uua8xjwNvVI9TDzDvf48Vr1EPPK8
++kzySPXG81judva49VjtQPYc9M72SPRS7BD2Dvd+8MD2eu2k91zydPPY8DD2ZPCk9UTw1vY67HL3SPE29Cz29PHu9/z2Wu8a7JL0rPaY8i7uFPQU8ObwS
++vaC8szwQPJW9F7uyPLS9yrxKPUC9YrxJvC+9mT2bPEG9LLwMvTC9sbtiPAa9FD1UvTQ9AjvePD66hb2BvGc8YT2HPBi9kTysPbk8uLwkvKa6rDyQvQQ9
++6Lz0PB48Gb2cvb48mTt9OiA9I70pPSe8ybzivPA8J7uAPS29ITwFPW08+7wBPLm8Fb1qPdO5UrxNvIo8z7thvW+8yjw2uy08+LwgvaS8KrxpvR+9B7rx
++O3U91Tw/Pf+8hT0+PZW8U72KvcO88Tx2PLE9/DvQPDg8iLwYPEa8C7y8vL08QD1RvVk9JT2ZvW29g71rPOS7WT0+vdw9d7ziu4W8HL2OvSG9J73qPJi8
++O70kvLg8l7xUvTM9RrwUPeG7Tb0fPDK9i72JvVW9Pz2fOyE8Qb0uvSe9zLwWPS+9L7xtvSo8jz2uPZa8GT2lvWk9ury/PJa9aTw/vWq6I7shvOi9kLvt
++vJ+7ND2DvLM8E70OvPO8nb2YPUi74jyRugi86LszvFU8jj0wPRi9Kzw/vIQ8CD2LPb07STy7vEk9CL0CvGm9kr0APZE8xrrpPKE8PL2MPG09hLwfvaA9
++tD3HvPu9bD2hvZS9Wrw4OwS9CjuqPfI8iDwLPfW7pT0nPDe92zyEPea9gz1bvcS8Ujy0PY+9Sz10PGO9VLylvSS8uj1jPcQ9rjkyO8S8jLyDPem7Nj2G
++vIk8ILkUveI8Zr1HPdi7nDwsPJC8jr25Ow2+Z7uHvCY9CLzCvQM7db0dOxG9GT0OveU82r2Xvc88zrwxvTq94DyaPBM8Hj1cPQo9Uz0DvTa9YL2ePf68
++kDzXPC+91r1NvCy8Fb1BPG+9s7rfO5I9wTyCvRY92L3yvLW9lj2UPCq8nrw/PWi9q73jvI29qDvxvGa9w70FPjO9Dr0lu0M9SbxJPEk8fLtAvVo8+TxP
++vYi8lDzXPB29Yz0GOy09tb0sO/290T1SPbG9AbzPvDu9LL1yvJw8Sb0Svfo8vzsjPbW8IzxYvZu8QDyfvVo9Zz03vZ88ArxHve69JT1/vHy8nj3OOt67
++N7yvvCk8rzxmvGG8JD3bOnK967y3vTS8xTv8vCE9NDwtPUK94TszvXQ89LvRPD+997zJuq49az0+vOM8iD1lvYC97zyNvZU847ysPHY9kTy/OoA8Bj1A
++vT09qb04vc+6gL0WPY69o7xLPXy9Lz1nvSu9ib3ZPPm8+TsxPRU9AT2SOc47ibrgujI8Ab2cveq8yLy7O209bz1dPNs8F7zfvBE9Lr3CvAI8sT0vuyq9
++Xz2dPQi9D72pPCM9CT0NvQe79TgnPbm77Tv8u6K8Az0au388Ar1ovcU9hzwcPXu9RLuOvY+8Xz3nO4Q9eLwLvbM9gDwqPS89DbyMvKY9KTyavCQ9YjwE
++PVu9L723u3U9k73dOsg8kLyDPJq8XT0rPA+7oD3MPIq8mb2dvIu8lzsSvKQ9k72Hvci7wjybvR493DyjPZw8fj2ou4+9PDwlPXq9IL0EvII92DxDPdm8
++RjxJvV280LsUPYs9czwTvVo9Zz2rOyG9B73MvIy73D3WPDG9Zz3FPGA9zDttvEo9UDyPvaI8Nr1dvVs8ujtCPYe9RzuwvFA9OrubvWQ9yru5PVy9Dz2Y
++Pc67FTu3vA89ojoVvT69cbyyPUu9lTyjOqs83zxnvRG7qjyDPJ69qb2TPIs7NLxMPXc86zyHvE88Vb3CPDW8Yj2hPS+9XL2Duxk97jw6PYw8O7w6PUE7
++mDyKO0y8qzzVuwm8XT3hOr09hbzHvNS7ijgDvZe9A7yDPaY9njutPKC82jxXvXE9Gj2evJ+8AT1avHu9hL3OvIC9NT1pvcW83Dz8vFg9njvAPHc7Lr1D
++vTC9cz00u8y8tTyFO/m8jL28vCQ9Aj1PvbQ8lbwkPQm9drxHvb27zbkOPTG7NL3+vCW9173XvPU7fb0gusK9ljxuPd28mT3APZW8zjx1vW+8r7xiu2O9
++lb1JvVQ9KLq3POk8eT01PFW75zzhuT27+TwmvaE8VL0uPWG8K7xMvd48ub0UvaM8TL3wvKm9GrxUO+c81jz8vIE9nL2KPHW9LL2YvJy9j7tGvCU8wDxY
++vXa9nzyPPBw9sTxXvYw9mj18PQE9Qr2nPA49vD15PLI80zwHu6+8IjyWPHc8eDykvA89gTtpPXy5m738PGI9JTyBPYC9YzwgvbU67jz7vYQ9lLyWPMa9
++9LoJPaq9OzyFPG27Sz3WPFk8qb28O6e9tzwFPIO9mr0zO9W8hryjPd68J7y3vC28DT1rvbC8KD0bvRQ7t7y5vSE9Kr0IPUa9mjx/PY49Ob2RPV69jT3z
++POW8wDyMvCU9C7z1uF+8HjyYvHY9YTxwOx+90buovBM9Lb0NvBu9BD22O3K9m7xDvQA8wTwxvR29Dz28PPo7nbxgvL49DbxOPBq9eD2RPW49Gz1Gvaa7
++bzyqPCi9vz1IO0i9Ez2UvIk9uDzAPL68TL2OvaA8wL0dPRY9Ij0uvfi7BL63PJk8nzyKvZs9fr1uPLU6qr1YPDm92bz6PEU8PT3ivDQ8azwxvOE9Rr3d
++PNG7o70kvR+9uL0jvKc7cz3aPFk8cT1bPIO8er0wvQA+fL1tPWi93Lx0PTa95jx6u0Q8sjzVPBW8IzslvDW947tfOrw9G7yFOyc9Jz2JPQA8FL0ePaE9
++tzndPHo8kD11vdW9Pbyiu6i8BDwuPZu8pTzKvNe8A7yVPR09OzwTPWu8X7xhPQm8sr1vvWA9sL2lPeK7c72vvDC9Ub06PFe71D22O3u8rrwWPYm8bT2R
++PIs7ND2kvN0807w+vXK9qbwmPay98b33vIa9ULcCPOe8szsaPZq9qr16PMk9FL0quyc9Ez3mvQM8ITy6uxO98zudPDK85j2Bvck9W7wWvQm9krwnPZE9
++OLycPMQ9fL3APOK8ST0IvA88ijvWu8M71bu8PXa9UrxqvAi8Lr2kO2U8krwsu1i9vjtyvbE94Tusu/Q7fT2ZPfq8bbqbuyk8nD3VvBq8aL1wvVw9Hr39
++vBi9s7wtvQC7db0PPQ494jyHuSw8TT0bvDi8FjwJPaW8jDuhujq9DDxgPeE8lD1QvXy8cbxbPfm867ySPL28Nj3fvEi9hz38vDA8dD0pvQQ8oT3RO248
++BD0MPQ68C727uoC7/bvxPA28tbzyvLS8nLySPSc8krwXPEK9Kr2XPUa9zrpfPSM8Fzw7PfY8tzxPPcq8tz2NPBE9j72ivBS9hLzHvCM9Jb1fPXO9hzx6
++O2Q91zzBPE68Ar2jPBY8kD03vZC9GDt1PQO8g70VPLo8j700vZ29qjxGPNQ9ljx9vTq7Yr0MPWk8AT3Hu5o8YryJPVe9rr0evSe9Gz2vvHA9OD0XvWi8
++7LxYO2E7c71EvK67p7xRPT893zyjvJy93zpLPBS9VDyOvWY7KbwhPCE8db2yvWE8LDyKPTK9kL2LvL28fT2+vXE9cr09PVa9Nj1AvbA73rwdvJ07Sb3p
++uzy79Lt6PVu9YrtsPYS8bb13vYg77rzyvP+8173KOwK9+bshPJS8HjxHPXk8Az2hvQY9xL0uPR48obuuPYK96ziAPUC8Hj0ivPq8Cb09PVE9kr0UPJI9
++Nzuru5U85jxHO4s9KjyUveW8XzysvZS8obzrOwa9ITwePZG8IzwAvRS8e7zsvNm8tjy7POU8mzqNuzs8Kr36vJU9Or29vCe9eDy5u4K92jxyPSG8+7l9
++PPa8+TzWvBk9hjz4Pa+9aT3OPKa8Rbx9PIw99TpQPYo77zxSvT69eD0LvYy9PjwLvdm7eTxVu9Y80D1SvVq9fb0oPQM9cb28PBe7UbxBvCM9UDwwPby8
++Fz2YvV29Yj33OvS7+zxuvXm9g7yDvTc9+ryvvJ09cT0cvSK9Dr2UvXw8Ij1kvRm9ErxxvZE9x70ZvZ+8uDwMPYY8cD1uPFC7zDy1uSG9FD3NO8g75rwf
++uwa9rT1SOw078j1ovS68MzxxPZI6tz1qvJA8WT2DPbg9NLy4uZG8Ej3dPDC99jzyPAO9CryCvI897zm1u+g8jTyXvJK9Mr3xPMw8VT1Yvcc7O70BvZ88
++M7zDu4q7TTyDvVo8Jz1Svay8BT2avHg8IL2WvXw7vDyUvK48TLxUvXC9g71fPYO9CL07PMw8ZrxXvaE9zrvtPAK9OjzRvB+9RD3MvFi8ujiqPJk9yryg
++O808mrxhPR08gT0RPRA9cTzhPH08hD13vQg9Ur0Uvag9Ob1NPFo9RT1mvaw9Wz06PA49ZT3mvBa8nzyUPAa9Lb2nPAI8Lr25PBo9Cz0nvAe9vzxTu128
++MT11PWM9Cj2/Oqk9Pr2KO549Ab2sPaW8zztIPbo7Hr1CvJI8A73Gu4G9k7savUC7ob31u7I9kL2fPaA9xTs8PFO9EbwOPWg74rztPDQ9M7yFvRa9TjqJ
++PBg9mj3tPOU7pL2CveY7n70jPGC9T7sjvSY8rr2Nuzu9Hj37PFo8Jb1qO2m9QL2TOlQ9jbsZvSY8nruvvCq9Ej2WOwU9jTvvOgM9zTytvIq9OL20uz48
++HLwKvJe9ijyCPWi9AD2ZPMc8Cby4vJM9Az13vZY9QL2vPUM9Kj1wu4491jxzvOk9Pz3BvLy8jTs4vTm9Cr18vE68Kb0+PSK9Kj1VPKm8hjuUPBc8RDyN
++PXW8PDwavdE8GL1jux08U7wcvYS82byJvKY9Oz3RPS09rr0PvWM9ib22vKu9RD0Fveg8MTulveA8K70MvDa9Pb12Pe28XT2bPZC9dD1IvTg95LxFPWo8
++MD3NPFg8N724PCK8Kz1DPY69bD05vcq8Rr0dPSm9mrw2PRk6lzsUPWa8RD3rvIu8mryLvZc9kT1wPQW9HD3tPMC8g7wou9w9mjwVPEQ8Sr00PZs8ILxS
++vf28kT1BPMy9c705vas9CLyivWU8BTxLvdA8pTwDvYY9F72Hvdu8PD0KvY083LzVPCQ9Mr23vek73TtUPFm8Ub1yPJY9uDzbPFu8v719vIC9XbxQO469
++xz1UvBy9Cz1JPX+8Mj3gOuq6ELy7vHK8/Tu7u9Q8ubwPPUA9Ar2Rve88D71KvAM91Dw3vTm9yjyhvM07lb09vb68lD21O+Q9Fr04vZM74LtMPb07Dj3c
++PEO8Uj1DPVq9urxrPRQ8P7oOvSq9wrx/u2a9KD0pvVe5VjzmPPw7Db2GPG88GT1RvbE8az0MvSi94DttPQs9jj16vKq8gLzwvDI8ALwmvWW9kb1zPbI8
++2LziO5q7JjwnvMi8IT1dvFM8mjwKvfk8AL1pvF08/ji7PK69Nb0QOw29wDwrvbO8uDzhu4S9Bz2YvTm9zzxvPNw6gryEu0E9jzvBuwW7AT0ovc464rtu
++PKC9rLy2PQQ8GjzTPDk9Yj1ovJe8qLwOPZa9kbzePOG9oTw6PRY8L7wwPIK8N73guzy917vyvCa9NDyUPK46nb1cvA89qb18vZI9ojytuwQ9k7wTuzM9
++VT0cu5W8QjyDPTC8ibw/PbA8MbwsPAc+Tr0XvUE8tTxpPeI8sLwVvRE9gjxTPek8czogPUm727xEvEK7nzydPJq9/TwmvT09PL1+PBe9W72Wu3K967wl
++vGQ8vT05Og89CLyqPOS8Mj2MvW28jj2jvKa9Zj1LvJg9/bwKO4q9dzzPO4E7ar1vvFc9DDyCvAM9xb0YO7E9hDwCPVW9ij2WveE8ND0sPaQ8FL1SvVK8
++WLsdvSg7BDxlvdm8NL3Yu7A9ILt3vIQ8AbpIvSM9/LtMPV+9aTwNuVo8M7z2O5u8ubvGvFy9hL2DvJi9Db1uvGq72DzSvc87irx5O2q8jLxgPZA7AjxN
++vXg89rubPA882Lz1u3k8kD38PcU8o704vUg9S7yUvIg9JTw7PHU9Zj1Cui69UzuNu4O7HT37vEu9XL0IvRY8WL2BvRu9YzwJvDy91ToZvQg90r2bOxG9
++HL0nvZW8tbxKPCu8ab0BPQu9tr1qvYY8bT0bPcs8KD39vE49TT1BvWc9nLy3O8Q7GLzXvf88aT2pOl+8d72APLS9JD0xPDw9RD0kPTE9Bb29vES9Gb1Q
++PXw8pLxNveo8MTzpvJ695TyXvCk9WjzjvIc9t7szPYk8erwzves8hr0KPRc9V7yZPOi8iDy2PN88/7znPSm9Qz2GPWa8Ubz7PJe7m7yxPXc8rb3evGw9
++Rr0dvYS9gD3yOha9kbx2POS8aD2WPZ492bx3veG7VDzevN+8UjyZvua8ib0evXU92rwJvUo8LLyXvau9hTx8PM89xjzMvOo8Jz2evVc9tTzAvHO8Mj1t
++vEi9dzoZvRo9j73BvLi9sjxgvVS9pLsgvYK8Ir0RPbG8xTwLPSi8Vz2dvR68i71OvQs77jy4PMQ8Mr3Iu3+9lzzzOci89TsNvD89vLwRvQC+Bzx9vU09
++nrxAvcI6jjxfPTE9PD0NPL09sjyGPfe8abtQPca8BzygPJQ8pjyPPSa8tT1RvGi83Tymu8s8Xbx+uzU9y7zfPQm7f7xSvaU8QTyzvM85tbwJPUw87L08
++Pfm7MDs6vU497TxSPRC7TTwuvJc8FDsovWu9QjyCPOa6/zydvC29VT28vKk7Lrx7vaI71TxSPRY9JT04vUO83rx9Pfg8yTtkvQY9i72RvVO8Zz2vPM+7
++rjt9veO8lj0FvCY9kTzFPFE9k72PPRo9xrxgPU27dDvcvDc95LvNvDq9qT01vQw9Hr3pPPy7QT2lu5K8sjtuPau7Bb0xvWC9bjyOPYW9A72YPRY9JDsb
++vPM8Ej15PZs8bzyHvTs6o7xyvAI9Oj0hvLI8rLzzPD89jjyJvBe9vzwevHu8xrxeOrK8sT2CPFE7bjvhPZA9tjyPu5M8ED0GPQg+Ib37vBA8x7y+vam9
++4jyavS08Gr0svUY9E72qPN48NT0ZtzG94LyJvZk8Ijz+vbm9hrzsPMC8trzquTY8KT0OvCW8Kb3QOzS8iLxOPac8tjuQPSw96LwTPRY9FTreO868dLux
++PGC8tby6PS29O73dvKi8qz2puwo9dD2vPQ09srwdvX28kT0bPa8857tnvUe9RLxsPfK8Yz1QPK279ruvvAk9arznPA29SD3iPGk7pTwOPaO8tD08vcS6
++mT26vFQ9rbvGPAS+Uj1bO5O94zyDvQY62LyOvTq8Nb1EvIw9ZL3CO/47w7s4PTq97TyoO6K7d72XPVK9eDwlvfa8JD3ZOwI8BT3YPG677Dw0vZy9wLsk
++vQi9BLyAPT89GbyYPci9Jr0YPBG9hb0dvOo8FbwWPTs9qbyUPey7lb28PIc8ijzaPF47sT1PvHW8Jb21utS9Cb3NPYA8yLohvR07qj1VPWQ91DuDPOw8
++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
++sbxzPRy2bztTPJS7zrwTvnS7OT3xvJe9kD2zOx87Ez3DPK69hjvIvXy9ursSOyi9hz2IvFo8jT1Ruxw8GTsRvAE9zDv+O5u6+TkwvL88xDw/Pe+6PLwH
++PI49HD2yPAm6HTvlu7c8lLsFvfy6mDqyu4wztDq5Oxk837zMugA6IztpvFW9VD3JOwUzNruUPTO8xL2HvRm9x7t7PVq8nr01O0m7k7kNvaq9j7vkujw6
++Cj21u7i8eDuLt5m9Vj3cOYk8Vjy6Ppi8P7wuPNK9Yjr8PMY7kjxtvOA8Wrw3POy8Dr2zu968Ij2CPNS8uTyaPI+8NT5DPI23Ur2CO406VbxTvN28STz/
++M+Y64rzoO7E8E77WvAy8hLqkvNs9J7wTO4g8tTyjvJU82bxGvE28WzgZvEA7JLyIOjQ8NTktPDI8F7u2O6Y5gzpYu3Q6HLpNO446JDz7OeE7BjydPGc8
++ADyaOg+6ZLsHvOm7bjwHu186a7oWtV85+zljOr270DgBO8g6qrx1vBs8szkoNlc6kzwhOaq8Try6uw47oDy+Oh+8F7opum04V7zWvEW8Vjv4O5A88ztj
++vHo8LjYNvHI8wjkuNy661z0pujy6cDxYvde7CzwXO6s7hLs4O9E5/jsTOlQ7OLq1vEI8jzzzu4k8BDxkO5w9wzrGOVY7vzkTONW87LpQuyK6RLX4Oik7
++T7qkOgm9lbs3O4U7G7zKPPi7iTlXO4Y7przdPFy8ebunvMS5+7utO6e6zzsoPBm6pjynPLA7PzwMu+c7M7xPOKe7jbvCumA8QLptOxm7STsrPFQ82Dqb
++O6m7w7wLOt88Q7xMOw47djOauiq7Rju0vLA6KzvTu4i8cLxVPBw54bPwON88DryMvIe8NDwgPEg8yzu/O4S7TTpuOgO87LwXOxA8KzxoO0E8RrwSuh43
++t7xpPKU72Tu2uvg9Fzy+OpQ8Ur21u2+7gzsGPEu8CTv9OtA8UDvNPBC6NrxjPAQ9AzxsPFM8GjytPc87MjtIvMo6GbzFvIO87LuNvF4zATtOPGk7u7s6
++vcE7ITxpO0o7BDtGvJi5f7uJOwm9MbuHPJa8B70Luzy81zwzvAe887v6OyW8BrsvPLS89rmQu0q8vju3u4u8DjsuvY87dzy7vJI5grxau+y6n7pKPHe8
++fryzvKi7qTvLOyW1Qrp7uaC7TTxtOv26lrvKPKo8x7nPu2Y2NzufvKs797z+PL47lDzeu9+727uOuxk73DlPPHQ7Az2/uy88BL0pvFG8Uzw3uDu8TblV
++O7Q6Crwpvky8PboDPAE9XzyROyW7gLwZu5882jyTPEs7mDwGO708tbwGPFs8MjyFvCi8n7wPPL26OT2bOkK74LsNuyI8YrtYtDW79rvGO3Q8ozxcvHK7
++Oz0EPcy7BDuYOma7hrtBvfw2RLebttO24jSrtqA2uLbENUU1iTN+Nc82wbVkNpu1+7QwtWC017WjNsc16jayNHA2XTbuNu82HjaDNU61NLaMtoy21za+
++tRO1+zOEsQc1HbV7Mym2hzSTNAW2Bbe0tp42GLR1r+Ez/LSdtE22+baItuc18jbutMi14rRStPoxw7Yat/u2NjZmNgI3yjb8ttw2trLHtn02hbURNYy1
++3TZPNYEy5zaCt6O2mDYmNoU2DLbtNf01bzY8Nc01XLUWt1g2Ajezth03KjaYNZ834LUZtAY3yTIztRu3jbWUtbu1TbHaNaE1dbSKNRe3P7ZENjE1UbYh
++N9q2e7NHNU41jrZqPYy94rwIvMk787wUvLS8Vjv+PDW8SzzuPIG8BT0Vu9e8Uru+uvI6CD2IO4s96ro6vPY8Tz0gPek7+jv5u/67Bb3Ju4M9GbvOurm6
++D7WrO5I6Yzu8O6y6qTuOO3e9CL0jvFu7FDZpu8E6cLvTOyy907yqvEs9ajxUui47PjobOmy9jL3qvUo8zLtiPR09G7z+PMI4V7x6PBK8lTv9u+k+/jsh
++Og49QL4mvQk8ObwdPRe6nbyevKq8yzvUvOS4Br7YPBE7er2bPeU8BD1LPom8fLqvPLq6QDwXvUE6ejuau+O11zvkOqW7krujvXq7uTwFvZ+9nj2Nu366
++2DszPC89Xr1OPTs9Kj1xuyo9ibwJPag7x7xdO2i75LyoO0O8QDv/PIQ8kbt0O4y8y7vdvCu7W7v2u1G9srzDu7q7DDyUu0Y9qzwqvQI8X7uXu501kLty
++uoI6ory0OVe76DkTPUs8ODwePL22TjqUPL66xzxJPKk8EzsuveW7/TvHOlG7ibozPY09qT3pu6a7v7zlvLo8Nb1NuMk8Z7y8O7i7gzyWvpU7djktvR4+
++3jxovGE8yLxQO1252LsNOxS8/Dv9ut49iLsuvEY9sb1IvLK8O74bPBs7ir3LOQ68Mz08Oly8+TsANoW7ojtsui28fz2VPJu8Srw4PZG9DjtWuWO73rvR
++OyA7lru1u9a7ZjlrvAc7Ibyauco767rTuzk7YLuWO806irsXu4s55TjxO4s64zp7OVu7XztWPGa6LDkJOzW7lDlGvBi8xztNOe85b7t7tXg6Lroyun+6
++DrsfuR86z7uaO627BLt0NAM7VLzuuRS8VbqKu007tDu/upS7ATpPOUu6kLuzuqy7YTnfOeC7AzxIvAQ8v7dqu7w6azuvO4S6QT3IOm06EDzXvIO7A7pi
++Oik7pzqUu3m7JjusO9C6nDqYvLw6LTsMvII8xTrHOwE9y7rDOpc86Lq0OgI6LbsROyG6NTVWOp+7c7umOg28o7uUO/I7XbsMPHg7yTlHOqo5CLwhu5Y7
++tDvWO2W5azwHuyE8mTnKu+s60js4u2A7lrvNuoo7GDuNueG48buMuuG6eLlbO1+7VbxeOki5Cbs1O5K5RjwYPMi7VbntuW87ejV5ui06Mzp8Og47Fjkf
++us47m7utOwQ7bbQDu1U87zkUPF46ijtLu7S7wDqUOwG6TrlLOpE7tTqsO3S517ngOwS8STwEvL83azvDumq7r7uFOkC9x7ptuhC81zyDOwk6Y7oou6a6
++lDt4OyW7rLvNOpy6mDzEui67DDyCvMe6x7sBvck6w7qXvOg6s7oBui07EbsgOjS1V7qfO3M7proNPKI7k7vyu1w7Dbx3u8m5S7qwuQg81TZat1y2uLb2
++MpC2kTYXtno1sjaXNKA1sjYBtmE2UbXStHq1nTTQtSo25TQVN3izFzanNq02iDYgNm01C7UKtg22cLa9Nju0ozQBtU0xZTUUtXM1IbYCNMEzC7Wltr22
++dzaTtcOxxjTPtC21orbotla2kzXLNlC1TbYRtRYzMzRjthG3BbcBNoY2vjaxNrK22jajMtO2lza5tTs2wLQBN6i197OGNnG3PLaHNu01iTbdtaE1lTXH
++Nnu1UjahtBi34jbTNom2wTZpNX41lTfota0wuzboM0c07ra8tRW2krUhsRs2izUGM0I1DLfltZA1+zU3tjk3o7YFtBE2zDWHtpA1rLVQtZS0srIRtbM0
++prXqM300hDImNVw1iLNtNS60kjPTM/uzlLQLNYMxOzWIMoo1/jSUNaw1MjVHNA603LRGtQ61hDXStB4zurM2MG00tbMNs/60mLPzNA20p7V5tdM0urOL
++L1ozwLIHtGq0uLWNtWA0xzVWtDu1ArEqM1wztLTOtWi1ejW3NNw1xTRZtcY0rzE7tWs1HrRBNBG0tbToM30ySDUMtj61DzUMNSw197OYNOg0ujUeNNo0
++JbR1tRY1XDWCtc01tDQZNCU2EDM2s701ODMHs721grN8tCq1FLCnNAyzl7POs961AbV/NHk0G7WTNQa1pTJ8tNgzWbQJN5a3erb5tr8z6ba0Nma2IjaW
++NrG07DXGNi62tzZEtbW1v7X7NAq2lTapNTk3rrQMNts21jaMNo02BzVttB22M7aMtvM24LSxMza1YDE6NZO1nzU1tgY0grUJtgu30La1NpC1jbGPNFaz
++kLXjtiG3mbZ6NfY2Y7UKtqG1jDTzM562K7cltxQ2ozb/Nt82DLcqN9OxEbepNsC1TDb9tCk3mbNls902vLeKtqM28jWBNhm2BTa6NeY2q7RbNj+1Trf/
++NhQ3v7YoN+012zXDNyu2PrMBN/C0xzMvt9G1LrYttpmxKTbdNUq0iDUvt+21AjZBNmW2eDfttq20xTU3Nre2jjwsvF+8q7zkuu+7SzwkvFC6xTotO187
++BTyJO9S7DLv6uxy8gDvru6+7UDoPvHU76zs6vC88ojsLukA7jrsYPHa8ybsTO8C7LjtEO6i0mToLOwY7JDytO447WjhgOqU6jbmZu9c2ublHu4S6jLzz
++OwG7ojtCPEg6tzrKu287+zq0u7O8hbxau8Q7vTv/un26jjzzuCW8Dztau5q6B7wGPWC7Krk3PKe8rruwO/+707q7uvs7cjycO6A6rDuguom8mbsXO667
++tjx9uwW7Hj0dO3a7wzwEPMw6YbwPO/87wruJNno6x7r7O1U8JLwxvDE7MTyXu6M8qLuPOhM7hTpivI68LTxhPKs85DruO0u8JDxOOsK6LbtauwW8ibvT
++Ow07+jscPIG76zuvO1C6Dzx1u+u7OjwuvKO7CjpAu447GLx2PMk7FbvAOy67RLuiNJm6CrsHuyS8rbuOu1u4XLqiuoc5mjvXtro5STuDOo089LsBO6K7
++Q7xKurG6yjtvu/u6szuzPIU8WjvDu727/jqEOo688zglPBK7WjueOgc8Br1gOy05N7ynPK47srv/O886uzr6u3K8nLuhuqy7oDqJPJo7FLuuO7a8ejsE
++Ox69Hrt2O8O8BLzMumE8Drv/u8M7ibZ8usc6+rtVvCU8MTwyuzG8lzukvKg7j7oTu4G6YjwKNnu2NbZSNAY0cLUXNr214zTONaU0yTUINiq1HjYltSW1
++5TSitC+1rjRZMwo28bO4NYo1XzWNNbA157OstNa0jrS9taY1hbTOs8805jHPNIezpTSftfkzJjRKNKe1xbWxNOi0XLFgtNQz5DRXtem1tbWzNNk1VjQD
++tUg0nDRvNGk1ZrbytUs18TXnNWo1hbW5NWGycraDNYe0ojUstGU1zTOiNIM0graBs4c1PzUbNpkx67SNNeo1VDTJNWuzLLa0NTE2CraTNc414DRNNiq0
++o7M8NgE1QbNOth21kLRUtVQvkzUJtCs1OzUctoyz5LQhNAC2TTY+sy607zSdNb+08jdIuJC3obdtNby3PjeKt4022DY0te42qTfctn83H7ZetiS22zWk
++tnQ3hTbsN5Y0hDd7NwA44zdMN0A20rUJt1i3m7fnNxe2J7VGtnkxpTXNNJM0DbcwtSs2v7UKuKq3ejd8NX4xnbOLNlq2h7ect463LTfbN6E13bYDti8z
++A7Witxm49bdFN3k3AzijNxG4BzixM7G3GTc/tTA2vrZyOBo1yTPBN5m4ZLd/N542nTfUtos2iTW9N+e0LjfktS24nzfxN8O3IDj+NgA3yzjvtjQ1Fjg9
++tQI1JLg/tqm2k7Yrssk2hDY2tqE0MLiPtkM3FjfLtjE4lrcutL82rTabt5Q2+LYEtom2VjNGtlg2Z7adNYc1XbRdNZA2hLUbNji1wrTVtNOzNLUxNqA1
++lDaUNCc2DzZlNpY2tDUvNbm0z7VYtl22nDaBtXS0QrOEMAg1lLSxtNa12TPPNJC1k7Z6tjI2MrXvsM8yFLWHsw22lLYutq41njaTMka1zLSMs3AybrbB
++tqq2qDUeNqY2gTbAtpU2UrJytho2w7TcNJu1hDa3NDgzdTY3t2q2bDarNS42bLUDNZY1RzZJNQs2ybTJthw2pjZqtsE2gTUNNUo3brW3MrU2vDGjtMa2
++drVKtS+1MLGCNVM1hbRHNce2tbXsNfs0BbbYNoG2v7NINcw0ebalNie3KbactoA0gbYxNkO2YjURNgEzXzWBNqq1JDbctCa1HLWyNIO1NDZgNcw2IbQy
++NjU2rzaQNhM2PjWWtPy1Q7Zhtqw2FbUotJ60kzEoNXazqjO1tWY0vDSGtaS2m7ZpNiC1KrCyNBK0j7RLtrK2LrZ4Nac2FLULtTG19LP6M4a2/bbQtq81
++IzaxNoo207baNouyqbYmNom1KjWptc42IzP0tIY2W7detm42kzVwNt+1PjWVNXs2ljMQNsa0BLc6NpI2erbdNo41yjVwN4u1tDPmNni0K7TwtuWyn7UP
++tkmxwzVsNfK0jDTjtgC2EzazNT+2GDeltqMyyDWdNYy2ILiIOLU36jedtfQ3kLe/N9G2ILdmNRO37LcUN6i3aTaQNmQ2+bXbNqe3yLYiuN60r7emtyS4
++FriDt462EjZCN5830jccuH02hzVeNhmyH7Zgsw2zPje3NF22ajYwOPA3sLesNLWwnrRltnA2sjftN7k3UbcWuDC1AzdINh80vzThN1E4Kjhwt6S3Lrjl
++t0M4NLhos/k3aLcMNnW2BzeNuH+1rjQAuMs4qze6t+220bcVN7S2W7b0t9W0dLckNmY4ybcfuAA4U7ghtyK3AbkXN0+1Sbh5NdOyWzh+Nuo28DaEMg23
++vbZkNq21ZDj6NoO3NLc2N3K43zd7NAW34bbdNw==
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index a3fa31ba..2a1c1c1d 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -11,6 +11,7 @@ pub const replay = @import("kernels_replay.zig");
+ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ pub const plain_blas = @import("plain_blas.zig");
++pub const pack12 = @import("pack12.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -154,6 +155,11 @@ pub const Kernels = struct {
+         return k;
+     }
+ 
++    /// TF_DSV41_PACK12's kernels (router_gemv's and mhc_cuda's modules).
++    pub fn pack12Functions(k: *const Kernels) !pack12.Functions {
++        return .resolve(k.mods[11], k.mods[9]);
++    }
++
+     /// TF_DSV41_PF_MOE_FP8=1: load optional x3gm_fp8 fatbin (sm_89+ / sm_121 FP8 QMMA.16832 routed MoE prefill).
+     pub fn loadX3gmFp8(k: *Kernels, d: *const cuda.Driver, optin: u32) !void {
+         if (!try exl3.gmFp8()) return;
+@@ -276,6 +282,7 @@ test {
+     _ = kv_glue;
+     _ = release;
+     _ = @import("release_split.zig");
++    _ = pack12;
+     std.testing.refAllDecls(@import("kernels_replay_release.zig"));
+     _ = @import("kernels_shapes.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..9bd4bac6 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,8 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    /// TF_DSV41_PACK12's twins, once pack12_load.zig has made them
++    pack12: ?*const @import("pack12.zig").Set = null,
+     attn: [8]cuda.Function,
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+@@ -98,6 +100,7 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.pack12 = null;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+         inline for (f.attn, 0..) |fun, i| {
+             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+@@ -631,10 +634,11 @@ pub const Ops = struct {
+         const i = try mhc.instance(a, mode, fn32);
+         var b = a;
+         if (b.spin < 0) b.@"defer" = 0; // as the binding: defer only with the tail
++        const f = (if (o.f.pack12) |p| p.boundary(&b, i) else null) orelse o.f.mhc[@intFromBool(b.spin >= 0)][i];
+         var args: cuda.Args = .{};
+         args.add(b);
+         const dyn_smem: u32 = if (mode == 3 and b.spin >= 0) 0 else @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB);
+-        try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, dyn_smem, null, &args);
++        try o.go(f, .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, dyn_smem, null, &args);
+     }
+ 
+     /// dsv41_mhc_coef_cuda (R1): the next site's coefficients of a deferred boundary, a CTA a row.
+@@ -682,7 +686,10 @@ pub const Ops = struct {
+             }
+         }
+         var args: cuda.Args = .{};
+-        args.add(a);
++        var routed = a;
++        const twin = if (ew != 0) null else if (o.f.pack12) |p| p.router(&routed, rt) else null;
++        args.add(routed);
++        if (twin) |t| return o.go(t.f, .{ (E + t.warps - 1) / t.warps, (R + rt - 1) / rt, 1 }, t.warps * 32, 0, null, &args);
+         if (ew == 0) {
+             for (rg.narrow_extra, 0..) |p, ei| {
+                 if (p[0] == rt and p[1] == nw) {
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e15fd72c..6d58ff08 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -161,6 +161,7 @@ pub const mhc = struct {
+         ts: i64 = 0,
+         nw: u64 = 0,
+         nwbf16: c_int = 0,
++        lines: c_int = 0, // formerly padding: a packed fn's lines at a tile's head (pack12.zig)
+         out: u64 = 0,
+         opre: u64 = 0,
+         opost: u64 = 0,
+@@ -176,7 +177,7 @@ pub const mhc = struct {
+     };
+ 
+     comptime {
+-        std.debug.assert(@offsetOf(Args, "post") == 48 and @offsetOf(Args, "nwbf16") == 136 and @offsetOf(Args, "R") == 184 and @offsetOf(Args, "spin") == 208 and @sizeOf(Args) == 224);
++        std.debug.assert(@offsetOf(Args, "post") == 48 and @offsetOf(Args, "nwbf16") == 136 and @offsetOf(Args, "lines") == 140 and @offsetOf(Args, "out") == 144 and @offsetOf(Args, "R") == 184 and @offsetOf(Args, "spin") == 208 and @sizeOf(Args) == 224);
+     }
+ 
+     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index 2b9a2760..744aa9ee 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -54,7 +54,12 @@ pub fn settings(o: block.Options) !Settings {
+ pub const Span = struct { addr: u64, bytes: u64 };
+ 
+ /// Where a source lives: its first byte and the end of the allocation that holds it (the span may not pass it).
+-pub const Located = struct { addr: u64, end: u64 };
++pub const Located = struct {
++    addr: u64,
++    end: u64,
++    /// what a packed source takes less than the emitter counts: spent all the same, so the spans behind it stay
++    spare: u64 = 0,
++};
+ 
+ /// l2pf.take over located sources: each whole, the last one's head, `budget` bytes in all; unresolved sources skipped.
+ pub fn take(out: *std.ArrayList(Span), a: std.mem.Allocator, srcs: []const block.Emitter.L2Src, at: []const ?Located, budget: u64) !void {
+@@ -69,7 +74,7 @@ pub fn take(out: *std.ArrayList(Span), a: std.mem.Allocator, srcs: []const block
+         const n = @min(left, end - start) / 16 * 16;
+         if (n == 0) continue;
+         try out.append(a, .{ .addr = start, .bytes = n });
+-        left -= n;
++        left -= @min(left, n + l.spare);
+     }
+ }
+ 
+@@ -243,6 +248,7 @@ fn locate(r: *const run.Runner, weights: *const load.Weights, x: block.Emitter.L
+     switch (x.kind) {
+         .weight => {
+             const t = weights.get(x.name) orelse return null;
++            if (r.kernels.ops.pack12) |p| if (p.twins.get(t.ptr)) |w| return .{ .addr = w.at, .end = w.at + w.bytes, .spare = t.len -| w.bytes };
+             return .{ .addr = t.ptr, .end = t.ptr + t.len };
+         },
+         .words => {
+@@ -301,6 +307,14 @@ test "l2pf.take: l2pf.py's spans (aligned starts, whole sources, the last one's
+     try std.testing.expectEqual(Span{ .addr = 0x1000, .bytes = 64 }, out.items[0]);
+     try std.testing.expectEqual(Span{ .addr = 0x2010, .bytes = 80 }, out.items[1]);
+     try std.testing.expectEqual(Span{ .addr = 0x4000, .bytes = 112 }, out.items[2]);
++    // "a" packed into 48 bytes elsewhere (TF_DSV41_PACK12): the spans behind it stay, as many as before
++    var twin = at;
++    twin[0] = .{ .addr = 0xc000, .end = 0xc030, .spare = 16 };
++    var packed_: std.ArrayList(Span) = .empty;
++    defer packed_.deinit(a);
++    try take(&packed_, a, &srcs, &twin, 256);
++    try std.testing.expectEqual(Span{ .addr = 0xc000, .bytes = 48 }, packed_.items[0]);
++    try std.testing.expectEqualSlices(Span, out.items[1..], packed_.items[1..]);
+     // with every source located and aligned, the spans are the emitter's rows
+     const all = [_]?Located{ .{ .addr = 0x1000, .end = 0x1040 }, .{ .addr = 0x1100, .end = 0x1120 }, .{ .addr = 0x2000, .end = 0x3000 }, .{ .addr = 0x4000, .end = 0x9000 }, .{ .addr = 0xa000, .end = 0xb000 } };
+     out.clearRetainingCapacity();
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index d4c345e6..0a68a23b 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 70), checked);
++    try t.expectEqual(@as(usize, 86), checked);
+ }
+diff --git a/zig/src/families/deepseek_v41/pack12.zig b/zig/src/families/deepseek_v41/pack12.zig
+new file mode 100644
+index 00000000..98bb8818
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pack12.zig
+@@ -0,0 +1,267 @@
++//! TF_DSV41_PACK12: router gates and mHC mixers held a second time in 12 bits, exact, for decode windows to read.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const shapes = @import("kernels_shapes.zig");
++const rg = shapes.rg;
++const mhc = shapes.mhc;
++
++pub const name: [:0]const u8 = "TF_DSV41_PACK12";
++
++/// The switch's two bits: 1 the gates, 2 the mixers.
++pub const Parts = packed struct(u2) { gates: bool = false, mixers: bool = false };
++
++/// Eight codes (sign at bit 15, four exponent bits at 10..7, mantissa at 6..0) as pack12.cuh's three words.
++fn words(c: *const [8]u16) [3]u32 {
++    var w: [3]u32 = undefined;
++    for (&w, 0..) |*x, i| x.* = c[2 * i] | @as(u32, c[2 * i + 1]) << 16;
++    const last = c[6] | @as(u32, c[7]) << 16;
++    w[0] |= (last & 0x000f000f) << 11;
++    w[1] |= (last >> 4 & 0x000f000f) << 11;
++    w[2] |= ((last >> 8 & 0x00070007) | (last >> 12 & 0x00080008)) << 11;
++    return w;
++}
++
++fn put(out: []u8, at: usize, w: []const u32) void {
++    @memcpy(out[at..][0 .. 4 * w.len], std.mem.sliceAsBytes(w));
++}
++
++/// A router gate [E, 5120] for router_pack12.cuh: a power of two for each lane of a row, 160 values.
++pub const gate = struct {
++    const lanes = 32;
++    pub const groups = 5; // a row's groups of 4 x 8 values a lane, 1,024 columns
++    const head = 64;
++    const codes = groups * 3 * 512;
++    pub const kept_bytes = 2048;
++    /// With more than one group in this many kept in BF16 a twin saves too little: the gate stays as it is.
++    const kept_share = 20;
++
++    pub const Packed = struct { bytes: []align(16) u8, kept: usize };
++
++    /// Bytes a twin of `E` rows takes at most.
++    pub fn most(E: usize) usize {
++        return E * (head + codes) + E * groups / kept_share * kept_bytes;
++    }
++
++    /// Null: too many groups hold a value no code gives.
++    pub fn pack(a: std.mem.Allocator, w: []const u16) !?Packed {
++        const E = w.len / rg.D;
++        if (E == 0 or w.len % rg.D != 0) return error.Shape;
++        var out: std.array_list.Aligned(u8, .@"16") = .empty;
++        errdefer out.deinit(a);
++        try out.appendNTimes(a, 0, E * (head + codes));
++        var kept: u32 = 0;
++        for (0..E) |e| {
++            const row = w[e * rg.D ..][0..rg.D];
++            var wide: u32 = 0;
++            for (0..lanes) |l| {
++                const t = top(row, l);
++                out.items[e * head + l] = @intCast(t + 112);
++                const inverse = std.math.scalbn(@as(f64, 1), 15 - t);
++                for (0..groups) |g| {
++                    var q: [12]u32 = undefined;
++                    for (0..4) |v| {
++                        var c: [8]u16 = undefined;
++                        for (row[((g * 4 + v) * lanes + l) * 8 ..][0..8], &c) |x, *y| {
++                            const fits = code(x, inverse);
++                            if (fits == null) wide |= @as(u32, 1) << @intCast(g);
++                            y.* = fits orelse 0;
++                        }
++                        q[3 * v ..][0..3].* = words(&c);
++                    }
++                    for (0..3) |i| put(out.items, E * head + e * codes + (3 * g + i) * 512 + l * 16, q[4 * i ..][0..4]);
++                }
++            }
++            put(out.items, e * head + 32, &.{ wide, kept });
++            for (0..groups) |g| if (wide >> @intCast(g) & 1 != 0) {
++                try out.appendSlice(a, std.mem.sliceAsBytes(row[g * 1024 ..][0..1024]));
++                kept += 1;
++            };
++        }
++        if (kept > E * groups / kept_share) {
++            out.deinit(a);
++            return null;
++        }
++        return .{ .bytes = try out.toOwnedSlice(a), .kept = kept };
++    }
++
++    /// The largest exponent among a lane's values that its scale, a normal fp32, can stand for.
++    fn top(row: *const [rg.D]u16, l: usize) i32 {
++        var t: u16 = 0;
++        for (0..groups * 4) |j| for (row[(j * lanes + l) * 8 ..][0..8]) |x| {
++            const e = x >> 7 & 0xff;
++            if (e <= 142) t = @max(t, e);
++        };
++        return t;
++    }
++
++    /// The code that times the lane's power of two is `x`: the upper half of an fp32 below 2^-111; null: there is none.
++    fn code(x: u16, inverse: f64) ?u16 {
++        const v = @as(f64, @as(f32, @bitCast(@as(u32, x) << 16))) * inverse;
++        const c: u32 = @bitCast(@as(f32, @floatCast(v)));
++        if (c & 0x7800ffff != 0 or @as(f64, @as(f32, @bitCast(c))) != v) return null;
++        return @intCast(c >> 16);
++    }
++};
++
++/// A site's mixer [24, 4 x 5120] for mhc_pack12.cuh: a tile a CTA, sixteen binades for each kind's 128 columns.
++pub const mixer = struct {
++    pub const kinds = 24;
++    pub const columns = 4 * rg.D;
++    const tiles = 4 * mhc.NB;
++    const body = 36 * mhc.NT;
++    pub const lines_max = 4;
++
++    pub const Packed = struct { bytes: []align(16) u8, lines: u8, odd: usize };
++
++    fn tileBytes(lines: usize) usize {
++        return 128 * lines + body;
++    }
++
++    /// Bytes a twin takes with `lines` lines of 128 bytes at each tile's head.
++    pub fn bytes(lines: usize) usize {
++        return tiles * tileBytes(lines);
++    }
++
++    const Window = struct { low: u8, in: usize };
++
++    /// The sixteen binades that hold the most of the values.
++    fn window(v: *const [128]u16) Window {
++        var n: [256]usize = @splat(0);
++        for (v) |x| n[x >> 7 & 0xff] += 1;
++        var in: usize = 0;
++        for (n[0..16]) |c| in += c;
++        var best: Window = .{ .low = 0, .in = in };
++        for (1..241) |b| {
++            in = in + n[b + 15] - n[b - 1];
++            if (in > best.in) best = .{ .low = @intCast(b), .in = in };
++        }
++        return best;
++    }
++
++    /// Null: a tile has more values outside its windows than four lines hold.
++    pub fn pack(a: std.mem.Allocator, w: []const u16) !?Packed {
++        if (w.len != kinds * columns) return error.Shape;
++        var low: [tiles][kinds]u8 = undefined;
++        var worst: usize = 0;
++        var odd: usize = 0;
++        for (&low, 0..) |*tile, i| {
++            var out: usize = 0;
++            for (tile, 0..) |*b, m| {
++                const best = window(w[m * columns + i * 128 ..][0..128]);
++                b.* = best.low;
++                out += 128 - best.in;
++            }
++            worst = @max(worst, out);
++            odd += out;
++        }
++        const lines: usize = @max(1, std.math.divCeil(usize, worst + 8, 32) catch unreachable);
++        if (lines > lines_max) return null;
++        const out = try a.alignedAlloc(u8, .@"16", bytes(lines));
++        for (&low, 0..) |*tile, i| {
++            const at = out[i * tileBytes(lines) ..][0..tileBytes(lines)];
++            var head: [32 * lines_max]u32 = @splat(0xffff);
++            for (0..8) |s| head[s] = tile[s] | @as(u32, tile[s + 8]) << 8 | @as(u32, tile[s + 16]) << 16;
++            var n: usize = 8;
++            for (0..mhc.NT) |t| {
++                var q: [9]u32 = undefined;
++                for (0..3) |v| {
++                    const m = (t >> 4) + 8 * v;
++                    const col = (t & 15) * 8;
++                    var c: [8]u16 = undefined;
++                    for (w[m * columns + i * 128 + col ..][0..8], &c, col..) |x, *y, k| {
++                        const e = (x >> 7 & 0xff) -% tile[m];
++                        y.* = if (e < 16) (x & 0x807f) | e << 7 else 0;
++                        if (e < 16) continue;
++                        head[n] = @as(u32, x) << 16 | @as(u32, @intCast(128 * m + k));
++                        n += 1;
++                    }
++                    q[3 * v ..][0..3].* = words(&c);
++                }
++                put(at, 128 * lines + t * 16, q[0..4]);
++                put(at, 128 * lines + (mhc.NT + t) * 16, q[4..8]);
++                put(at, 128 * lines + 2 * mhc.NT * 16 + t * 4, q[8..9]);
++            }
++            put(at, 0, head[0 .. 32 * lines]);
++        }
++        return .{ .bytes = out, .lines = @intCast(lines), .odd = odd };
++    }
++};
++
++/// packed_kernel's instances (rows a tile, warps), one for every row tile of the narrow kernel.
++pub const row_tiles = [_][2]u32{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 4 }, .{ 4, 8 }, .{ 5, 8 }, .{ 6, 8 }, .{ 8, 8 }, .{ 9, 2 }, .{ 10, 2 }, .{ 12, 2 }, .{ 16, 2 } };
++
++pub const Functions = struct {
++    gate: [row_tiles.len]cuda.Function,
++    /// a boundary, a site from stream 0, a site with a carried pre-mix: mhc.instances 0, 2 and 4
++    mixer: [3]cuda.Function,
++    gate_check: cuda.Function,
++    mixer_check: cuda.Function,
++
++    /// `m_rg`: router_gemv's module, `m_mhc`: mhc_cuda's.
++    pub fn resolve(m_rg: cuda.Module, m_mhc: cuda.Module) !Functions {
++        var f: Functions = undefined;
++        inline for (row_tiles, 0..) |t, i| f.gate[i] = try m_rg.function(std.fmt.comptimePrint("_ZN8dsv41_rg13packed_kernelILi{d}ELi{d}EEEvNS_4ArgsE", .{ t[0], t[1] }));
++        inline for (.{ "1ELi6", "0ELi5", "0ELi6" }, 0..) |s, i| f.mixer[i] = try m_mhc.function("_ZN9dsv41_mhc15boundary_kernelILb" ++ s ++ "ELb1ELb0ELb0ELb1EEEvNS_4ArgsE");
++        f.gate_check = try m_rg.function("tf_dsv41_router_pack12_check");
++        f.mixer_check = try m_mhc.function("tf_dsv41_mhc_pack12_check");
++        return f;
++    }
++
++    /// Adds to `bad` how many values of `t`, read as the kernels above read them, are not those of the matrix at `w`.
++    pub fn check(f: *const Functions, s: cuda.Stream, w: u64, t: Twin, bad: u64) !void {
++        const is_gate = t.lines == 0;
++        var args: cuda.Args = .{};
++        args.add(w);
++        args.add(t.at);
++        args.add(bad);
++        args.add(@as(c_int, @intCast(if (is_gate) t.plain / (2 * rg.D) else t.lines)));
++        try cuda.launch.launch(if (is_gate) f.gate_check else f.mixer_check, .{
++            .grid = if (is_gate) .{ .x = @intCast(t.plain / (2 * rg.D)) } else .{ .x = mhc.NB, .y = 4 },
++            .block = .{ .x = if (is_gate) 32 else mhc.NT },
++        }, s, &args);
++    }
++};
++
++/// A matrix in 12 bits at `at`, for the one of `plain` bytes whose address the programs carry.
++pub const Twin = struct {
++    at: u64,
++    bytes: u64,
++    plain: u64,
++    /// a mixer's lines at each tile's head; 0: a gate
++    lines: u8 = 0,
++};
++
++/// kernels_ops.zig swaps a twin in at its launch: the programs, the options and the kept sessions' identity stay.
++pub const Set = struct {
++    f: Functions,
++    /// by the BF16 matrix's address
++    twins: std.AutoHashMapUnmanaged(u64, Twin) = .empty,
++    /// the names of the matrices that have a twin in one number, for the ranks to compare
++    digest: u64 = 0,
++
++    pub const Router = struct { f: cuda.Function, warps: u32 };
++
++    /// All of the narrow kernel's launches: every window the L2 prefetch runs for (up to 16 rows) reads its gate.
++    pub fn router(s: *const Set, a: *rg.Args, rt: u32) ?Router {
++        const t = s.twins.get(a.w) orelse return null;
++        for (row_tiles, s.f.gate) |tile, f| if (tile[0] == rt) {
++            a.w = t.at;
++            return .{ .f = f, .warps = tile[1] };
++        };
++        return null;
++    }
++
++    /// R1's boundaries that also project the next site's coefficients (`i`: mhc.instances).
++    pub fn boundary(s: *const Set, a: *mhc.Args, i: usize) ?cuda.Function {
++        if (a.spin < 0 or (i != 0 and i != 2 and i != 4)) return null;
++        const t = s.twins.get(a.@"fn") orelse return null;
++        a.@"fn" = t.at;
++        a.lines = t.lines;
++        return s.f.mixer[i / 2];
++    }
++};
++
++test {
++    _ = @import("pack12_test.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/pack12_load.zig b/zig/src/families/deepseek_v41/pack12_load.zig
+new file mode 100644
+index 00000000..3685945d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pack12_load.zig
+@@ -0,0 +1,122 @@
++//! TF_DSV41_PACK12 at the start: the twins (pack12.zig) packed on the host, uploaded and read back on the GPU.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const Weights = @import("cuda_weights.zig").Weights;
++const Runner = @import("run.zig").Runner;
++
++const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
++const p12 = dk.pack12;
++const log = std.log.scoped(.dsv41);
++
++fn isGate(name: []const u8) bool {
++    return std.mem.endsWith(u8, name, ".moe.gate");
++}
++
++/// Bytes the twins take at most: the pool is sized before they are made.
++pub fn resident(weights: *const Weights, layers: usize, parts: p12.Parts) u64 {
++    var n: u64 = if (parts.mixers) 2 * layers * p12.mixer.bytes(p12.mixer.lines_max) else 0;
++    var it = weights.map.iterator();
++    if (parts.gates) while (it.next()) |e| if (isGate(e.key_ptr.*)) {
++        n += p12.gate.most(e.value_ptr.shape[0]);
++    };
++    return n;
++}
++
++/// The packed matrices of one kind, on the host until all of them are.
++const Batch = struct {
++    a: std.mem.Allocator,
++    set: *p12.Set,
++    /// the BF16 matrix in work
++    buf: []u16 = &.{},
++    jobs: std.ArrayList(struct { w: u64, bytes: []const u8, plain: u64, lines: u8 }) = .empty,
++    len: u64 = 0,
++    plain: u64 = 0,
++    escaped: usize = 0,
++    /// matrices that stay in BF16, and one of them
++    left: usize = 0,
++    one: []const u8 = "",
++
++    /// `w`'s twin, or none: `kind` finds too many values that no code gives.
++    fn add(b: *Batch, kind: type, d: *const cuda.Driver, name: []const u8, w: u64, len: usize) !void {
++        if (b.buf.len < len / 2) b.buf = try b.a.alloc(u16, len / 2);
++        const values = b.buf[0 .. len / 2];
++        try cuda.memory.download(d, w, std.mem.sliceAsBytes(values));
++        const p = try kind.pack(b.a, values) orelse {
++            b.left += 1;
++            b.one = name;
++            return;
++        };
++        const lines = if (kind == p12.mixer) p.lines else 0;
++        try b.jobs.append(b.a, .{ .w = w, .bytes = p.bytes, .plain = len, .lines = lines });
++        b.len += std.mem.alignForward(u64, p.bytes.len, 256);
++        b.plain += len;
++        b.escaped += if (kind == p12.mixer) p.odd else p.kept;
++        b.set.digest +%= std.hash.Wyhash.hash(lines, name);
++    }
++
++    /// Uploads them; a value that does not come back bit for bit stops the start here.
++    fn upload(b: *Batch, d: *const cuda.Driver, weights: *Weights, set_a: std.mem.Allocator) !void {
++        if (b.left > 0) if (!quiet) log.warn("pack12: {d} matrices ({s}) stay in BF16: too many of their values fit no 12-bit code", .{ b.left, b.one });
++        if (b.jobs.items.len == 0) return;
++        try weights.bufs.ensureUnusedCapacity(weights.gpa, 1);
++        const buf = try cuda.DeviceBuffer.alloc(d, b.len);
++        weights.bufs.appendAssumeCapacity(buf);
++        weights.bytes += buf.len;
++        var bad = try cuda.DeviceBuffer.allocVia(d, 256, null);
++        defer bad.free();
++        try bad.fill8(0, null);
++        const s: cuda.Stream = .borrowed(d, null);
++        var at: u64 = 0;
++        for (b.jobs.items) |j| {
++            try buf.upload(at, j.bytes);
++            const twin: p12.Twin = .{ .at = buf.ptr + at, .bytes = j.bytes.len, .plain = j.plain, .lines = j.lines };
++            try b.set.twins.put(set_a, j.w, twin);
++            try b.set.f.check(s, j.w, twin, bad.ptr);
++            at += std.mem.alignForward(u64, j.bytes.len, 256);
++        }
++        try s.synchronize();
++        var lost: i32 = undefined;
++        try bad.download(0, std.mem.asBytes(&lost));
++        if (lost == 0) return;
++        if (!quiet) log.err("{s}: the GPU reads {d} values out of the 12-bit copies that are not the BF16 weights': not started", .{ p12.name, lost });
++        return error.Pack12NotExact;
++    }
++};
++
++/// `layers`: the backbone's. The set lives in `a`; launches use it from here on.
++pub fn install(a: std.mem.Allocator, d: *const cuda.Driver, k: *dk.Kernels, weights: *Weights, r: *const Runner, layers: []const u32, parts: p12.Parts, rank: u32) !void {
++    const set = try a.create(p12.Set);
++    set.* = .{ .f = try k.pack12Functions() };
++    const say = rank == 0 and !quiet;
++    if (parts.gates) {
++        var host = std.heap.ArenaAllocator.init(weights.gpa);
++        defer host.deinit();
++        var b: Batch = .{ .a = host.allocator(), .set = set };
++        var it = weights.map.iterator();
++        while (it.next()) |e| if (isGate(e.key_ptr.*)) {
++            const t = e.value_ptr;
++            if (t.kind != .bf16) return error.Pack12NeedsBf16;
++            try b.add(p12.gate, d, e.key_ptr.*, t.ptr, t.len);
++        };
++        try b.upload(d, weights, a);
++        if (say) log.info("pack12: {d} router gates also in 12 bits, {d:.1} MiB for {d:.1} of BF16, {d} groups of 1,024 values kept as they are; windows of up to 16 rows read them", .{ b.jobs.items.len, mib(b.len), mib(b.plain), b.escaped });
++    }
++    if (parts.mixers) {
++        var host = std.heap.ArenaAllocator.init(weights.gpa);
++        defer host.deinit();
++        var b: Batch = .{ .a = host.allocator(), .set = set };
++        for (layers) |L| for ([_][]const u8{ "hc_attn", "hc_ffn" }) |site| {
++            const role = try std.fmt.allocPrint(b.a, "s.L{d}.{s}.fn16", .{ L, site });
++            if (r.addressOf(role)) |w| try b.add(p12.mixer, d, role, w, 2 * p12.mixer.kinds * p12.mixer.columns);
++        };
++        try b.upload(d, weights, a);
++        if (say) log.info("pack12: {d} mHC mixers also in 12 bits, {d:.1} MiB for {d:.1} of BF16, {d} values beside the codes; more than 16 rows, and windows that project on the deferred stream (TF_DSV41_MHC_PROJ_MIN_ROWS), stay on BF16", .{ b.jobs.items.len, mib(b.len), mib(b.plain), b.escaped });
++    }
++    k.ops.pack12 = set;
++}
++
++fn mib(n: u64) f64 {
++    return @as(f64, @floatFromInt(n)) / (1 << 20);
++}
+diff --git a/zig/src/families/deepseek_v41/pack12_load_test.zig b/zig/src/families/deepseek_v41/pack12_load_test.zig
+new file mode 100644
+index 00000000..34069893
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pack12_load_test.zig
+@@ -0,0 +1,191 @@
++//! TF_DSV41_PACK12 at the start (pack12_load.zig) over a driver whose device memory is the host's.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const abi = cuda.abi;
++const load = @import("pack12_load.zig");
++const Weights = @import("cuda_weights.zig").Weights;
++const Runner = @import("run.zig").Runner;
++const p12 = dk.pack12;
++const t = std.testing;
++const D = 5120;
++
++const Device = struct {
++    var spans: std.AutoHashMapUnmanaged(u64, []align(256) u8) = .empty;
++    /// the check kernels' launches: the matrix, its twin, the last argument, the grid
++    var checks: std.ArrayList(struct { w: u64, at: u64, last: c_int, grid: [2]c_uint }) = .empty;
++    /// values the check kernels find changed in every twin
++    var lost: i32 = 0;
++
++    fn alloc(out: *abi.DevicePtr, n: usize) callconv(.c) abi.Result {
++        const s = t.allocator.alignedAlloc(u8, .fromByteUnits(256), n) catch return 1;
++        out.* = @intFromPtr(s.ptr);
++        spans.put(t.allocator, out.*, s) catch return 1;
++        return 0;
++    }
++    fn free(p: abi.DevicePtr) callconv(.c) abi.Result {
++        t.allocator.free((spans.fetchRemove(p) orelse return 1).value);
++        return 0;
++    }
++    fn up(dst: abi.DevicePtr, src: ?*const anyopaque, n: usize) callconv(.c) abi.Result {
++        @memcpy(@as([*]u8, @ptrFromInt(dst))[0..n], @as([*]const u8, @ptrCast(src.?))[0..n]);
++        return 0;
++    }
++    fn down(dst: ?*anyopaque, src: abi.DevicePtr, n: usize) callconv(.c) abi.Result {
++        @memcpy(@as([*]u8, @ptrCast(dst.?))[0..n], @as([*]const u8, @ptrFromInt(src))[0..n]);
++        return 0;
++    }
++    fn fill(p: abi.DevicePtr, v: u8, n: usize) callconv(.c) abi.Result {
++        @memset(@as([*]u8, @ptrFromInt(p))[0..n], v);
++        return 0;
++    }
++    fn function(out: *abi.Function, _: abi.Module, name: [*:0]const u8) callconv(.c) abi.Result {
++        out.* = @ptrFromInt(if (std.mem.endsWith(u8, std.mem.span(name), "_pack12_check")) 2 else @as(usize, 1));
++        return 0;
++    }
++    fn launch(f: abi.Function, gx: c_uint, gy: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++        if (@intFromPtr(f.?) != 2) return 1; // the start launches the two checks alone
++        const a = args.?;
++        const bad: *i32 = @ptrFromInt(@as(*const u64, @ptrCast(@alignCast(a[2].?))).*);
++        checks.append(t.allocator, .{ .w = @as(*const u64, @ptrCast(@alignCast(a[0].?))).*, .at = @as(*const u64, @ptrCast(@alignCast(a[1].?))).*, .last = @as(*const c_int, @ptrCast(@alignCast(a[3].?))).*, .grid = .{ gx, gy } }) catch return 1;
++        bad.* += lost;
++        return 0;
++    }
++    fn zero(out: *abi.Device) callconv(.c) abi.Result {
++        out.* = 0;
++        return 0;
++    }
++    fn attribute(out: *c_int, _: abi.DeviceAttribute, _: abi.Device) callconv(.c) abi.Result {
++        out.* = 0;
++        return 0;
++    }
++    fn sync(_: abi.Stream) callconv(.c) abi.Result {
++        return 0;
++    }
++};
++
++/// A rank with the gates of two layers and a draft layer, and the mixers of two layers.
++const Rank = struct {
++    d: cuda.Driver,
++    k: dk.Kernels,
++    w: Weights,
++    r: Runner,
++    arena: std.heap.ArenaAllocator,
++
++    fn open(m: *Rank) !void {
++        Device.lost = 0;
++        m.d = undefined;
++        m.d.func_name = null;
++        m.d.api.cuMemAlloc_v2 = Device.alloc;
++        m.d.api.cuMemFree_v2 = Device.free;
++        m.d.api.cuMemcpyHtoD_v2 = Device.up;
++        m.d.api.cuMemcpyDtoH_v2 = Device.down;
++        m.d.api.cuMemsetD8_v2 = Device.fill;
++        m.d.api.cuCtxGetDevice = Device.zero;
++        m.d.api.cuDeviceGetAttribute = Device.attribute;
++        m.d.api.cuStreamSynchronize = Device.sync;
++        m.d.api.cuLaunchKernel = Device.launch;
++        m.d.api.cuModuleGetFunction = Device.function;
++        m.k = undefined;
++        for (&m.k.mods) |*x| x.* = .{ .d = &m.d, .handle = @ptrFromInt(1) };
++        m.k.ops.pack12 = null;
++        m.w = .{ .gpa = t.allocator };
++        m.arena = .init(t.allocator);
++        m.r = .{ .gpa = t.allocator, .d = &m.d, .stream = .{ .d = &m.d, .handle = null }, .kernels = &m.k, .triton = undefined, .weights = &m.w };
++        for ([_][]const u8{ "L0.moe.gate", "L1.moe.gate", "L40.moe.gate", "L0.moe.bias" }, [_]usize{ 24, 24, 8, 1 }) |name, rows| {
++            const p = try matrix(&m.w, &m.d, rows * D);
++            try m.w.map.put(t.allocator, try t.allocator.dupe(u8, name), .{ .ptr = p, .len = 2 * rows * D, .kind = .bf16, .sha256 = undefined, .shape = .{ rows, D, 1, 1 }, .rank = 2 });
++        }
++        for ([_][]const u8{ "s.L0.hc_attn.fn16", "s.L0.hc_ffn.fn16", "s.L1.hc_attn.fn16", "s.L1.hc_ffn.fn16" }) |role|
++            try m.r.external(role, try matrix(&m.w, &m.d, p12.mixer.kinds * p12.mixer.columns));
++    }
++
++    fn close(m: *Rank) void {
++        m.r.deinit();
++        m.w.close() catch unreachable;
++        m.arena.deinit();
++        Device.checks.clearAndFree(t.allocator);
++        t.expectEqual(0, Device.spans.count()) catch @panic("device memory lost");
++        Device.spans.clearAndFree(t.allocator);
++    }
++
++    fn matrix(w: *Weights, d: *const cuda.Driver, n: usize) !u64 {
++        const b = try cuda.DeviceBuffer.alloc(d, 2 * n);
++        try w.bufs.append(t.allocator, b);
++        var prng = std.Random.DefaultPrng.init(n);
++        for (values(b.ptr, n)) |*v| v.* = 0x3c00 | (prng.random().int(u16) & 0x83ff);
++        return b.ptr;
++    }
++
++    fn values(p: u64, n: usize) []u16 {
++        return @as([*]u16, @ptrFromInt(p))[0..n];
++    }
++
++    fn install(m: *Rank, bits: u2) !void {
++        try load.install(m.arena.allocator(), &m.d, &m.k, &m.w, &m.r, &.{ 0, 1 }, @bitCast(bits), 0);
++    }
++};
++
++test "pack12 at the start: each matrix asked for has its twin on the device, checked there, and nothing else has one" {
++    for ([_]struct { bits: u2, twins: u32 }{ .{ .bits = 1, .twins = 3 }, .{ .bits = 2, .twins = 4 }, .{ .bits = 3, .twins = 7 } }) |c| {
++        var m: Rank = undefined;
++        try m.open();
++        defer m.close();
++        try m.install(c.bits);
++        const set = m.k.ops.pack12.?;
++        try t.expectEqual(c.twins, set.twins.count());
++        try t.expectEqual(c.twins, Device.checks.items.len);
++        var held: u64 = 0;
++        for (Device.checks.items) |x| {
++            const twin = set.twins.get(x.w).?;
++            try t.expectEqual(x.at, twin.at);
++            held += twin.bytes;
++            const plain = Rank.values(x.w, twin.plain / 2);
++            const bytes = @as([*]const u8, @ptrFromInt(twin.at))[0..twin.bytes];
++            if (twin.lines == 0) { // the check walks every row
++                try t.expectEqual([2]c_uint{ @intCast(plain.len / D), 1 }, x.grid);
++                try t.expectEqual(@as(c_int, @intCast(plain.len / D)), x.last);
++                const p = (try p12.gate.pack(t.allocator, plain)).?;
++                defer t.allocator.free(p.bytes);
++                try t.expectEqualSlices(u8, p.bytes, bytes);
++            } else {
++                try t.expectEqual([2]c_uint{ 40, 4 }, x.grid);
++                try t.expectEqual(@as(c_int, twin.lines), x.last);
++                const p = (try p12.mixer.pack(t.allocator, plain)).?;
++                defer t.allocator.free(p.bytes);
++                try t.expectEqualSlices(u8, p.bytes, bytes);
++            }
++        }
++        try t.expect(held <= load.resident(&m.w, 2, @bitCast(c.bits)));
++    }
++}
++
++test "pack12 at the start: one value changed refuses the start, and no launch may use a twin" {
++    var m: Rank = undefined;
++    try m.open();
++    defer m.close();
++    Device.lost = 1;
++    try t.expectError(error.Pack12NotExact, m.install(1));
++    try t.expectEqual(null, m.k.ops.pack12);
++}
++
++test "pack12 at the start: a matrix that does not pack stays in BF16, and the ranks' digests tell" {
++    var digests: [2]u64 = undefined;
++    for (&digests, 0..) |*digest, i| {
++        var m: Rank = undefined;
++        try m.open();
++        defer m.close();
++        const gate = m.w.map.get("L1.moe.gate").?;
++        const mixer = m.r.addressOf("s.L1.hc_ffn.fn16").?;
++        var prng = std.Random.DefaultPrng.init(5);
++        if (i == 1) for ([_][]u16{ Rank.values(gate.ptr, 24 * D), Rank.values(mixer, p12.mixer.kinds * p12.mixer.columns) }) |v| {
++            for (v) |*x| x.* = prng.random().int(u16); // every binade there is
++        };
++        try m.install(3);
++        const set = m.k.ops.pack12.?;
++        try t.expectEqual(@as(u32, if (i == 0) 7 else 5), set.twins.count());
++        try t.expectEqual(i == 0, set.twins.contains(gate.ptr) and set.twins.contains(mixer));
++        digest.* = set.digest;
++    }
++    try t.expect(digests[0] != digests[1]);
++}
+diff --git a/zig/src/families/deepseek_v41/pack12_test.zig b/zig/src/families/deepseek_v41/pack12_test.zig
+new file mode 100644
+index 00000000..f3a4f129
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pack12_test.zig
+@@ -0,0 +1,169 @@
++//! TF_DSV41_PACK12: what the packers (pack12.zig) write is read back here as the CUDA headers read it.
++
++const std = @import("std");
++const p12 = @import("pack12.zig");
++const rg = @import("kernels_shapes.zig").rg;
++const t = std.testing;
++
++/// pack12.cuh's last_pair, and the three words' own halves.
++fn unpack(a: u32, b: u32, c: u32) [8]u16 {
++    const low = (a >> 11 & 0x000f000f) | (b >> 7 & ~@as(u32, 0x000f000f));
++    const high = (c << 1 & 0x80008000) | (c >> 3 & ~@as(u32, 0x80008000));
++    const last = (low & 0x00ff00ff) | (high & ~@as(u32, 0x00ff00ff));
++    var out: [8]u16 = undefined;
++    for ([4]u32{ a, b, c, last }, 0..) |w, i| {
++        out[2 * i] = @truncate(w & 0x87ff);
++        out[2 * i + 1] = @truncate(w >> 16 & 0x87ff);
++    }
++    return out;
++}
++
++fn word(bytes: []const u8, at: usize) u32 {
++    return std.mem.readInt(u32, bytes[at..][0..4], .little);
++}
++
++/// PackedRow: each value as fp32, the code times the lane's power of two, or the group kept in BF16.
++fn readGate(bytes: []const u8, E: usize, out: []f32) void {
++    for (0..E) |e| for (0..32) |lane| {
++        const head = bytes[e * 64 ..][0..64];
++        const scale: f32 = @bitCast(@as(u32, head[lane]) << 23);
++        for (0..5) |g| for (0..4) |v| {
++            const to = out[e * rg.D + ((g * 4 + v) * 32 + lane) * 8 ..][0..8];
++            const wide = word(head, 32);
++            if (wide >> @intCast(g) & 1 != 0) {
++                const before = word(head, 36) + @popCount(wide & ((@as(u32, 1) << @intCast(g)) - 1));
++                const at = E * (64 + 7680) + before * 2048 + v * 512 + lane * 16;
++                for (to, 0..) |*y, i| y.* = @bitCast(@as(u32, std.mem.readInt(u16, bytes[at + 2 * i ..][0..2], .little)) << 16);
++                continue;
++            }
++            var w: [3]u32 = undefined;
++            for (&w, 3 * v..) |*x, k| x.* = word(bytes, E * 64 + e * 7680 + (3 * g + k / 4) * 512 + lane * 16 + k % 4 * 4);
++            for (to, unpack(w[0], w[1], w[2])) |*y, c| y.* = @as(f32, @bitCast(@as(u32, c) << 16)) * scale;
++        };
++    };
++}
++
++/// PackedFn: the values as laid in shared memory, the odd ones over what their codes gave.
++fn readMixer(bytes: []const u8, lines: usize, out: []u16) void {
++    for (0..160) |i| {
++        const tile = bytes[i * (128 * lines + 36 * 128) ..];
++        const codes = tile[128 * lines ..];
++        for (0..128) |th| {
++            var w: [9]u32 = undefined;
++            for (w[0..8], 0..) |*x, k| x.* = word(codes, (k / 4 * 128 + th) * 16 + k % 4 * 4);
++            w[8] = word(codes, 4096 + th * 4);
++            for (0..3) |v| {
++                const low = word(tile, (th >> 4) * 4) >> @intCast(8 * v) & 255;
++                const at = ((th >> 4) + 8 * v) * p12.mixer.columns + i * 128 + (th & 15) * 8;
++                for (out[at..][0..8], unpack(w[3 * v], w[3 * v + 1], w[3 * v + 2])) |*y, c| y.* = c + @as(u16, @intCast(low << 7));
++            }
++        }
++        for (0..32 * lines - 8) |k| {
++            const odd = word(tile, 32 + 4 * k);
++            const at = odd & 0xffff;
++            if (at < p12.mixer.kinds * 128) out[(at >> 7) * p12.mixer.columns + i * 128 + (at & 127)] = @intCast(odd >> 16);
++        }
++    }
++}
++
++/// Packs and reads back `w`; every bit must return. The groups kept in BF16, or null: refused.
++fn gateTrip(w: []const u16) !?usize {
++    const p = try p12.gate.pack(t.allocator, w) orelse return null;
++    defer t.allocator.free(p.bytes);
++    const E = w.len / rg.D;
++    try t.expectEqual(E * 7744 + p.kept * 2048, p.bytes.len);
++    try t.expect(p.bytes.len <= p12.gate.most(E));
++    const back = try t.allocator.alloc(f32, w.len);
++    defer t.allocator.free(back);
++    readGate(p.bytes, E, back);
++    for (w, back) |x, y| try t.expectEqual(@as(u32, x) << 16, @as(u32, @bitCast(y)));
++    return p.kept;
++}
++
++const Mixed = struct { lines: u8, odd: usize };
++
++fn mixerTrip(w: []const u16) !?Mixed {
++    const p = try p12.mixer.pack(t.allocator, w) orelse return null;
++    defer t.allocator.free(p.bytes);
++    try t.expectEqual(p12.mixer.bytes(p.lines), p.bytes.len);
++    const back = try t.allocator.alloc(u16, w.len);
++    defer t.allocator.free(back);
++    readMixer(p.bytes, p.lines, back);
++    try t.expectEqualSlices(u16, w, back);
++    return .{ .lines = p.lines, .odd = p.odd };
++}
++
++/// A gate's weight as the checkpoint has them: fp16, normally distributed about zero.
++fn weight(r: std.Random) u16 {
++    const v: f16 = @floatCast(r.floatNorm(f64) / 64);
++    return @intCast(@as(u32, @bitCast(@as(f32, v))) >> 16);
++}
++
++test "pack12: a gate's every value comes back bit for bit, of ordinary weights and of extremes" {
++    const E = 40;
++    const w = try t.allocator.alloc(u16, E * rg.D);
++    defer t.allocator.free(w);
++    var prng = std.Random.DefaultPrng.init(12);
++    const r = prng.random();
++    for (w) |*x| x.* = weight(r);
++    try t.expectEqual(0, (try gateTrip(w)).?);
++    // zeros of either sign, fp16's smallest number, the largest a lane's scale stands for, BF16's subnormal numbers
++    @memset(w[0..rg.D], 0);
++    @memset(w[rg.D..][0..rg.D], 0x8000);
++    @memset(w[2 * rg.D ..][0..rg.D], 0x3380);
++    @memset(w[3 * rg.D ..][0..rg.D], 0x477f);
++    for (w[4 * rg.D ..][0..rg.D]) |*x| x.* = r.int(u16) & 0x807f;
++    try t.expectEqual(0, (try gateTrip(w)).?);
++    // the smallest and the largest number in one group, an infinity, a NaN: three groups stay as they are
++    w[5 * rg.D + 7] = 0x0001;
++    w[5 * rg.D + 7 + 256] = 0x7f7f;
++    w[6 * rg.D + 1024] = 0x7f80;
++    w[7 * rg.D + 2048] = 0xffc1;
++    try t.expectEqual(3, (try gateTrip(w)).?);
++    // rows that span the whole range: more groups than are worth it
++    for (w[0 .. 20 * rg.D]) |*x| x.* = r.int(u16);
++    try t.expectEqual(null, try gateTrip(w));
++    try t.expectError(error.Shape, p12.gate.pack(t.allocator, w[1..]));
++}
++
++test "pack12: a mixer's every value comes back bit for bit, with none, some and too many beside the codes" {
++    const w = try t.allocator.alloc(u16, p12.mixer.kinds * p12.mixer.columns);
++    defer t.allocator.free(w);
++    @memset(w, 0);
++    try t.expectEqual(Mixed{ .lines = 1, .odd = 0 }, (try mixerTrip(w)).?);
++    var prng = std.Random.DefaultPrng.init(21);
++    const r = prng.random();
++    for (w) |*x| x.* = 0x3000 | (r.int(u16) & 0x87ff); // sixteen binades exactly
++    try t.expectEqual(Mixed{ .lines = 1, .odd = 0 }, (try mixerTrip(w)).?);
++    for (w) |*x| x.* = 0x7800 | (r.int(u16) & 0x87ff); // the largest, infinities and NaNs among them
++    try t.expectEqual(Mixed{ .lines = 1, .odd = 0 }, (try mixerTrip(w)).?);
++    for (w) |*x| x.* = r.int(u16) & 0x87ff; // the smallest: zeros and subnormal numbers
++    try t.expectEqual(Mixed{ .lines = 1, .odd = 0 }, (try mixerTrip(w)).?);
++    // the first tile's last kind with 24, 25, 56, 57, 88, 89, 120 and 121 values out of reach
++    for (w) |*x| x.* = 0x3000 | (r.int(u16) & 0x87ff);
++    for ([_][2]u8{ .{ 24, 1 }, .{ 25, 2 }, .{ 56, 2 }, .{ 57, 3 }, .{ 88, 3 }, .{ 89, 4 }, .{ 120, 4 }, .{ 121, 0 } }) |c| {
++        for (0..c[0]) |k| w[(k % 3) * p12.mixer.columns + k] = if (k & 1 == 0) 0x0000 else 0xffff;
++        const got = try mixerTrip(w);
++        if (c[1] == 0) try t.expectEqual(null, got) else try t.expectEqual(Mixed{ .lines = c[1], .odd = c[0] }, got.?);
++    }
++    try t.expectError(error.Shape, p12.mixer.pack(t.allocator, w[1..]));
++}
++
++test "pack12: DeepSeek-V4.1-Flash's own values, a gate row and a mixer tile with some that fit no code" {
++    var bytes: [2 * (rg.D + 24 * 128)]u8 = undefined; // layer 20's gate, row 5; layer 0's hc_attn, tile 79
++    const decoder = std.base64.standard.decoderWithIgnore("\n");
++    try t.expectEqual(bytes.len, try decoder.decode(&bytes, @embedFile("fixtures/pack12-slices.b64")));
++    var values: [rg.D + 24 * 128]u16 = undefined;
++    for (&values, 0..) |*v, i| v.* = std.mem.readInt(u16, bytes[2 * i ..][0..2], .little);
++    const E = 16;
++    const gate = try t.allocator.alloc(u16, E * rg.D);
++    defer t.allocator.free(gate);
++    for (0..E) |e| @memcpy(gate[e * rg.D ..][0..rg.D], values[0..rg.D]);
++    try t.expectEqual(null, try gateTrip(gate)); // one group a row in every row is one in five
++    @memset(gate[4 * rg.D ..], 0);
++    try t.expectEqual(4, (try gateTrip(gate)).?);
++    const mix = try t.allocator.alloc(u16, p12.mixer.kinds * p12.mixer.columns);
++    defer t.allocator.free(mix);
++    for (0..24) |m| for (0..160) |i| @memcpy(mix[m * p12.mixer.columns + i * 128 ..][0..128], values[rg.D + m * 128 ..][0..128]);
++    try t.expectEqual(Mixed{ .lines = 2, .odd = 43 * 160 }, (try mixerTrip(mix)).?);
++}
+diff --git a/zig/src/families/deepseek_v41/pack12_wiring_test.zig b/zig/src/families/deepseek_v41/pack12_wiring_test.zig
+new file mode 100644
+index 00000000..e708df3e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/pack12_wiring_test.zig
+@@ -0,0 +1,220 @@
++//! TF_DSV41_PACK12's launches: unset, those of the tree before it; set, another kernel and weight, nothing else.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const Config = @import("config.zig").Config;
++const rp = dk.replay;
++const mhc = dk.ops.mhc;
++const rg = dk.ops.rg;
++const t = std.testing;
++
++/// An address for a tensor: its own terabyte by name, the offset inside kept.
++fn addr(x: calls.Tensor) u64 {
++    const name = switch (x.role) {
++        .weight, .buf => |r| r,
++        .empty => return 0,
++    };
++    return (1 << 60) + ((std.hash.Wyhash.hash(3, name) & 0xffffff) << 32) + @as(u64, @intCast(x.offset));
++}
++
++fn arg(a: std.mem.Allocator, x: calls.Arg) !rp.Arg {
++    return switch (x) {
++        .i => |v| .{ .int = v },
++        .f => |v| .{ .float = v },
++        .b => |v| .{ .boolean = v },
++        .none => .none,
++        .t, .opaque_table => |v| .{ .tensor = .{ .ptr = addr(v), .dtype = std.meta.stringToEnum(rp.DType, @tagName(v.dt)).?, .shape = v.shape, .stride = v.stride } },
++        .list => |l| blk: {
++            const out = try a.alloc(rp.Arg, l.len);
++            for (l, out) |v, *q| q.* = try arg(a, v);
++            break :blk .{ .list = out };
++        },
++    };
++}
++
++/// One launch as the driver gets it. Bytes no kernel has a name for are cleared.
++const Launch = struct { f: usize, grid: [3]c_uint, threads: c_uint, shared: c_uint, args: [224]u8 };
++
++const Fake = struct {
++    var list: std.ArrayList(Launch) = .empty;
++    fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, smem: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++        const h = @intFromPtr(f.?);
++        const p: [*]const u8 = @ptrCast(args.?[0].?);
++        var l: Launch = .{ .f = h, .grid = .{ gx, gy, gz }, .threads = bx * by * bz, .shared = smem, .args = @splat(0) };
++        const len: usize = if (h < 200) @sizeOf(mhc.Args) else if (h < 300) @offsetOf(dk.ops.mhc_pf.Args, "R") + 4 else @sizeOf(rg.Args);
++        @memcpy(l.args[0..len], p[0..len]);
++        if (h < 200) @memset(l.args[@offsetOf(mhc.Args, "iters") + 4 .. @offsetOf(mhc.Args, "spin")], 0);
++        if (h < 200) @memset(l.args[@offsetOf(mhc.Args, "defer") + 4 .. @sizeOf(mhc.Args)], 0);
++        list.append(t.allocator, l) catch return 1;
++        return cuda.abi.success;
++    }
++};
++
++fn handle(d: *const cuda.Driver, h: usize) cuda.Function {
++    return .{ .d = d, .handle = @ptrFromInt(h) };
++}
++
++/// Every kernel the router's and the mHC sites' launches can pick, each under its own number.
++fn kernels(d: *const cuda.Driver) dk.Kernels {
++    var k: dk.Kernels = undefined;
++    k.pfd_fp8_scratch = null;
++    k.plain_blas = null;
++    k.ops.pf_router_tc = false;
++    for (&k.ops.mhc, 0..) |*row, i| for (row, 0..) |*f, j| {
++        f.* = handle(d, 100 + 10 * i + j);
++    };
++    k.ops.mhc_coef = handle(d, 130);
++    k.ops.mhc_proj_coef = handle(d, 131);
++    for (&k.ops.mhc_pf, 0..) |*f, i| f.* = handle(d, 200 + i);
++    for (&k.ops.gemv, 0..) |*row, i| for (row, 0..) |*f, j| {
++        f.* = handle(d, 300 + 10 * i + j);
++    };
++    for (&k.ops.narrow, 0..) |*row, i| for (row, 0..) |*f, j| {
++        f.* = handle(d, 400 + 10 * i + j);
++    };
++    for (&k.ops.narrow_extra, 0..) |*f, i| f.* = handle(d, 500 + i);
++    k.ops.router_select_logits = handle(d, 510);
++    return k;
++}
++
++const rows = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 32, 33, 64 };
++
++fn options(i: usize) block.Options {
++    const pages = @divExact(1 << 20, block.Pool.page);
++    var o: block.Options = .{ .world = 2, .rank = 1, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .branches = true, .r1 = true, .taps = true, .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages } };
++    if (i != 1) { // the served settings: a window of 6 rows and more projects on the deferred stream
++        o.mhc_defer = true;
++        o.mhc_proj_defer = 14;
++        o.mhc_proj_min_rows = 6;
++    }
++    if (i == 2) o.r1 = false;
++    return o;
++}
++
++const Call = struct { ext: []const u8, func: []const u8, args: []const rp.Arg };
++
++/// The router's and the mHC sites' calls of a decode window.
++fn window(a: std.mem.Allocator, o: block.Options, n: i64) ![]const Call {
++    const cfg: Config = .{};
++    const w = try @import("prefill_heads_test.zig").widths(a);
++    var out: std.ArrayList(Call) = .empty;
++    for (try block.emit(a, &cfg, &w, o, &.{ 0, 2, 5, 20 }, n, 2048, true)) |*c| {
++        if (!std.mem.startsWith(u8, c.name, "tf_dsv41_mhc_") and !std.mem.startsWith(u8, c.name, "tf_dsv41_router_gemv_")) continue;
++        const args = try a.alloc(rp.Arg, c.args.len);
++        for (c.args, args) |v, *q| q.* = try arg(a, v.arg);
++        const dot = std.mem.indexOfScalar(u8, c.name, '.').?;
++        try out.append(a, .{ .ext = c.name[0..dot], .func = c.name[dot + 1 ..], .args = args });
++    }
++    return out.items;
++}
++
++fn play(k: *dk.Kernels, d: *cuda.Driver, list: []const Call) !void {
++    Fake.list.clearRetainingCapacity();
++    var scratch: rp.Scratch = .{ .ptr = 0, .len = 0 };
++    for (list) |c| try t.expect(try rp.call(k, .{ .d = d, .handle = null }, c.ext, c.func, c.args, &.{}, &scratch));
++}
++
++fn driver() cuda.Driver {
++    var d: cuda.Driver = undefined;
++    d.func_name = null;
++    d.api.cuLaunchKernel = Fake.launch;
++    return d;
++}
++
++test "pack12 unset: the router's and the mHC sites' launches of every window are those of the tree before the switch" {
++    defer Fake.list.clearAndFree(t.allocator);
++    var d = driver();
++    var k = kernels(&d);
++    k.ops.pack12 = null;
++    var h: std.hash.Wyhash = .init(0);
++    var n: usize = 0;
++    for (0..3) |i| for (rows) |r| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        try play(&k, &d, try window(arena.allocator(), options(i), r));
++        for (Fake.list.items) |l| {
++            h.update(std.mem.asBytes(&l.f));
++            h.update(std.mem.asBytes(&l.grid));
++            h.update(std.mem.asBytes(&[2]c_uint{ l.threads, l.shared }));
++            h.update(if (l.f < 200) l.args[0..140] else l.args[0..144]); // a boundary's four bytes behind these were padding
++            h.update(l.args[144..]);
++            n += 1;
++        }
++    };
++    // both numbers were taken on the tree before the switch, with this file's code
++    try t.expectEqual(@as(usize, 818), n);
++    try t.expectEqual(@as(u64, 9478045349642327233), h.final());
++}
++
++test "pack12 set: a launch whose weight has a twin changes in its kernel and that address, every other one not at all" {
++    defer Fake.list.clearAndFree(t.allocator);
++    var d = driver();
++    var k = kernels(&d);
++    var set: dk.pack12.Set = .{ .f = undefined };
++    defer set.twins.deinit(t.allocator);
++    for (&set.f.gate, 0..) |*f, i| f.* = handle(&d, 600 + i);
++    for (&set.f.mixer, 0..) |*f, i| f.* = handle(&d, 150 + i);
++    var seen: [3]usize = @splat(0); // launches on a packed gate, on a packed mixer, the same as before
++    for (0..3) |i| for (rows) |r| for (1..4) |bits| {
++        const parts: dk.pack12.Parts = @bitCast(@as(u2, @intCast(bits)));
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const list = try window(arena.allocator(), options(i), r);
++        set.twins.clearRetainingCapacity();
++        for (list) |c| {
++            const gate = std.mem.eql(u8, c.func, "route");
++            if (!(gate and parts.gates) and !(parts.mixers and std.mem.eql(u8, c.ext, "tf_dsv41_mhc_cuda_v1") and std.mem.eql(u8, c.func, "run"))) continue;
++            const w = c.args[if (gate) 1 else 6].tensor.ptr;
++            if (w != 0) try set.twins.put(t.allocator, w, .{ .at = w + 4096, .bytes = 0, .plain = 0, .lines = if (gate) 0 else 2 });
++        }
++        k.ops.pack12 = null;
++        try play(&k, &d, list);
++        const before = try arena.allocator().dupe(Launch, Fake.list.items);
++        k.ops.pack12 = &set;
++        try play(&k, &d, list);
++        try t.expectEqual(before.len, Fake.list.items.len);
++        for (before, Fake.list.items) |was, now| {
++            var want = was;
++            if (parts.gates and was.f >= 400 and was.f < 510) { // every launch of the narrow kernel: 1 to 16 rows
++                const rt = if (was.f < 500) rg.rts[(was.f - 400) / 10] else rg.narrow_extra[was.f - 500][0];
++                for (dk.pack12.row_tiles, 600..) |tile, h| if (tile[0] == rt) {
++                    want.f = h;
++                };
++                const a: *align(1) rg.Args = @ptrCast(want.args[0..@sizeOf(rg.Args)]);
++                a.w += 4096;
++                seen[0] += 1;
++            } else if (parts.mixers and (was.f == 110 or was.f == 112 or was.f == 114)) { // R1's boundaries that project, BF16
++                want.f = 150 + (was.f - 110) / 2;
++                const a: *align(1) mhc.Args = @ptrCast(want.args[0..@sizeOf(mhc.Args)]);
++                a.@"fn" += 4096;
++                a.lines = 2;
++                seen[1] += 1;
++            } else seen[2] += 1;
++            try t.expectEqualDeep(want, now);
++        }
++    };
++    for (seen) |n| try t.expect(n > 0);
++}
++
++test "pack12 set: a prompt's last rows, two warps a block in BF16, cover every expert once on the packed kernel" {
++    defer Fake.list.clearAndFree(t.allocator);
++    var d = driver();
++    var k = kernels(&d);
++    var set: dk.pack12.Set = .{ .f = undefined };
++    defer set.twins.deinit(t.allocator);
++    for (&set.f.gate, 0..) |*f, i| f.* = handle(&d, 600 + i);
++    try set.twins.put(t.allocator, 4096, .{ .at = 8192, .bytes = 0, .plain = 0 });
++    k.ops.pack12 = &set;
++    for (rg.rts) |rt| for ([_]c_int{ 128, 384 }) |E| {
++        Fake.list.clearRetainingCapacity();
++        const a: rg.Args = .{ .w = 4096, .xs = rg.D, .R = @intCast(rt), .E = E, .K = 6, .slots = 7 };
++        try k.others(.{ .d = &d, .handle = null }).route(a, rt, 2, 0, @intCast(rt * @as(u32, @intCast(E))), 1);
++        const l = Fake.list.items[0];
++        const tile = dk.pack12.row_tiles[l.f - 600];
++        try t.expectEqual(rt, tile[0]);
++        try t.expectEqual(32 * tile[1], l.threads);
++        try t.expectEqual([3]c_uint{ @as(c_uint, @intCast(E)) / tile[1], 1, 1 }, l.grid);
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..37396ff4 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -328,6 +328,14 @@ pub const Served = struct {
+             if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
++        if (env.Process.get(.{}, "TF_DSV41_PACK12")) |v| {
++            const on = std.mem.trim(u8, v, " \t\r\n");
++            if (on.len > 0 and !std.mem.eql(u8, on, "0")) {
++                h.update("PACK12=");
++                h.update(on);
++                h.update("\x00");
++            }
++        }
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 2ad46341..ca475078 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -140,6 +140,11 @@ pub fn engramWkvFp8(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_ENGRAM_WKV_FP8", get("TF_DSV41_ENGRAM_WKV_FP8"), false);
+ }
+ 
++/// TF_DSV41_PACK12 (unset / 0 off): the router's gates (1), the mHC mixers (2) or both (3) also held in 12 bits, exact.
++pub fn pack12(get: Get) !u2 {
++    return @intCast(try @import("sys").environment.value(u32, "TF_DSV41_PACK12", get("TF_DSV41_PACK12"), 0));
++}
++
+ /// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.
+ pub fn r1(get: Get) !bool {
+     if (get("TF_DSV41_R1")) |v| return @import("sys").environment.value(bool, "TF_DSV41_R1", v, false);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..7423fe67 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,13 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with a setting that must be the same on both ranks at bit `at`; 0 (off) sends `wire` as it was.
++pub fn withSetting(wire: [2]i64, at: u6, value: u8) [2]i64 {
++    return .{ wire[0], wire[1] | @as(i64, value) << at };
++}
++/// Who has which bits of the frame's second word: 0 and 1 the image settings, and these.
++pub const pack12_bit: u6 = 59; // 2 bits
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+@@ -125,3 +132,11 @@ test "session protocol: ranks with different image settings both refuse; the sam
+         for (result) |err| try t.expectEqual(expected, err);
+     }
+ }
++
++test "session protocol: TF_DSV41_PACK12 off leaves the boot frame as it was; each of its values has its own" {
++    const t = std.testing;
++    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |v| {
++        try t.expectEqual(imageWire(v[0], v[1]), withSetting(imageWire(v[0], v[1]), pack12_bit, 0));
++        for (0..4) |x| for (0..x) |y| try t.expect(!std.mem.eql(i64, &withSetting(imageWire(v[0], v[1]), pack12_bit, @intCast(x)), &withSetting(imageWire(v[0], v[1]), pack12_bit, @intCast(y))));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 825f18d9..f3c71877 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -57,3 +57,7 @@ test {
+ test {
+     _ = @import("session_budget.zig");
+ }
++
++test {
++    _ = @import("pack12_wiring_test.zig");
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb642..d230affd 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -40,6 +40,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_ENGRAM_LATE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (defer L1/L14 .x prefetch until after engram.wkv GEMM)" },
+     .{ .name = "TF_DSV41_ENGRAM_WKV_SHARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (shard engram.wkv output rows across TP ranks; default 1)" },
+     .{ .name = "TF_DSV41_ENGRAM_WKV_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (opt-in: quantize engram.wkv to FP8 E4M3 + per-row FP32 scale on upload; default 0)" },
++    .{ .name = "TF_DSV41_PACK12", .scope = .dsv41, .kind = .u32, .min = 0, .max = 3, .forms = "0 (off), 1 (the router's gates), 2 (the mHC mixers) or 3 (both) also held in 12 bits, every value unchanged" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA_TAIL", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite tail (step>=1) proposal base-logit scale (default TF_DSV41_DRAFT_ALPHA)" },
+diff --git a/zig/tests/cuda/deepseek_v41/pack12_bits.zig b/zig/tests/cuda/deepseek_v41/pack12_bits.zig
+new file mode 100644
+index 00000000..8a5b7ce0
+--- /dev/null
++++ b/zig/tests/cuda/deepseek_v41/pack12_bits.zig
+@@ -0,0 +1,258 @@
++//! `pack12-bits [slice ...]`: TF_DSV41_PACK12's kernels against the BF16 ones: every output byte, and the times.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dsv41 = @import("dsv41_kernels");
++const check = @import("../check.zig");
++
++const p12 = dsv41.pack12;
++const rg = dsv41.ops.rg;
++const mhc = dsv41.ops.mhc;
++const D = rg.D;
++const R = 16;
++const repeats = 25;
++const coef_bytes = R * 24 * 4;
++
++const Bench = struct {
++    gpu: check.Gpu,
++    set: p12.Set,
++    f: [2]dsv41.ops.Functions, // the launches as they are, and with the twins
++    s: cuda.Stream,
++    e: [2]cuda.Event,
++    in: cuda.DeviceBuffer, // streams, partials of two ranks, coefficients, the small weights
++    out: cuda.DeviceBuffer, // everything the launches write
++    sweep: cuda.DeviceBuffer, // more than any L2: what was in it is gone
++    bad: cuda.DeviceBuffer,
++
++    fn ops(b: *const Bench, which: usize) dsv41.ops.Ops {
++        return .{ .f = &b.f[which], .s = b.s };
++    }
++
++    /// The twin of `w` on the device, read back there; one bit turned over must show.
++    fn add(b: *Bench, w: cuda.DeviceBuffer, packed_: []const u8, lines: u8) !cuda.DeviceBuffer {
++        var buf = try cuda.DeviceBuffer.fromHost(b.gpu.d, packed_);
++        errdefer buf.free();
++        const t: p12.Twin = .{ .at = buf.ptr, .bytes = packed_.len, .plain = w.len, .lines = lines };
++        var lost: [2]i32 = undefined;
++        for (&lost, 0..) |*n, turned| {
++            const at = packed_.len / 2;
++            try buf.upload(at, &.{packed_[at] ^ @as(u8, @intCast(turned))});
++            try b.bad.fill8(0, null);
++            try b.set.f.check(b.s, w.ptr, t, b.bad.ptr);
++            try b.s.synchronize();
++            try b.bad.download(0, std.mem.asBytes(n));
++            try buf.upload(at, packed_[at..][0..1]);
++        }
++        try check.expect(lost[0] == 0 and lost[1] > 0, "pack12: {d} values differ from BF16, {d} with a bit turned over", .{ lost[0], lost[1] });
++        b.set.twins.clearRetainingCapacity();
++        try b.set.twins.put(b.gpu.gpa, w.ptr, t);
++        return buf;
++    }
++
++    /// `go` on both kernels: the same bytes out, then both medians in us with `w`'s bytes out of the L2 and in it.
++    fn compare(b: *Bench, name: []const u8, rows: usize, timed: bool, ctx: anytype, comptime go: anytype) !void {
++        var got: [2][]u8 = undefined;
++        for (&got, 0..) |*g, which| {
++            try b.out.fill8(0, b.s.handle);
++            try go(ctx, b.ops(which), rows);
++            try b.s.synchronize();
++            g.* = try check.download(b.gpu, b.out);
++        }
++        defer for (got) |g| b.gpu.gpa.free(g);
++        try check.sameBytes(name, got[1], got[0]);
++        if (!timed) return;
++        var us: [2][2][repeats]f64 = undefined;
++        for (0..repeats) |i| for (0..2) |which| {
++            try b.sweep.fill8(@truncate(i), b.s.handle);
++            for (&us) |*warm| {
++                try b.e[0].record(b.s);
++                try go(ctx, b.ops(which), rows);
++                try b.e[1].record(b.s);
++                try b.e[1].synchronize();
++                warm[which][i] = 1e3 * try cuda.Event.elapsedMs(b.e[0], b.e[1]);
++            }
++        };
++        std.debug.print("RESULT {s}, {d} rows: out of the L2 {d:.2} us in BF16, {d:.2} in 12 bits; again at once {d:.2}, {d:.2}\n", .{ name, rows, check.median(&us[0][0]), check.median(&us[0][1]), check.median(&us[1][0]), check.median(&us[1][1]) });
++    }
++};
++
++const Gate = struct {
++    b: *const Bench,
++    w: u64,
++    E: usize,
++
++    /// The round's fused launch: selection, prune, kit weights, groups.
++    fn go(g: Gate, o: dsv41.ops.Ops, rows: usize) !void {
++        const rt = for (p12.row_tiles) |t| {
++            if (t[0] >= rows) break t;
++        } else unreachable;
++        const at = g.b.out.ptr;
++        const k: c_int = if (g.E == 384) 6 else 3;
++        const slots: usize = @intCast(k + 1);
++        const pairs = 4 * rows * slots;
++        try o.route(.{
++            .x = g.b.in.ptr,
++            .xs = D,
++            .w = g.w,
++            .bias = g.b.in.ptr + g.b.in.len - 4 * 512,
++            .pick = at + 4096,
++            .wts = at + 4096 + pairs,
++            .lg = at + 65536,
++            .cnt = at,
++            .R = @intCast(rows),
++            .E = @intCast(g.E),
++            .K = k,
++            .slots = @intCast(slots),
++            .select = 1,
++            .scale = 1.5,
++            .kit = 1,
++            .gid = at + 4096 + 2 * pairs,
++            .gcnt = at + 2048,
++            .gmem = at + 4096 + 3 * pairs,
++            .GE = @intCast(g.E + 1),
++            .maxm = @intCast(rows),
++            .group = 1,
++            .prune = .{ .topp = 0.9, .scale = 1.5, .min_k = 2, .drop = @intCast(g.E + 1), .on = 1 },
++        }, rt[0], rt[1], 0, R * g.E, 128);
++    }
++};
++
++const Site = struct {
++    b: *const Bench,
++    w: u64,
++    mode: u32,
++
++    /// A deferred boundary and the coefficients behind it, as R1 issues them.
++    fn go(s: Site, o: dsv41.ops.Ops, rows: usize) !void {
++        const in = s.b.in.ptr;
++        const at = s.b.out.ptr;
++        const coef = in + 6 * R * D * 2 * 2;
++        const post = s.mode == 0;
++        const a: mhc.Args = .{
++            .x = in,
++            .xs = 4 * D,
++            .xout = if (post) at + (1 << 20) else 0,
++            .g = if (post) in + R * 4 * D * 2 else 0,
++            .gr = @intCast(rows * D),
++            .world = 2,
++            .gbf16 = 1,
++            .post = coef,
++            .comb = coef + rows * 4 * 4,
++            .pre = coef + rows * 20 * 4,
++            .@"fn" = s.w,
++            .base = coef + coef_bytes,
++            .scale = coef + coef_bytes + 24 * 4,
++            .part = at + (4 << 20),
++            .c = at + (3 << 20),
++            .nw = coef + 2 * coef_bytes,
++            .out = at + (3 << 20) + R * D * 2,
++            .opre = at + 4096,
++            .opost = at + 4096 + rows * 4 * 4,
++            .ocomb = at + 4096 + rows * 8 * 4,
++            .cnt = at,
++            .R = @intCast(rows),
++            .eps = 1e-20,
++            .hc_eps = 1e-6,
++            .post_alpha = 2.0,
++            .iters = 20,
++            .spin = 8000,
++            .@"defer" = 1,
++        };
++        try o.mhcBoundary(a, s.mode, false);
++        try o.mhcCoef(a);
++    }
++};
++
++/// fp32 to BF16, half to even.
++fn bf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u + 0x7fff + (u >> 16 & 1)) >> 16);
++}
++
++fn gate(b: *Bench, name: []const u8, w: []const u16) !void {
++    const gpa = b.gpu.gpa;
++    var plain = try cuda.DeviceBuffer.fromHost(b.gpu.d, std.mem.sliceAsBytes(w));
++    defer plain.free();
++    const p = try p12.gate.pack(gpa, w) orelse return check.expect(false, "pack12: {s} would stay in BF16", .{name});
++    defer gpa.free(p.bytes);
++    var twin = try b.add(plain, p.bytes, 0);
++    defer twin.free();
++    for (1..R + 1) |rows| try b.compare(name, rows, rows <= 6 or rows == R, Gate{ .b = b, .w = plain.ptr, .E = w.len / D }, Gate.go);
++    check.pass("pack12: {s}: {d} of {d} bytes, {d} groups in BF16; logits, picks, weights and groups the same at 1 to 16 rows", .{ name, p.bytes.len, 2 * w.len, p.kept });
++}
++
++fn mixer(b: *Bench, name: []const u8, w: []const u16) !void {
++    const gpa = b.gpu.gpa;
++    var plain = try cuda.DeviceBuffer.fromHost(b.gpu.d, std.mem.sliceAsBytes(w));
++    defer plain.free();
++    const p = try p12.mixer.pack(gpa, w) orelse return check.expect(false, "pack12: {s} would stay in BF16", .{name});
++    defer gpa.free(p.bytes);
++    var twin = try b.add(plain, p.bytes, p.lines);
++    defer twin.free();
++    for (0..3) |mode| for (1..R + 1) |rows| try b.compare(name, rows, mode == 0 and rows <= 6, Site{ .b = b, .w = plain.ptr, .mode = @intCast(mode) }, Site.go);
++    check.pass("pack12: {s}: {d} of {d} bytes, {d} values beside the codes; streams, partials, coefficients and inputs the same at 1 to 16 rows of every mode", .{ name, p.bytes.len, 2 * w.len, p.odd });
++}
++
++/// Made-up weights; and `files`: gates in fp16 [384, 5120], mixers in fp32 [24, 20480], as the checkpoint stores them.
++pub fn run(gpu: check.Gpu, k: *const dsv41.Kernels, files: []const [:0]const u8) !void {
++    const d = gpu.d;
++    const gpa = gpu.gpa;
++    var b: Bench = .{
++        .gpu = gpu,
++        .set = .{ .f = try k.pack12Functions() },
++        .f = .{ k.ops, k.ops },
++        .s = try cuda.Stream.init(d, false),
++        .e = .{ try cuda.Event.init(d, true), try cuda.Event.init(d, true) },
++        .in = try cuda.DeviceBuffer.alloc(d, 4 << 20),
++        .out = try cuda.DeviceBuffer.alloc(d, 6 << 20),
++        .sweep = try cuda.DeviceBuffer.alloc(d, 128 << 20),
++        .bad = try cuda.DeviceBuffer.alloc(d, 256),
++    };
++    defer {
++        b.set.twins.deinit(gpa);
++        for (&b.e) |*e| e.deinit();
++        for ([_]*cuda.DeviceBuffer{ &b.in, &b.out, &b.sweep, &b.bad }) |x| x.free();
++        b.s.deinit();
++    }
++    b.f[0].pack12 = null;
++    b.f[1].pack12 = &b.set;
++    var prng = std.Random.DefaultPrng.init(0x7412);
++    const r = prng.random();
++    { // streams and partials in BF16, then coefficients, norms and biases in fp32
++        const in = try gpa.alloc(u16, b.in.len / 2);
++        defer gpa.free(in);
++        for (in) |*v| v.* = bf16(@floatCast(r.floatNorm(f64)));
++        const small = std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(in[6 * R * D * 2 ..]));
++        for (small) |*v| v.* = r.float(f32) * 0.25;
++        try b.in.upload(0, std.mem.sliceAsBytes(in));
++    }
++    const w = try gpa.alloc(u16, p12.mixer.kinds * p12.mixer.columns + 384 * D);
++    defer gpa.free(w);
++    for ([_]usize{ 384, 128 }) |E| {
++        const g = w[0 .. E * D];
++        for (g) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @as(f16, @floatCast(r.floatNorm(f64) / 64))))) >> 16);
++        @memset(g[0..D], 0);
++        @memset(g[D..][0..D], 0x8000);
++        for (g[2 * D ..][0..D]) |*v| v.* = r.int(u16) & 0x807f; // subnormal numbers
++        for (0..E / 40) |i| g[(40 * i + 3) * D + r.uintLessThan(usize, D)] = 0x2a55; // values no code gives
++        try gate(&b, if (E == 384) "a made-up gate" else "a made-up draft gate", g);
++    }
++    const m = w[0 .. p12.mixer.kinds * p12.mixer.columns];
++    for (m) |*v| v.* = bf16(@floatCast(r.floatNorm(f64) / 32));
++    for (0..400) |i| m[r.uintLessThan(usize, m.len)] = if (i % 2 == 0) 0 else 0x4481;
++    for (0..30) |i| m[(i % 24) * p12.mixer.columns + 128 * 77 + i] = 0x8000;
++    try mixer(&b, "a made-up mixer", m);
++    for (files) |path| {
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(gpu.io, path, gpa, .limited(1 << 24));
++        defer gpa.free(bytes);
++        const name = std.fs.path.basename(path);
++        if (bytes.len == 384 * D * 2) {
++            const g = w[0 .. 384 * D];
++            for (g, 0..) |*v, i| v.* = bf16(@as(f16, @bitCast(std.mem.readInt(u16, bytes[2 * i ..][0..2], .little))));
++            try gate(&b, name, g);
++        } else if (bytes.len == m.len * 4) {
++            for (m, 0..) |*v, i| v.* = bf16(@bitCast(std.mem.readInt(u32, bytes[4 * i ..][0..4], .little)));
++            try mixer(&b, name, m);
++        } else return check.expect(false, "pack12: {s} is neither a gate nor a mixer", .{path});
++    }
++}
+diff --git a/zig/tests/cuda/dsv41_main.zig b/zig/tests/cuda/dsv41_main.zig
+index 38e36daa..88f64635 100644
+--- a/zig/tests/cuda/dsv41_main.zig
++++ b/zig/tests/cuda/dsv41_main.zig
+@@ -24,8 +24,10 @@ const release_bench = @import("deepseek_v41/release_bench.zig");
+ const router_eps = @import("deepseek_v41/router_eps.zig");
+ const topk_keys = @import("deepseek_v41/topk_keys.zig");
+ 
++const pack12_bits = @import("deepseek_v41/pack12_bits.zig");
+ const usage =
+     \\usage: tf-dsv41-test <command> [fixture dir]
++    \\  pack12-bits [slice ...]  TF_DSV41_PACK12: router and mHC kernels over 12-bit weights against BF16: every byte, both times
+     \\  symbols            load every DeepSeek-V4.1 fatbin and resolve every instance
+     \\  experts <dir>      decode chain: group, rot_in, x3ld (every setting) / upstream grouped / x3pf, epilogues, combine
+     \\  x3gm <dir>         fast prefill: rot, gate/up and down at every configuration (uniform and ragged), combine
+@@ -93,6 +95,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+         if (try replay_case.run(gpu, &k, try arg(rest, 0)) == .skipped) std.debug.print("SKIP no binding\n", .{});
+         return;
+     }
++    if (std.mem.eql(u8, cmd, "pack12-bits")) return pack12_bits.run(gpu, &k, rest);
+     if (std.mem.eql(u8, cmd, "kvsplit")) return kvsplit.run(gpu, &k);
+     if (std.mem.eql(u8, cmd, "exchanges")) return exchanges.run(gpu, &k);
+     if (std.mem.eql(u8, cmd, "attn-heads")) return attn_heads.run(gpu, &k);

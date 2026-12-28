@@ -902,6 +902,26 @@ class PrefillShare(ScriptTest):
                 self.assertIn("PREFILL_SHARE must be", out)
 
 
+class Pack12Weights(StartRestart):
+    """PACK12 forwards TF_DSV41_PACK12 to both containers when set; unset sends nothing."""
+
+    def test_unset_set_and_both_containers(self):
+        for extra, want in [
+            ({}, []),
+            ({"PACK12": ""}, []),
+            ({"PACK12": "3"}, ["TF_DSV41_PACK12=3"]),
+            ({"TF_DSV41_PACK12": "3"}, ["TF_DSV41_PACK12=3"]),
+            ({"TF_DSV41_PACK12": "3", "PACK12": "0"}, ["TF_DSV41_PACK12=0"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PACK12=")], want)
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "PACK12": "3"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_DSV41_PACK12="), 2, out)
+
+
 class EffortBudgets(StartRestart):
     """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
 
