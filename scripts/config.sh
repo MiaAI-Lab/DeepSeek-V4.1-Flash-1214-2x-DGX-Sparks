@@ -592,6 +592,7 @@ dsv41_engine_env() {
   [[ -z "${DENSE_GB10_MTP:-}" ]] || _out+=("TF_DSV41_DENSE_GB10_MTP=$DENSE_GB10_MTP")
   [[ -z "${DENSE_PDL:-}" ]] || _out+=("TF_DSV41_DENSE_PDL=$DENSE_PDL")
   [[ -z "$MHC_SITE_ROWS" ]] || _out+=("TF_DSV41_MHC_SITE_ROWS=$MHC_SITE_ROWS")
+  [[ -z "${FRONT_SPLIT:-${TF_DSV41_FRONT_SPLIT:-}}" ]] || _out+=("TF_DSV41_FRONT_SPLIT=${FRONT_SPLIT:-$TF_DSV41_FRONT_SPLIT}")
   [[ -z "$DSPARK_WIDTH" ]] || _out+=("TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH")
   [[ -z "${DSPARK_NARROW:-}" ]] || _out+=("TF_DSV41_DSPARK_NARROW=$DSPARK_NARROW")
   [[ -z "$DRAFT_ALPHA" ]] || _out+=("TF_DSV41_DRAFT_ALPHA=$DRAFT_ALPHA")

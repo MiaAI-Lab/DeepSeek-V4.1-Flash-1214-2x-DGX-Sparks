@@ -1,0 +1,1383 @@
+Subject: [PATCH] dsv41: 0750 two ranks share the mHC sums and the KV projection of small windows (TF_DSV41_FRONT_SPLIT, off)
+
+In a decode window both ranks compute the same mHC sums and the same KV projection. TF_DSV41_FRONT_SPLIT shares them out
+in windows of up to 16 rows on two ranks. Every column is computed once, at the K split of the whole group, so the bits stay.
+
+- mhc: each rank adds up its part of the mHC outputs and sends the finished numbers behind the rows of the next exchange.
+- wkv: half of the KV projection a rank, in the 32 layers without an indexer, gathered on the side stream.
+- mhc,wkv: both. all: both and half of wq_a, behind one exchange of its own a layer. probe: only that exchange, to time it.
+
+Needs TF_DSV41_R1=1, TF_DSV41_KV_NORM_STORE=1 and TF_DSV41_MHC_DEFER=1, without TF_DSV41_COEF_LATE; else the windows stay
+whole and the log says why. Unset, every launch and argument stays. Both ranks must set the same.
+Two new kernels in dsv41_mhc: rebuild that image.
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 97d6966d..9e5b6b49 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -426,6 +426,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_FLOOR_REFUSE_S` | tool, test | other |
+ | `TF_DSV41_FORMS_INPLACE` | tool, test | other |
+ | `TF_DSV41_FRONT_ONCE` | tool, test | other |
++| `TF_DSV41_FRONT_SPLIT` | tool, test | other |
+ | `TF_DSV41_FRONT_STAGE` | tool, test | other |
+ | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
+ | `TF_DSV41_GEN_STREAMS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 1a5e3aa8..d8367743 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -645,6 +645,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
++| `TF_DSV41_FRONT_SPLIT` | 0 or off, probe, mhc, wkv, `mhc,wkv` (both of them) or all (case-insensitive; default off; the same value on both ranks). In decode windows of up to 16 rows on two ranks: `mhc` has each rank add up only its part of the mHC outputs and send the finished numbers with the next exchange, `wkv` halves the KV projection of the 32 layers without an indexer and gathers it on the side stream, `all` does both and halves `wq_a` too, behind one exchange of its own a layer. The same bits. `probe`, for measuring, adds only that exchange. Needs `TF_DSV41_R1=1`, `TF_DSV41_KV_NORM_STORE=1` and `TF_DSV41_MHC_DEFER=1`, else it has no effect and the log says why. With `mhc`, `mhc,wkv` and `all` the start refuses `TF_DSV41_PACK12=2` and `=3` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_PF_DENSE` | off or 0 or no or false or fused (case-insensitive) |
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+index 2f3367a4..7044d679 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+@@ -504,6 +504,8 @@ __global__ void __launch_bounds__(NT, 4) boundary_kernel(const Args a) {
+     finish<MIX>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
+ }
+ 
++#include "mhc_part.cuh"
++
+ template <bool POST, int COLL, bool MIX, bool ALL4, bool FN32>
+ cudaError_t launch_one(const Args& a, cudaStream_t stream, bool tail = false) {
+     const dim3 grid(NB, ALL4 ? 1 : 4);
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_part.cuh b/zig/kernels/cuda/deepseek_v41/mhc_part.cuh
+new file mode 100644
+index 00000000..8cd8e1fe
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/mhc_part.cuh
+@@ -0,0 +1,123 @@
++// TF_DSV41_FRONT_SPLIT: a boundary site that loads and sums only this rank's mixing outputs, inside namespace dsv41_mhc
++#pragma once
++// PART 1: kinds [8, 24), the 16 mixing weights; PART 2: kinds [0, 8), pre and post. Kinds 24 and 25 on both ranks.
++template <int PART> __host__ __device__ constexpr int part_first() { return PART == 1 ? 8 : 0; }
++template <int PART> __host__ __device__ constexpr int part_kinds() { return PART == 1 ? 16 : 8; }
++
++// chains() over the owned kinds: chain c -> row c / K, its q-th kind; each sum keeps the order of a whole launch
++template <int PART, int NS>
++__device__ __forceinline__ void part_chains(const Args& a, const uint16_t* xs, const uint16_t* cs, const uint16_t* fns,
++                                            int K, int nch, int b, int jp, int t) {
++    constexpr int KN = part_kinds<PART>();
++    const uint16_t* src[NS];
++    const uint16_t* wr[NS];
++    int row[NS], kind[NS];
++    float acc[NS];
++#pragma unroll
++    for (int s = 0; s < NS; ++s) {
++        const int cc = min(t + s * NT, nch - 1), q = cc % K;
++        row[s] = cc / K;
++        kind[s] = q < KN ? part_first<PART>() + q : NMIX + q - KN;
++        src[s] = (kind[s] == 25 ? cs : xs) + row[s] * PB;
++        wr[s] = q < KN ? fns + q * PB : src[s];
++        acc[s] = 0.0f;
++    }
++#pragma unroll
++    for (int k8 = 0; k8 < G8; ++k8) {
++#pragma unroll
++        for (int s = 0; s < NS; ++s) {
++            float v[8], w[8];
++            widen8(*reinterpret_cast<const uint4*>(src[s] + k8 * 8), v);
++            widen8(*reinterpret_cast<const uint4*>(wr[s] + k8 * 8), w);
++#pragma unroll
++            for (int i = 0; i < 8; ++i) acc[s] = __fmaf_rn(v[i], w[i], acc[s]);
++        }
++    }
++#pragma unroll
++    for (int s = 0; s < NS; ++s)
++        if (t + s * NT < nch) a.part[((row[s] * 4 + jp) * NB + b) * PW + kind[s]] = acc[s];
++}
++
++// boundary_kernel<true, 2, true, false, false, true> with PART's fn rows alone; needs the deferred coefficient launch
++template <int PART>
++__global__ void __launch_bounds__(NT, 4) part_kernel(const Args a) {
++    constexpr int KN = part_kinds<PART>(), FV = KN * G8 / NT;
++    extern __shared__ float4 dyn[];
++    __shared__ __align__(16) unsigned char sm[Smem<false, true, true>::BYTES];
++    const int b = blockIdx.x, j = blockIdx.y, t = threadIdx.x, R = a.R;
++    const bool lead = j == 0;
++    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);
++    uint16_t* cs = xs + MAXR * PB;
++    uint16_t* fns = cs + MAXR * PB;
++    uint4 fr[FV];
++#pragma unroll
++    for (int i = 0; i < FV; ++i) {
++        const int v = t + i * NT, m = part_first<PART>() + v / G8, q = v % G8;
++        fr[i] = ld_stream(static_cast<const char*>(a.fn) + (static_cast<long long>(m) * 4 * D + j * D + b * CB) * 2 + q * 16);
++    }
++    // phase A: the post, the collapsed row, the taps
++    for (int w = t; w < R * G8; w += NT) {
++        const int r = w / G8, q = w % G8, col = b * CB + q * 8;
++        const uint16_t* xr = a.x + static_cast<long long>(r) * a.xs + col;
++        const uint16_t* gp = static_cast<const uint16_t*>(a.g) + static_cast<long long>(r) * D + col;
++        float x[4][8], vj[8], br[8], gv[8];
++#pragma unroll
++        for (int s = 0; s < 4; ++s) widen8(ld_plain(xr + s * D), x[s]);
++        load8f(gp, true, br);
++        for (int rk = 1; rk < a.world; ++rk) {
++            load8f(gp + rk * a.gr, true, gv);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) br[k] = __fadd_rn(br[k], gv[k]);
++        }
++#pragma unroll
++        for (int k = 0; k < 8; ++k) br[k] = bfr(br[k]);
++        uint16_t* xo = a.xout + static_cast<long long>(r) * 4 * D + col;
++        if (!lead) {
++            post1(a, r, j, br, x, vj);
++            const uint4 vp = pack8(vj);
++            *reinterpret_cast<uint4*>(xo + j * D) = vp;
++            *reinterpret_cast<uint4*>(xs + r * PB + q * 8) = vp;
++            continue;
++        }
++        float y[4][8], cv[8];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) post1(a, r, i, br, x, y[i]);
++        const uint4 y0 = pack8(y[0]);
++        *reinterpret_cast<uint4*>(xo) = y0;
++        *reinterpret_cast<uint4*>(xs + r * PB + q * 8) = y0;
++        const float q0 = __ldg(a.pre + r * 4), q1 = __ldg(a.pre + r * 4 + 1);
++        const float q2 = __ldg(a.pre + r * 4 + 2), q3 = __ldg(a.pre + r * 4 + 3);
++#pragma unroll
++        for (int k = 0; k < 8; ++k)
++            cv[k] = bfr(__fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(q0, y[0][k]), __fmul_rn(q1, y[1][k])),
++                                            __fmul_rn(q2, y[2][k])), __fmul_rn(q3, y[3][k])));
++        const uint4 cp = pack8(cv);
++        *reinterpret_cast<uint4*>(a.c + static_cast<long long>(r) * D + col) = cp;
++        *reinterpret_cast<uint4*>(cs + r * PB + q * 8) = cp;
++        if (a.tap != nullptr) {
++#pragma unroll
++            for (int k = 0; k < 8; ++k)
++                cv[k] = bfr(__fmul_rn(__fadd_rn(__fadd_rn(__fadd_rn(y[0][k], y[1][k]), y[2][k]), y[3][k]), 0.25f));
++            *reinterpret_cast<uint4*>(a.tap + static_cast<long long>(r) * a.ts + col) = pack8(cv);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < FV; ++i) {
++        const int v = t + i * NT;
++        reinterpret_cast<uint4*>(fns)[(v / G8) * (PB / 8) + v % G8] = fr[i];
++    }
++    __syncthreads();
++    // phase B: the owned chains and the two square sums
++    const int K = KN + 1 + (lead ? 1 : 0), nch = R * K;
++    switch ((nch + NT - 1) / NT) {
++    case 1: part_chains<PART, 1>(a, xs, cs, fns, K, nch, b, j, t); break;
++    case 2: part_chains<PART, 2>(a, xs, cs, fns, K, nch, b, j, t); break;
++    case 3: part_chains<PART, 3>(a, xs, cs, fns, K, nch, b, j, t); break;
++    default: break;
++    }
++    __threadfence();
++    __syncthreads();
++    tail<true>(a, reinterpret_cast<float*>(dyn), reinterpret_cast<float4*>(sm), t);
++}
++template __global__ void part_kernel<1>(const Args);
++template __global__ void part_kernel<2>(const Args);
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 8543d47a..6c0f125d 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -21,6 +21,8 @@ fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32,
+ 
+ // Launch geometry from the wrappers, then registers, static bytes and the compiled thread bound.
+ const entries = [_]Entry{
++    entry("dsv41_mhc", "_ZN9dsv41_mhc11part_kernelILi1EEEvNS_4ArgsE", 128, 2048, 1, false, 108, 20656, 128),
++    entry("dsv41_mhc", "_ZN9dsv41_mhc11part_kernelILi2EEEvNS_4ArgsE", 128, 2048, 1, false, 102, 20656, 128),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0a497206..1c253cca 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -11,6 +11,7 @@ const float_linear = @import("float_linear.zig");
+ const partition = @import("partition.zig");
+ const block_attn = @import("block_attn.zig");
+ const block_index = @import("block_index.zig");
++const front_split = @import("front_split.zig");
+ const Config = config.Config;
+ const Arg = calls.Arg;
+ const Named = calls.Named;
+@@ -225,6 +226,8 @@ pub const Emitter = struct {
+     /// DSpark selective MoE pruning context (set by dspark_emit.zig around moe.moe): final layer flag & per-slot width
+     ds_moe_final: bool = false,
+     ds_row_stride: i64 = 0,
++    /// TF_DSV41_FRONT_SPLIT (front_split.zig)
++    fs: front_split.State = .{},
+ 
+     pub fn fmt(e: *Emitter, comptime f: []const u8, args: anytype) ![]const u8 {
+         return std.fmt.allocPrint(e.a, f, args);
+@@ -424,7 +427,18 @@ pub const Emitter = struct {
+     }
+ 
+     /// One projection of a fused group: weight prefix, input, output (a whole buffer; `col` its first column), K x N.
+-    pub const Proj = struct { w: []const u8, x: Arg, y: Arg, col: usize = 0, k: usize, n: usize };
++    pub const Proj = struct {
++        w: []const u8,
++        x: Arg,
++        y: Arg,
++        col: usize = 0,
++        k: usize,
++        n: usize,
++        /// the first of the `n` columns in the whole projection (a part of one: whole 128-column blocks)
++        lo: usize = 0,
++        /// the K split and warps of the whole group a part belongs to
++        split: ?[2]usize = null,
++    };
+ 
+     /// `r1`'s RMS_FOLD: rot_in norms its rows itself (rms(x, w, eps), rmsnorm's order) before the rotation.
+     pub const Norm = struct { w: Arg, eps: f64 };
+@@ -492,27 +506,8 @@ pub const Emitter = struct {
+         }
+         const m: usize = @intCast(e.n);
+         const segs = try e.a.alloc(dense.Seg, ps.len);
+-        var total_nb: usize = 0;
+-        var all_gb10 = denseGb10Enabled() and m <= 64;
+-        const mtp_gb10 = denseGb10MtpEnabled();
+-        for (ps) |p| {
+-            total_nb += p.n / 128;
+-            const k2 = try e.w.k2(p.w);
+-            if (k2 != 10 and !(mtp_gb10 and k2 == 8)) all_gb10 = false;
+-        }
+-        for (ps, segs, 0..) |p, *s, i| {
+-            const k2 = try e.w.k2(p.w);
+-            var pl = dense.plan(p.k, p.n);
+-            if (all_gb10 and total_nb >= 10) {
+-                const kt = p.k / 16;
+-                var sk: usize = 1;
+-                while (total_nb * sk < 28 and sk < 8) sk *= 2;
+-                if (kt % (sk * 8) == 0) {
+-                    const pw = kt / (sk * 8);
+-                    if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
+-                }
+-            }
+-            s.* = .{ .k = p.k, .n = p.n, .k2 = k2, .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
++        for (ps, try e.kSplits(ps), segs, 0..) |p, pl, *s, i| {
++            s.* = .{ .k = p.k, .n = p.n, .k2 = try e.w.k2(p.w), .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+         }
+         const lay = try dense.layout(segs, m);
+         const pdl = densePdlEnabled();
+@@ -548,6 +543,10 @@ pub const Emitter = struct {
+                 const p = ps[si];
+                 T[j] = try e.words(p.w, @intCast(p.k), @intCast(p.n), "lanes");
+                 svh[j] = try e.weight("{s}.svh", .{p.w}, .f16, &.{@intCast(p.n)});
++                if (p.lo > 0) {
++                    T[j].t.offset = 4 * @as(i64, @intCast(p.lo / 128)) * T[j].t.stride[0];
++                    svh[j].t.offset = 2 * @as(i64, @intCast(p.lo));
++                }
+                 ys[j] = p.y;
+                 const st = dense.strides(s.k, s.k2);
+                 try meta.appendSlice(e.a, &.{ @intCast(s.k), @intCast(s.n), @intCast(s.sk), @intCast(s.wk), st[0], st[1], @intCast(lay.xh_off[si]), @intCast(lay.z_off[si]), @intCast(lay.c_off[si]), @intCast(s.col), @intCast(l.p0[j]) });
+@@ -571,6 +570,33 @@ pub const Emitter = struct {
+         }
+     }
+ 
++    /// Each projection's (K splits, warps): the group's blocks decide, and with them the order of the sums.
++    pub fn kSplits(e: *Emitter, ps: []const Proj) ![][2]usize {
++        const out = try e.a.alloc([2]usize, ps.len);
++        var total_nb: usize = 0;
++        var all_gb10 = denseGb10Enabled() and e.n <= 64;
++        const mtp_gb10 = denseGb10MtpEnabled();
++        for (ps) |p| {
++            total_nb += p.n / 128;
++            const k2 = try e.w.k2(p.w);
++            if (k2 != 10 and !(mtp_gb10 and k2 == 8)) all_gb10 = false;
++        }
++        for (ps, out) |p, *split| {
++            var pl = dense.plan(p.k, p.n);
++            if (all_gb10 and total_nb >= 10) {
++                const kt = p.k / 16;
++                var sk: usize = 1;
++                while (total_nb * sk < 28 and sk < 8) sk *= 2;
++                if (kt % (sk * 8) == 0) {
++                    const pw = kt / (sk * 8);
++                    if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
++                }
++            }
++            split.* = p.split orelse pl;
++        }
++        return out;
++    }
++
+     /// Upstream's rot_in + linear: one projection, its trellis as strips unless one 128-column block.
+     pub fn upstream(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
+         return e.upstreamMode(w, x, k, n, y, false);
+@@ -718,6 +744,7 @@ pub const Emitter = struct {
+         try e.glue("positions", &.{ try e.pos(), try e.buf("w.pos64", .{}, .i64, &.{e.n}), try e.buf("w.lo", .{}, .i32, &.{e.n}) });
+         if (embedding) try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden }) });
+         const entry: moe.Mode = if (embedding) .site1 else .site2;
++        e.fs = front_split.begin(e);
+         for (layers, 0..) |L, i| {
+             if (i > 0) e.begin = .layer;
+             e.layer_ratio = e.cfg.compressRatio(L);
+@@ -730,7 +757,8 @@ pub const Emitter = struct {
+             try e.attention(L);
+             try e.prefetchF(L);
+             const D: i64 = e.cfg.hidden;
+-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++            try e.glue("exchange", &(try front_split.exchange(e, "L.part", "w.recv.attn")));
++            e.fs.ffn = if (i + 1 < layers.len) !e.cfg.isEngram(layers[i + 1]) else head;
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+             if (i + 1 < layers.len) {
+@@ -740,7 +768,7 @@ pub const Emitter = struct {
+             }
+             // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+             if (e.o.r1)
+-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
++                try e.glue("exchange", &(try front_split.exchange(e, "L.moe", "w.recv.moe")))
+             else
+                 try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             if (e.o.trace) {
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 23ac2f5b..fce9f3d6 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -2,6 +2,7 @@
+ 
+ const calls = @import("block_calls.zig");
+ const block = @import("block.zig");
++const front_split = @import("front_split.zig");
+ const Arg = calls.Arg;
+ const Pool = block.Pool;
+ const Emitter = block.Emitter;
+@@ -142,8 +143,8 @@ pub fn kvNormStoreOn(e: *const Emitter) bool {
+ 
+ pub fn normStore(e: *Emitter, x: Arg, w: Arg, v: Arg, s: Arg, p: Arg, sl: Arg, ring: i64, rows: bool) !void {
+     try e.ext("tf_dsv41_kv_glue_v1.norm_store", &.{
+-        x,              w,            try e.ropeTable(), v,           s,                     p,                        sl,
+-        .{ .i = 512 },  .{ .i = 64 }, .{ .i = 576 },     .{ .i = 8 }, .{ .f = 1.0 / 512.0 }, .{ .f = dec(e.cfg.eps) }, .{ .i = ring },
++        x,                       w,            try e.ropeTable(), v,           s,                     p,                        sl,
++        .{ .i = x.t.stride[0] }, .{ .i = 64 }, .{ .i = 576 },     .{ .i = 8 }, .{ .f = 1.0 / 512.0 }, .{ .f = dec(e.cfg.eps) }, .{ .i = ring },
+         .{ .b = rows },
+     });
+ }
+@@ -212,8 +213,8 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     e.onMain();
+     // x group: wq_a, wkv (+ the compressor's on a KV source)
+     const xg = try e.xGroup(L);
+-    const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
+-    const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
++    var qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    var kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
+     const cw: i64 = if (ratio == 2) 2 * hd else hd;
+     // a KV source's compressor projection outlives its layer: keep() carries the accepted row (ratio 2)
+     const comp = if (ratio == 2) try e.buf("w.L{d}.comp", .{L}, .bf16, &.{ n, cw }) else try e.buf("L.comp", .{}, .bf16, &.{ n, cw });
+@@ -233,7 +234,13 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         ps[fused_n] = p;
+         fused_n += 1;
+     }
+-    if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
++    var kv_late = false; // TF_DSV41_FRONT_SPLIT=wkv: the store's own stream gathers the rows first
++    if (fused_n > 0) {
++        const got = try front_split.front(e, L, ps[0..fused_n], qa, kv);
++        qa = got.qa;
++        kv = got.kv;
++        kv_late = got.late;
++    }
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
+     // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
+@@ -251,6 +258,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     });
+     if (!indexer) {
+         e.fork();
++        if (kv_late) try front_split.gather(e, kv);
+         try e.swaStore(L, kv, kvn); // `r1` (RMS_FOLD): its kv_norm with it, on the side
+         e.onMain();
+     }
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 6d1e8ce0..f828f7cb 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -6,11 +6,13 @@ const block = @import("block.zig");
+ const E = block.Emitter;
+ const Arg = calls.Arg;
+ const wide = @import("block_wide.zig");
++const front_split = @import("front_split.zig");
+ 
+ /// mhc_cuda.run modes: first site (no post), boundary (post, collapse 2, mix), final norm (post, collapse 2, no mix).
+ pub const Mode = enum(i64) { boundary = 0, site1 = 1, site2 = 2, final = 3 };
+ 
+ fn coefs(e: *E, set: u1) ![3]Arg {
++    if (set == e.coef) if (e.fs.from) |role| return front_split.received(e, role);
+     return .{
+         try e.buf("w.c{d}.pre", .{set}, .f32, &.{ e.n, 4 }),
+         try e.buf("w.c{d}.post", .{set}, .f32, &.{ e.n, 4 }),
+@@ -35,7 +37,7 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+     const b0 = try e.empty(.bf16);
+     const x = try e.streams();
+     const prev = try coefs(e, e.coef);
+-    const next = try coefs(e, 1 - e.coef);
++    var next = try coefs(e, 1 - e.coef);
+     var nw: Arg = undefined;
+     var hc = [3]Arg{ b0, f0, f0 };
+     if (layer) |L| {
+@@ -65,12 +67,17 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+     const proj_scope_ok = (e.o.mhc_proj_defer < 10) or (if (layer) |L| L < e.cfg.layers else false);
+     const proj_rows_ok = (e.n >= e.o.mhc_proj_min_rows);
+     const use_proj_defer = (proj_mode > 0 and proj_scope_ok and proj_rows_ok and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
++    const attn_site = std.mem.eql(u8, which, "hc_attn");
++    const partials = if (post) try front_split.partials(e, if (std.mem.eql(u8, which, "hc_ffn")) "w.recv.attn" else "w.recv.moe") else b0;
++    e.fs.from = null;
++    const part = if (use_proj_defer) 0 else front_split.mhcPart(e, attn_site, mode == .boundary and !in_place);
++    if (part > 0) next = try front_split.sent(e, attn_site, next);
+     if (use_proj_defer) {
+         // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+         // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+         try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+             x,                                                                                                                     xout,
+-            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }),     prev[1],
++            partials,                                     prev[1],
+             prev[2],                                                                                                               prev[0],
+             b0,                                                                                                                    f0,
+             f0,                                                                                                                    try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+@@ -101,19 +108,19 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         return;
+     }
+     try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+-        x,                                                                                                                                   xout,
++        x,                                            xout,
+         // the exchange that ran last: the attention's partials at the FFN site, the MoE's at the next attention / final
+-        if (post) try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }) else b0, if (post) prev[1] else f0,
+-        if (post) prev[2] else f0,                                                                                                           if (post or mode == .site2) prev[0] else f0,
+-        hc[0],                                                                                                                               hc[1],
+-        hc[2],                                                                                                                               try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+-        try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                                        tap,
+-        nw,                                                                                                                                  try e.buf("w.out", .{}, .bf16, &.{ n, D }),
+-        if (mix) next[0] else f0,                                                                                                            if (mix) next[1] else f0,
+-        if (mix) next[2] else f0,                                                                                                            try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
+-        .{ .i = n },                                                                                                                         .{ .i = @backingInt(mode) },
+-        .{ .f = E.dec(e.cfg.eps) },                                                                                                          .{ .f = E.dec(e.cfg.hc_eps) },
+-        .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                                                .{ .i = e.cfg.hc_sinkhorn_iters },
++        partials,                                     if (post) prev[1] else f0,
++        if (post) prev[2] else f0,                    if (post or mode == .site2) prev[0] else f0,
++        hc[0],                                        hc[1],
++        hc[2],                                        try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
++        try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }), tap,
++        nw,                                           try e.buf("w.out", .{}, .bf16, &.{ n, D }),
++        if (mix) next[0] else f0,                     if (mix) next[1] else f0,
++        if (mix) next[2] else f0,                     try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
++        .{ .i = n },                                  .{ .i = @backingInt(mode) },
++        .{ .f = E.dec(e.cfg.eps) },                   .{ .f = E.dec(e.cfg.hc_eps) },
++        .{ .f = E.dec(e.cfg.hc_post_alpha) },         .{ .i = e.cfg.hc_sinkhorn_iters },
+     });
+     if (e.o.r1) {
+         // MHC_TAIL (parallel finish) and MHC_DEFER (a mixing site's coefficients as their own launch, joined later)
+@@ -123,6 +130,10 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         more[last.args.len] = .{ .arg = .{ .i = e.o.mhc_spin } };
+         more[last.args.len + 1] = .{ .arg = .{ .i = @intFromBool(mix) } };
+         last.args = more;
++        if (part > 0) {
++            try e.appendLast(&.{.{ .i = part }});
++            e.fs.from = if (attn_site) "w.recv.attn" else "w.recv.moe";
++        }
+         if (mix and e.o.mhc_defer) {
+             e.df_side = true; // MHC_DEFER: on the deferred stream, the next mHC call joins it
+             e.df_pending = true;
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 92127092..19ab8834 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -33,6 +33,29 @@ pub fn linSrcs(e: *Emitter, out: *std.ArrayList(L2Src), ws: []const []const u8,
+     for (ws, ks, ns) |w, k, n| if (!e.w.plain(w)) try out.append(e.a, .{ .kind = .words, .name = w, .bytes = try e.trellisBytes(w, k, n) });
+ }
+ 
++/// The x group's sources; with TF_DSV41_FRONT_SPLIT the words of this rank's blocks alone.
++fn xSrcs(e: *Emitter, L: u32, out: *std.ArrayList(L2Src)) !void {
++    const front_split = @import("front_split.zig");
++    const xg = try e.xGroup(L);
++    const from = out.items.len;
++    try e.linSrcs(out, xg.ws, xg.ks, xg.ns);
++    if (!front_split.splits(e, L)) return;
++    var kept = from;
++    for (out.items[from..]) |src| {
++        var x = src;
++        if (x.kind == .words) for (xg.ws[0..2], xg.ns[0..2], 0..) |w, n, i| if (std.mem.eql(u8, x.name, w)) {
++            const c = front_split.columns(e, i);
++            const block_bytes = @divExact(src.bytes, @as(u64, @intCast(@divExact(n, 128))));
++            x.offset = @as(u64, @intCast(@divExact(c[0], 128))) * block_bytes;
++            x.bytes = @as(u64, @intCast(@divExact(c[1] - c[0], 128))) * block_bytes;
++        };
++        if (x.bytes == 0) continue;
++        out.items[kept] = x;
++        kept += 1;
++    }
++    out.shrinkRetainingCapacity(kept);
++}
++
+ /// Site `site`'s sources: "o" and "f" of block `L`, "x" of the block before `L` (its table is "s.L<L>.pf.x").
+ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+     var out: std.ArrayList(L2Src) = .empty;
+@@ -85,8 +108,7 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+             }
+         },
+         .x => {
+-            const xg = try e.xGroup(L);
+-            try e.linSrcs(&out, xg.ws, xg.ks, xg.ns);
++            try xSrcs(e, L, &out);
+             const qg = try e.qGroup(L);
+             const reorder = blk: {
+                 const raw = std.c.getenv("TF_DSV41_L2PF_X_REORDER") orelse break :blk true;
+@@ -111,8 +133,7 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+ /// Site "x" for an indexer layer whose indexer is skipped at short context: xGroup + wq_b only (omits unused ix_wq_b).
+ pub fn l2pfSourcesNoIx(e: *Emitter, L: u32) ![]const L2Src {
+     var out: std.ArrayList(L2Src) = .empty;
+-    const xg = try e.xGroup(L);
+-    try e.linSrcs(&out, xg.ws, xg.ks, xg.ns);
++    try xSrcs(e, L, &out);
+     const qg = try e.qGroup(L);
+     if (qg.ws.len > 0) try e.linSrcs(&out, qg.ws[0..1], qg.ks[0..1], qg.ns[0..1]);
+     return out.items;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 14e5d9e8..689f31e7 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -20,6 +20,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.mhc) |row| for (row) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     note(f.mhc_coef, o.mhc.NT, 0, 1);
+     note(f.mhc_proj_coef, o.mhc.NT, 0, 1);
++    for (f.mhc_part) |fun| note(fun, o.mhc.NT, o.mhc.MAXR * o.mhc.ROWB, 1);
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 67c0399d..0e10db52 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,10 +227,23 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        var wire = protocol.imageWire(vision.images, vision.bias);
++        wire = protocol.withSetting(wire, protocol.front_split_bit, @backingInt(try @import("front_split.zig").read()));
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_FRONT_SPLIT must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
++        if (try @import("front_split.zig").read() != .off) {
++            const Env = struct {
++                fn get(name: [:0]const u8) ?[]const u8 {
++                    return @import("sys").environment.Process.get(.{}, name);
++                }
++            };
++            protocol.agree(&m.session.plan, @import("front_split.zig").settingsWire(&Env.get)) catch |err| {
++                std.log.err("session preflight failed ({s}): with TF_DSV41_FRONT_SPLIT every TF_DSV41_MHC_, KV_ and BRANCHES setting must be the same on both ranks", .{@errorName(err)});
++                return err;
++            };
++        }
+         if (vision.images and !cuda_stage.isStaged(o))
+             try @import("image_opts.zig").admitPrefill(o.own_prefill);
+         var so = try sg.optionsFromEnv();
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..b5af99a5 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("front_split_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4182666e..9cb81d47 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 132, 75, 45, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index bfbd0bf8..a7e6f73d 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -211,6 +211,7 @@ pub const Forward = struct {
+     pub fn plan(f: *Forward, buckets: []const u32) !buffers.Plan {
+         var p: buffers.Plan = .{ .a = f.arena.allocator() };
+         for (buckets) |n| try p.add(try f.program(n));
++        try @import("front_split.zig").planWhole(f, &p, buckets);
+         if (f.stage_rank == null and !f.front_stage)
+             try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
+         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 7270934a..3acc9644 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -94,6 +94,13 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         }
+         return;
+     }
++    if (std.mem.eql(u8, step, "front_gather")) {
++        const t = [_]calls.Tensor{ c.args[0].arg.t, c.args[1].arg.t, c.args[2].arg.t };
++        const rows: usize = @intCast(t[0].shape[0]);
++        const cols: usize = @intCast(t[0].shape[1]);
++        if (numel(t[2]) != f.comm.world() * rows * cols) return error.BadGlue;
++        return @import("front_split.zig").runGather(f.comm, k, s, .{ try r.tensorAddr(t[0]), try r.tensorAddr(t[1]), try r.tensorAddr(t[2]) }, rows, cols);
++    }
+     const p = f.slot.pending.?;
+     const D: usize = f.cfg.hidden;
+     const W: usize = f.comm.world();
+diff --git a/zig/src/families/deepseek_v41/front_split.zig b/zig/src/families/deepseek_v41/front_split.zig
+new file mode 100644
+index 00000000..5e8144e0
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/front_split.zig
+@@ -0,0 +1,245 @@
++//! TF_DSV41_FRONT_SPLIT: two ranks share what both compute alike before the attention, and mHC's sums by output.
++
++const std = @import("std");
++const calls = @import("block_calls.zig");
++const block = @import("block.zig");
++const Arg = calls.Arg;
++const E = block.Emitter;
++
++/// probe: the exchange `all` adds and nothing else; mhc, wkv: that part alone; all: mhc, wkv and wq_a; mhc_wkv: both
++/// parts without wq_a, so without an exchange on the main stream.
++pub const Mode = enum(u8) { off, probe, mhc, wkv, all, mhc_wkv };
++
++/// Set once at startup (serve_knobs_apply.zig), after both ranks agreed; outside block.Options, which names sessions.
++pub var mode: Mode = .off;
++
++/// Rows a split window holds at most; wider ones run whole.
++pub const rows_max: i64 = 16;
++/// Bytes a row the coefficients take behind an exchange: rank 0's comb [16], rank 1's pre [4] and post [4], fp32.
++pub const tail_bytes: i64 = 64;
++
++pub fn read() !Mode {
++    return @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_FRONT_SPLIT", 0)));
++}
++
++/// What a decode window's emission carries between its sites.
++pub const State = struct {
++    /// a decode window of at most `rows_max` rows whose settings allow the split
++    on: bool = false,
++    /// the layer's FFN site may leave its coefficients behind the MoE exchange (no Engram block reads them next)
++    ffn: bool = false,
++    /// the receive buffer that holds the current coefficients behind its rows; null: "w.c<i>"
++    from: ?[]const u8 = null,
++};
++
++/// Why this configuration cannot split; null: it can.
++pub fn problem(cfg: *const @import("config.zig").Config, o: block.Options) ?[]const u8 {
++    if (o.world != 2) return "it needs exactly two ranks";
++    if (o.format != .exl3) return "it needs the EXL3 checkpoint";
++    if (!o.r1 or !o.kv_norm_store or cfg.head_dim != 512) return "it needs TF_DSV41_R1=1 and TF_DSV41_KV_NORM_STORE=1";
++    if (!o.mhc_defer or o.mhc_defer_hold or o.coef_late) return "it needs TF_DSV41_MHC_DEFER=1 without _DEFER_AT and _COEF_LATE";
++    if (o.front_stage) return "a front stage hands its coefficients on";
++    if ((cfg.q_lora + cfg.head_dim) % 256 != 0) return "the projections' blocks do not halve";
++    return null;
++}
++
++/// The state a decode window over `cfg` starts with.
++pub fn begin(e: *const E) State {
++    return .{ .on = mode != .off and e.n <= rows_max and !e.o.trace and problem(e.cfg, e.o) == null };
++}
++
++fn takes(m: Mode) bool {
++    return mode == m or mode == .all or (mode == .mhc_wkv and (m == .mhc or m == .wkv));
++}
++
++/// `wkv` is shared and `wq_a` stays whole: the halves are gathered beside the attention, on the store's stream.
++fn kvOnly() bool {
++    return mode == .wkv or mode == .mhc_wkv;
++}
++
++/// Layer `L` computes only this rank's blocks of `wkv` (and with `all` of `wq_a`).
++pub fn splits(e: *const E, L: u32) bool {
++    if (!takes(.wkv)) return false;
++    return projections(e, L) and (mode == .all or !indexer(e, L));
++}
++
++fn indexer(e: *const E, L: u32) bool {
++    const md = e.cfg.mode(L);
++    return md == .full or md == .reindex;
++}
++
++/// Both projections are trellises, and no reader of the query rows needs them packed.
++fn projections(e: *const E, L: u32) bool {
++    if (!e.cfg.isBackbone(L) or problem(e.cfg, e.o) != null) return false;
++    var nb: [3][48]u8 = undefined;
++    for ([_][]const u8{ "wq_a", "wkv", "ix_wq_b" }, 0..) |name, i| {
++        const w = std.fmt.bufPrint(&nb[i], "L{d}.attn.{s}", .{ L, name }) catch return false;
++        if (e.w.plain(w)) return false;
++    }
++    return true;
++}
++
++/// This rank's part of the front: columns [lo, hi) of wq_a's and wkv's outputs laid side by side.
++fn owned(e: *const E) [2]i64 {
++    const q: i64 = e.cfg.q_lora;
++    const all = q + e.cfg.head_dim;
++    const r: i64 = e.o.rank;
++    if (kvOnly()) return .{ q + r * @divExact(e.cfg.head_dim, 2), q + (r + 1) * @divExact(e.cfg.head_dim, 2) };
++    return .{ r * @divExact(all, 2), (r + 1) * @divExact(all, 2) };
++}
++
++/// Columns a rank adds to the front's exchange.
++fn shared(e: *const E) i64 {
++    return @divExact(if (kvOnly()) @as(i64, e.cfg.head_dim) else @as(i64, e.cfg.q_lora) + e.cfg.head_dim, 2);
++}
++
++/// Projection `i` (0: wq_a, 1: wkv) of the front: the columns of its output this rank computes.
++pub fn columns(e: *const E, i: usize) [2]i64 {
++    const at: i64 = if (i == 0) 0 else e.cfg.q_lora;
++    const n: i64 = if (i == 0) e.cfg.q_lora else e.cfg.head_dim;
++    if (kvOnly() and i == 0) return .{ 0, n };
++    const o = owned(e);
++    return .{ @max(0, @min(n, o[0] - at)), @max(0, @min(n, o[1] - at)) };
++}
++
++pub const Front = struct { qa: Arg, kv: Arg, late: bool = false };
++
++/// The x group `ps` (wq_a, wkv): whole, or this rank's blocks at the whole group's K split, then the exchange.
++pub fn front(e: *E, L: u32, ps: []const E.Proj, qa: Arg, kv: Arg) !Front {
++    if (!e.fs.on or !splits(e, L) or ps.len != 2) {
++        try e.fused("x", ps);
++        if (e.fs.on and mode == .probe and projections(e, L)) try gather(e, try e.buf("L.fs.probe", .{}, .bf16, &.{ e.n, 2 * shared(e) }));
++        return .{ .qa = qa, .kv = kv };
++    }
++    const c = shared(e);
++    const part = try e.buf("L.fs.part", .{}, .bf16, &.{ e.n, c });
++    const whole = try e.kSplits(ps);
++    var own: [2]E.Proj = undefined;
++    var n: usize = 0;
++    for (ps, whole, 0..) |p, k, i| {
++        const cols = columns(e, i);
++        if (cols[1] <= cols[0]) continue;
++        own[n] = p;
++        own[n].n = @intCast(cols[1] - cols[0]);
++        own[n].lo = @intCast(cols[0]);
++        own[n].split = k;
++        if (mode == .all or i == 1) {
++            const at: i64 = if (i == 0) 0 else e.cfg.q_lora;
++            own[n].y = part;
++            own[n].col = @intCast(at + cols[0] - owned(e)[0]);
++        }
++        n += 1;
++    }
++    try e.fused("x", own[0..n]);
++    if (kvOnly()) return .{ .qa = qa, .kv = kv, .late = true };
++    const w = 2 * c;
++    const out = try e.buf("L.fs.x", .{}, .bf16, &.{ e.n, w });
++    try gather(e, out);
++    return .{
++        .qa = try e.view(out.t.role, .bf16, &.{ e.n, e.cfg.q_lora }, &.{ w, 1 }, 0),
++        .kv = try e.view(out.t.role, .bf16, &.{ e.n, e.cfg.head_dim }, &.{ w, 1 }, 2 * @as(i64, e.cfg.q_lora)),
++    };
++}
++
++/// Every rank's part gathered, then put in column order into `out`.
++pub fn gather(e: *E, out: Arg) !void {
++    const c = shared(e);
++    try e.glue("front_gather", &.{
++        try e.buf("L.fs.part", .{}, .bf16, &.{ e.n, c }),
++        try e.buf("L.fs.recv", .{}, .bf16, &.{ e.o.world, e.n, c }),
++        out,
++    });
++}
++
++/// The runner's side of `gather`: one all-gather and the copy into rows.
++pub fn runGather(comm: anytype, k: anytype, stream: anytype, addrs: [3]u64, rows: usize, cols: usize) !void {
++    const W: usize = comm.world();
++    try comm.allGather(addrs[0], addrs[1], rows * cols, .bf16, stream);
++    try k.gatherCols(addrs[1], W, rows, cols, addrs[2]);
++}
++
++// mHC by output ------------------------------------------------------------------------------------------------------
++
++/// The kernel part of a boundary site this rank runs (1: mixing outputs, 2: pre and post); 0: the whole site.
++pub fn mhcPart(e: *const E, attn: bool, boundary: bool) i64 {
++    if (!e.fs.on or !takes(.mhc) or !boundary or !(attn or e.fs.ffn)) return 0;
++    return 1 + @as(i64, e.o.rank);
++}
++
++fn floats(e: *E, role: []const u8, cols: i64, at: i64) !Arg {
++    return e.view(.{ .buf = role }, .f32, &.{ e.n, cols }, &.{ cols, 1 }, at);
++}
++
++/// Where a split site's coefficients (pre, post, comb) go: its own behind the send rows, the rest where none reads.
++pub fn sent(e: *E, attn: bool, spare: [3]Arg) ![3]Arg {
++    const role = if (attn) "L.part" else "L.moe";
++    const at = 2 * e.n * @as(i64, e.cfg.hidden);
++    if (e.o.rank == 0) return .{ spare[0], spare[1], try floats(e, role, 16, at) };
++    return .{ try floats(e, role, 4, at), try floats(e, role, 4, at + 16 * e.n), spare[2] };
++}
++
++/// The coefficients (pre, post, comb) in receive buffer `role`, each behind its owner's rows.
++pub fn received(e: *E, role: []const u8) ![3]Arg {
++    const rows = 2 * e.n * @as(i64, e.cfg.hidden);
++    const second = rows + tail_bytes * e.n + rows;
++    return .{ try floats(e, role, 4, second), try floats(e, role, 4, second + 16 * e.n), try floats(e, role, 16, rows) };
++}
++
++/// The gathered partials [W, n, D] of `role`; behind each rank's rows its coefficients when a split site sent them.
++pub fn partials(e: *E, role: []const u8) !Arg {
++    const D: i64 = e.cfg.hidden;
++    const from = e.fs.from orelse return e.buf("{s}", .{role}, .bf16, &.{ e.o.world, e.n, D });
++    if (!std.mem.eql(u8, from, role)) return error.BadSplit;
++    return e.view(.{ .buf = role }, .bf16, &.{ e.o.world, e.n, D }, &.{ e.n * (D + tail_bytes / 2), D, 1 }, 0);
++}
++
++/// The arguments of the exchange of "L.<send>" into `role`: with a split site before it, joined and with its tail.
++pub fn exchange(e: *E, send: []const u8, role: []const u8) ![2]Arg {
++    var cols: i64 = e.cfg.hidden;
++    if (e.fs.from) |from| {
++        if (!std.mem.eql(u8, from, role)) return error.BadSplit;
++        @import("block_moe.zig").awaitCoefs(e);
++        cols += tail_bytes / 2;
++    }
++    return .{ try e.buf("{s}", .{send}, .bf16, &.{ e.n, cols }), try e.buf("{s}", .{role}, .bf16, &.{ e.o.world, e.n, cols }) };
++}
++
++/// What decides, window by window, whether a site splits: ranks that differ here would send exchanges of two sizes.
++const decides = [_][:0]const u8{
++    "TF_DSV41_R1",                "TF_DSV41_KV_NORM_STORE",  "TF_DSV41_MHC_DEFER",      "TF_DSV41_MHC_DEFER_AT",
++    "TF_DSV41_MHC_DEFER_AT_ROWS", "TF_DSV41_COEF_LATE",      "TF_DSV41_MHC_PROJ_DEFER", "TF_DSV41_MHC_PROJ_MIN_ROWS",
++    "TF_DSV41_MHC_PFDEC",         "TF_DSV41_MHC_SITE_ROWS",  "TF_DSV41_MHC_TAIL",       "TF_DSV41_RMS_FOLD",
++    "TF_DSV41_BRANCHES",          "TF_DSV41_BRANCHES_ROWS",  "TF_DSV41_FLOAT_LINEAR",   "TF_DSV41_LAYER_HASH",
++    "TF_DSV41_KV_SPLIT",          "TF_DSV41_KV_SPLIT_EARLY",
++};
++
++/// A boot frame of those settings' texts (unset is not empty), which both ranks compare while the split is on.
++pub fn settingsWire(get: *const fn ([:0]const u8) ?[]const u8) [2]i64 {
++    var h = std.hash.Wyhash.init(750);
++    for (decides) |name| {
++        const v = get(name);
++        h.update(if (v == null) "-" else "=");
++        h.update(v orelse "");
++        h.update("\x00");
++    }
++    return .{ 0x44535634_53504c54, @bitCast(h.final()) };
++}
++
++/// Logs what the setting does here, or why the windows stay whole; the setting is refused with no reason to stay whole.
++pub fn install(cfg: *const @import("config.zig").Config, o: block.Options, rank: u32) !void {
++    mode = try read();
++    if (mode == .off or rank != 0 or @import("builtin").is_test) return;
++    const log = std.log.scoped(.dsv41);
++    if (problem(cfg, o)) |why| return log.warn("front split: TF_DSV41_FRONT_SPLIT={t} has no effect, {s}", .{ mode, why });
++    log.info("front split: {t}, windows of up to {d} rows, wider ones whole; the compressor stays whole on both ranks", .{ mode, rows_max });
++}
++
++/// The whole windows' roles beside the split ones': a rank's own blocks alone would size a form too small.
++pub fn planWhole(f: anytype, p: anytype, buckets: []const u32) !void {
++    if (mode == .off or problem(f.cfg, f.opts) != null) return;
++    const now = mode;
++    mode = .off;
++    defer mode = now;
++    const a = f.arena.allocator();
++    for (buckets) |n| if (n <= rows_max) try p.add(try block.emit(a, f.cfg, f.widths, f.opts, try f.backbone(a), n, f.opts.limit - n, true));
++}
+diff --git a/zig/src/families/deepseek_v41/front_split_test.zig b/zig/src/families/deepseek_v41/front_split_test.zig
+new file mode 100644
+index 00000000..cc482490
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/front_split_test.zig
+@@ -0,0 +1,353 @@
++//! TF_DSV41_FRONT_SPLIT on the decode emitter: off is the base's program, on splits at the whole group's K split.
++
++const std = @import("std");
++const testing = std.testing;
++const block = @import("block.zig");
++const br = @import("branches.zig");
++const calls = @import("block_calls.zig");
++const check = @import("calls_check.zig");
++const front_split = @import("front_split.zig");
++const rowmode = @import("rowmode.zig");
++const Config = @import("config.zig").Config;
++
++const linear = "tf_dsv41_dense3_v1.linear";
++const site = "tf_dsv41_mhc_cuda_v1.run";
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    // the served pack: every dense projection at 5 bits, the compressor float
++    var it = w.dense.iterator();
++    while (it.next()) |x| x.value_ptr.* = if (std.mem.indexOf(u8, x.key_ptr.*, "comp_w") != null) 0 else 10;
++    return w;
++}
++
++fn served(rank: u32) block.Options {
++    const limit: i64 = 1 << 17;
++    const pages = @divExact(limit, block.Pool.page);
++    return .{
++        .rank = rank,
++        .limit = limit,
++        .rope_rows = limit + 2048,
++        .r1 = true,
++        .taps = true,
++        .expert_topp = 0.85,
++        .branches = true,
++        .mhc_defer = true,
++        .mhc_proj_defer = 14,
++        .mhc_proj_min_rows = 6,
++        .kv_norm_store = true,
++        .router_group_rot = true,
++        .x3ld_epi = true,
++        .index_bound = true,
++        .index_budget = 64 << 20,
++        .rows = true,
++        .pool = .{ .comp_pages = pages + 2, .ik_pages = pages + 1, .pts = pages, .split = kv_split, .early = true },
++    };
++}
++
++/// TF_DSV41_KV_SPLIT: 0 as served; 1 brings an exchange of its own to each index layer
++var kv_split = false;
++
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++fn emit(a: std.mem.Allocator, mode: front_split.Mode, rank: u32, n: i64) ![]calls.Call {
++    front_split.mode = mode;
++    defer front_split.mode = .off;
++    const cfg: Config = .{};
++    const w = try widths(a);
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    return block.emit(a, &cfg, &w, served(rank), &backbone, n, 98_000, true);
++}
++
++fn prefetched(a: std.mem.Allocator, mode: front_split.Mode, rank: u32, L: u32) ![]const block.Emitter.L2Src {
++    front_split.mode = mode;
++    defer front_split.mode = .off;
++    const cfg: Config = .{};
++    const w = try widths(a);
++    var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = served(rank), .n = 1, .start = 0 };
++    return e.l2pfSources(L, .x);
++}
++
++test "front split off: the served decode windows and prefetch sources keep the base's fingerprint" {
++    var h = Sha256.init(.{});
++    defer kv_split = false;
++    for ([_]bool{ false, true }) |split| for (0..2) |rank| {
++        kv_split = split;
++        for ([_]i64{ 1, 2, 3, 4, 5, 6, 16, 24 }) |n| {
++            var arena = std.heap.ArenaAllocator.init(testing.allocator);
++            defer arena.deinit();
++            const a = arena.allocator();
++            var text: std.Io.Writer.Allocating = .init(a);
++            try std.json.Stringify.value(try emit(a, .off, @intCast(rank), n), .{}, &text.writer);
++            for (0..40) |L| try std.json.Stringify.value(try prefetched(a, .off, @intCast(rank), @intCast(L)), .{}, &text.writer);
++            h.update(text.written());
++        }
++    };
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    try testing.expectEqualStrings("330eb1de6118bfd960178f0f75853c4f062726c21d34e397e012226194e95a7d", &std.fmt.bytesToHex(digest, .lower));
++}
++
++const Cover = struct { cols: [2][1280]u8 = @splat(@splat(0)), splits: [2]i64 = @splat(0) };
++
++/// The columns of layer `L`'s wq_a and wkv that `cs` computes, and each launch's K split.
++fn cover(cs: []const calls.Call, L: u32, out: *Cover) !void {
++    var nb: [2][32]u8 = undefined;
++    const names = [_][]const u8{ try std.fmt.bufPrint(&nb[0], "s.L{d}.attn.wq_a.lanes", .{L}), try std.fmt.bufPrint(&nb[1], "s.L{d}.attn.wkv.lanes", .{L}) };
++    for (cs) |c| if (std.mem.eql(u8, c.name, linear)) for (c.args[1].arg.list, c.args[2].arg.list, 0..) |T, svh, j| for (names, 0..) |name, i| {
++        if (!std.mem.eql(u8, T.t.role.buf, name)) continue;
++        const lo: usize = @intCast(128 * @divExact(T.t.offset, 4 * T.t.stride[0]));
++        const n: usize = @intCast(128 * T.t.shape[0]);
++        try testing.expectEqual(@as(i64, @intCast(2 * lo)), svh.t.offset);
++        try testing.expectEqual(@as(i64, @intCast(n)), c.args[6].arg.list[11 * j + 1].i);
++        for (out.cols[i][lo .. lo + n]) |*x| x.* += 1;
++        const sk = c.args[6].arg.list[11 * j + 2].i;
++        if (out.splits[i] != 0) try testing.expectEqual(out.splits[i], sk);
++        out.splits[i] = sk;
++    };
++}
++
++test "front split: the ranks' blocks cover each output column once, at the whole group's K split" {
++    defer kv_split = false;
++    for ([_]bool{ false, true }) |kv| {
++        kv_split = kv;
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        for ([_]i64{ 1, 3, 4, 16 }) |n| {
++            const whole = try emit(a, .off, 0, n);
++            for ([_]front_split.Mode{ .wkv, .mhc_wkv, .all }) |mode| {
++                const ranks = [_][]calls.Call{ try emit(a, mode, 0, n), try emit(a, mode, 1, n) };
++                const cfg: Config = .{};
++                for (0..40) |l| {
++                    const L: u32 = @intCast(l);
++                    var was: Cover = .{};
++                    var now: Cover = .{};
++                    try cover(whole, L, &was);
++                    for (ranks) |cs| try cover(cs, L, &now);
++                    const indexer = cfg.mode(L) == .full or cfg.mode(L) == .reindex;
++                    try testing.expectEqual(@as(i64, 2), was.splits[0]);
++                    try testing.expectEqual(was.splits, now.splits);
++                    for (now.cols[0]) |x| try testing.expectEqual(@as(u8, if (mode == .all) 1 else 2), x);
++                    for (now.cols[1][0..512]) |x| try testing.expectEqual(@as(u8, if (mode == .all or !indexer) 1 else 2), x);
++                }
++            }
++        }
++    }
++}
++
++fn exchanges(cs: []const calls.Call) usize {
++    var n: usize = 0;
++    for (cs) |c| n += @intFromBool(std.mem.eql(u8, c.name, "glue.front_gather"));
++    return n;
++}
++
++test "front split: both ranks issue the same exchanges at the same places with the same sizes" {
++    defer kv_split = false;
++    for ([_]bool{ false, true }) |kv| {
++        kv_split = kv;
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        for ([_]i64{ 1, 4, 5, 6, 16, 17 }) |n| for ([_]front_split.Mode{ .off, .probe, .mhc, .wkv, .all, .mhc_wkv }) |mode| {
++            const x = try emit(a, mode, 0, n);
++            const y = try emit(a, mode, 1, n);
++            const want: usize = if (n > front_split.rows_max) 0 else switch (mode) {
++                .off, .mhc => 0,
++                .probe, .all => 40,
++                .wkv, .mhc_wkv => 32,
++            };
++            try testing.expectEqual(want, exchanges(x));
++            // the exchanges and the stream each runs on, in order; within a fork only one stream may hold one
++            var i: usize = 0;
++            for (y) |c| if (isExchange(c)) {
++                while (!isExchange(x[i])) i += 1;
++                try testing.expectEqualStrings(c.name, x[i].name);
++                try testing.expectEqual(c.side, x[i].side);
++                for (c.args[0..2], x[i].args[0..2]) |p, q| if (p.arg == .t) try testing.expectEqualSlices(i64, p.arg.t.shape, q.arg.t.shape);
++                i += 1;
++            };
++            for (x[i..]) |c| try testing.expect(!isExchange(c));
++            for ([_][]calls.Call{ x, y }) |cs| {
++                var side = false;
++                var main = false;
++                for (cs) |c| {
++                    if (c.join) {
++                        try testing.expect(!(side and main));
++                        side = false;
++                    }
++                    if (c.fork and !side) main = false;
++                    if (isExchange(c)) if (c.side) {
++                        side = true;
++                    } else {
++                        main = true;
++                    };
++                    if (side) try testing.expect(c.side or !isExchange(c));
++                }
++                _ = try rowmode.transform(a, cs, @intCast(n), .{ .slots = 4, .rmax = 64, .pts = served(0).pool.?.pts });
++            }
++        };
++    }
++}
++
++fn isExchange(c: calls.Call) bool {
++    return c.glue and (std.mem.startsWith(u8, c.name, "glue.exchange") or std.mem.startsWith(u8, c.name, "glue.kx_") or
++        std.mem.eql(u8, c.name, "glue.front_gather") or std.mem.eql(u8, c.name, "glue.engram_rows") or std.mem.eql(u8, c.name, "glue.engram_wkv_gather"));
++}
++
++test "front split probe: the base's launches in the base's order, plus one exchange behind each x group" {
++    defer kv_split = false;
++    for ([_]bool{ false, true }) |kv| {
++        kv_split = kv;
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        for (0..2) |rank| for ([_]i64{ 1, 4 }) |n| {
++            const off = try emit(a, .off, @intCast(rank), n);
++            const on = try emit(a, .probe, @intCast(rank), n);
++            var i: usize = 0;
++            for (on) |c| {
++                if (std.mem.eql(u8, c.name, "glue.front_gather")) {
++                    for (c.args) |x| try testing.expect(std.mem.startsWith(u8, x.arg.t.role.buf, "L.fs."));
++                    try testing.expectEqualSlices(i64, &.{ n, 896 }, c.args[0].arg.t.shape);
++                    continue;
++                }
++                var want: std.Io.Writer.Allocating = .init(a);
++                var got: std.Io.Writer.Allocating = .init(a);
++                try std.json.Stringify.value(off[i], .{}, &want.writer);
++                try std.json.Stringify.value(c, .{}, &got.writer);
++                try testing.expectEqualStrings(want.written(), got.written());
++                i += 1;
++            }
++            try testing.expectEqual(off.len, i);
++        };
++    }
++}
++
++const Range = struct { role: []const u8, at: i64, bytes: i64 };
++
++fn range(x: calls.Arg) Range {
++    var last: i64 = 0;
++    for (x.t.shape, x.t.stride) |s, st| last += (s - 1) * st;
++    return .{ .role = x.t.role.buf, .at = x.t.offset, .bytes = (last + 1) * @as(i64, if (x.t.dt == .bf16) 2 else 4) };
++}
++
++test "front split mhc: each rank's coefficients leave behind its rows and arrive where the next site reads them" {
++    defer kv_split = false;
++    for ([_]bool{ false, true }) |kv| {
++        kv_split = kv;
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        for ([_]i64{ 1, 2, 5 }) |n| for ([_]front_split.Mode{ .mhc, .mhc_wkv }) |mode| {
++            var parts: [2]usize = @splat(0);
++            const D: i64 = 5120;
++            const row = 2 * D + front_split.tail_bytes;
++            for (0..2) |rank| {
++                const cs = try emit(a, mode, @intCast(rank), n);
++                var pending: ?[3]calls.Arg = null; // the split site's outputs, until the exchange that carries them
++                var carried: ?[]const u8 = null; // the receive buffer that holds the current coefficients
++                var deferred = false;
++                for (cs) |c| {
++                    if (c.defer_join) deferred = false;
++                    if (c.defer_side) deferred = true;
++                    if (std.mem.eql(u8, c.name, "glue.exchange")) {
++                        if (pending) |out| {
++                            try testing.expect(!deferred); // the coefficients are there before the rows leave
++                            try testing.expectEqualSlices(i64, &.{ n, D + 32 }, c.args[0].arg.t.shape);
++                            for (if (rank == 0) out[2..3] else out[0..2]) |x| {
++                                const r = range(x);
++                                try testing.expectEqualStrings(c.args[0].arg.t.role.buf, r.role);
++                                try testing.expect(r.at >= 2 * n * D and r.at + r.bytes <= n * row);
++                            }
++                            carried = c.args[1].arg.t.role.buf;
++                            pending = null;
++                        } else try testing.expectEqualSlices(i64, &.{ n, D }, c.args[0].arg.t.shape);
++                    }
++                    if (std.mem.eql(u8, c.name, "tf_dsv41_mhc_cuda_v1.coef") and pending != null) {
++                        for (pending.?, c.args[3..6]) |x, y| try testing.expectEqual(range(x).at, range(y.arg).at);
++                    }
++                    if (!std.mem.eql(u8, c.name, site)) continue;
++                    if (carried) |role| {
++                        // prev post, comb, pre: comb from rank 0's shard, pre and post from rank 1's
++                        try testing.expectEqual(n * @divExact(row, 2), c.args[2].arg.t.stride[0]);
++                        const where = [_]i64{ n * row + 2 * n * D + 16 * n, 2 * n * D, n * row + 2 * n * D };
++                        for (c.args[3..6], where) |x, at| {
++                            try testing.expectEqualStrings(role, x.arg.t.role.buf);
++                            try testing.expectEqual(at, x.arg.t.offset);
++                        }
++                    }
++                    carried = null;
++                    try testing.expect(pending == null);
++                    if (c.args.len == 27) {
++                        try testing.expectEqual(@as(i64, @intCast(rank)) + 1, c.args[26].arg.i);
++                        try testing.expectEqual(@as(i64, 0), c.args[19].arg.i);
++                        pending = .{ c.args[14].arg, c.args[15].arg, c.args[16].arg };
++                        parts[rank] += 1;
++                    }
++                }
++                try testing.expect(pending == null and carried == null);
++                // the deferred launches share a role with main only where the bytes were checked above
++                for (try br.sharedDeferred(a, cs)) |role| try testing.expect(std.mem.eql(u8, role, "L.part") or std.mem.eql(u8, role, "L.moe"));
++            }
++            // 80 sites less layer 0's first, the two behind Engram and the two in front of it
++            try testing.expectEqual([2]usize{ 75, 75 }, parts);
++        };
++        // from 6 rows on the served setting has the fused deferred projection: whole, as today
++        for (try emit(a, .mhc, 0, 6)) |c| if (std.mem.eql(u8, c.name, site)) try testing.expect(c.args.len == 26);
++    }
++}
++
++test "front split: the next layer's prefetch asks for this rank's blocks alone, and spends the rest on wq_b" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const block_bytes: u64 = 5120 * 128 * 5 / 8;
++    const want = [2][2][2]u64{ .{ .{ 0, 7 }, .{ 0, 0 } }, .{ .{ 7, 3 }, .{ 0, 4 } } };
++    for (want, 0..) |w, rank| {
++        var seen: [2]bool = @splat(false);
++        for (try prefetched(a, .all, @intCast(rank), 5)) |s| for ([_][]const u8{ "L5.attn.wq_a", "L5.attn.wkv" }, 0..) |name, i| {
++            if (s.kind != .words or !std.mem.eql(u8, s.name, name)) continue;
++            seen[i] = true;
++            try testing.expectEqual(w[i][0] * block_bytes, s.offset);
++            try testing.expectEqual(w[i][1] * block_bytes, s.bytes);
++        };
++        try testing.expectEqual([2]bool{ w[0][1] > 0, w[1][1] > 0 }, seen);
++    }
++}
++
++test "front split: settings it cannot work with leave the windows whole" {
++    const cfg: Config = .{};
++    var o = served(0);
++    try testing.expect(front_split.problem(&cfg, o) == null);
++    o.mhc_defer = false;
++    try testing.expect(front_split.problem(&cfg, o) != null);
++    o = served(0);
++    o.world = 4;
++    try testing.expect(front_split.problem(&cfg, o) != null);
++}
++
++test "front split: a setting that decides where a site splits changes the frame the ranks compare" {
++    const Env = struct {
++        var name: []const u8 = "";
++        var value: ?[]const u8 = null;
++        fn get(n: [:0]const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, n, name)) value else null;
++        }
++    };
++    const none = front_split.settingsWire(&Env.get);
++    for ([_][]const u8{ "TF_DSV41_MHC_PROJ_MIN_ROWS", "TF_DSV41_KV_NORM_STORE", "TF_DSV41_MHC_DEFER", "TF_DSV41_BRANCHES" }) |name| {
++        Env.name = name;
++        Env.value = "";
++        const blank = front_split.settingsWire(&Env.get);
++        Env.value = "4";
++        const four = front_split.settingsWire(&Env.get);
++        try testing.expect(blank[1] != none[1] and four[1] != none[1] and four[1] != blank[1]);
++        try testing.expectEqual(none[0], four[0]);
++    }
++    Env.name = "TF_DSV41_PROFILE"; // one rank may trace alone
++    try testing.expectEqual(none, front_split.settingsWire(&Env.get));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..00163cb2 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -31,6 +31,7 @@ pub const Functions = struct {
+     mhc: [2][mhc.instances.len]cuda.Function, // [tail][instance]
+     mhc_coef: cuda.Function,
+     mhc_proj_coef: cuda.Function,
++    mhc_part: [mhc.part_symbols.len]cuda.Function,
+     mhc_pf: [mhc_pf.instances.len]cuda.Function,
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+@@ -117,6 +118,7 @@ pub const Functions = struct {
+         };
+         f.mhc_coef = try m_mhc.function(mhc.coef_symbol);
+         f.mhc_proj_coef = try m_mhc.function(mhc.proj_coef_symbol);
++        for (mhc.part_symbols, &f.mhc_part) |name, *fun| fun.* = try m_mhc.function(name);
+         inline for (0..mhc_pf.instances.len) |i| {
+             f.mhc_pf[i] = try m_mhc_pf.function(mhc_pf.symbol(i));
+             if (!try fitShared(f.mhc_pf[i], mhc_pf.symbol(i), mhc_pf.smem(mhc_pf.instances[i].fn32), optin)) return error.SharedMemoryTooSmall;
+@@ -637,6 +639,14 @@ pub const Ops = struct {
+         try o.go(o.f.mhc[@intFromBool(b.spin >= 0)][i], .{ mhc.NB, if (mhc.instances[i].all4) 1 else 4, 1 }, mhc.NT, dyn_smem, null, &args);
+     }
+ 
++    /// A boundary's sums of one part of its outputs (`part` 1 or 2); the coefficients are a deferred launch's.
++    pub fn mhcPart(o: Ops, a: mhc.Args, part: u32) !void {
++        if (a.R < 1 or a.R > mhc.MAXR or a.world < 1 or a.world > 8 or a.gbf16 != 1 or a.spin < 0 or a.@"defer" != 1 or part < 1 or part > 2) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(a);
++        try o.go(o.f.mhc_part[part - 1], .{ mhc.NB, 4, 1 }, mhc.NT, @as(u32, @intCast(a.R)) * mhc.ROWB, null, &args);
++    }
++
+     /// dsv41_mhc_coef_cuda (R1): the next site's coefficients of a deferred boundary, a CTA a row.
+     pub fn mhcCoef(o: Ops, a: mhc.Args) !void {
+         if (a.R < 1 or a.R > mhc.COEF_ROWS) return error.Shape;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 6dc2cdd6..3979bc5e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -145,7 +145,7 @@ fn topkJob(c: Call, at: usize) !ops.topk.Job {
+ 
+ // tf_dsv41_mhc_cuda_v1.run (mhc_cuda.cpp / dsv41_mhc_run_cuda)
+ pub fn mhcRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+-    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "base", "scale", "part", "c", "tap", "nw", "out", "opre", "opost", "ocomb", "cnt", "R", "mode", "eps", "hc_eps", "post_alpha", "iters", "spin", "defer" } };
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "xout", "g", "post", "comb", "pre", "fn", "base", "scale", "part", "c", "tap", "nw", "out", "opre", "opost", "ocomb", "cnt", "R", "mode", "eps", "hc_eps", "post_alpha", "iters", "spin", "defer", "half" } };
+     const x = try c.tensor(0);
+     const g = try c.tensor(2);
+     const f = try c.tensor(6);
+@@ -193,6 +193,11 @@ pub fn mhcRun(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+         .boolean => |t| t,
+         else => return error.WrongArgument,
+     } else false));
++    if ((try c.opt(26)) != null) { // TF_DSV41_FRONT_SPLIT: one part of a boundary's outputs
++        if (try c.u(19) != 0 or numel(f) == 0 or f.dtype != .bf16) return error.WrongArgument;
++        try o.mhcPart(b, try c.u(26));
++        return true;
++    }
+     try o.mhcBoundary(b, try c.u(19), numel(f) != 0 and f.dtype == .f32);
+     return true;
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e15fd72c..15819041 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -180,6 +180,8 @@ pub const mhc = struct {
+     }
+ 
+     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
++    /// mhc_part.cuh (TF_DSV41_FRONT_SPLIT): a boundary's mixing outputs alone, its pre and post outputs alone
++    pub const part_symbols = [_][:0]const u8{ "_ZN9dsv41_mhc11part_kernelILi1EEEvNS_4ArgsE", "_ZN9dsv41_mhc11part_kernelILi2EEEvNS_4ArgsE" };
+     pub const proj_coef_symbol = "_ZN9dsv41_mhc16proj_coef_kernelENS_4ArgsE";
+ 
+     /// (POST, COLL, MIX, ALL4, FN32) of dispatch's cases, by mode * 2 + fn32 (mode 3 ignores fn32).
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index d4c345e6..d4459ad3 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 70), checked);
++    try t.expectEqual(@as(usize, 72), checked);
+ }
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..dbaa2c74 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -328,6 +328,12 @@ pub const Served = struct {
+             if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
++        const front = @import("front_split.zig").read() catch .off;
++        if (front != .off) {
++            h.update("FRONT_SPLIT=");
++            h.update(@tagName(front));
++            h.update("\x00");
++        }
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ba49c226..ac9c21c7 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -106,6 +106,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
++    try @import("front_split.zig").install(f.cfg, f.opts, rank);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..2f2bf9be 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,13 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with a setting that must be the same on both ranks at bit `at`; 0 (off) sends `wire` as it was.
++pub fn withSetting(wire: [2]i64, at: u6, value: u8) [2]i64 {
++    return .{ wire[0], wire[1] | @as(i64, value) << at };
++}
++/// Who has which bits of the frame's second word: 0 and 1 the image settings, and these.
++pub const front_split_bit: u6 = 48; // 3 bits
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb642..a8ea1fee 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -174,6 +174,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
++    .{ .name = "TF_DSV41_FRONT_SPLIT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "probe", "mhc", "wkv", "all", "mhc,wkv", "wkv,mhc" }, .word_values = &.{ 0, 0, 1, 2, 3, 4, 5, 5 }, .fold = true, .trim = " \t", .forms = "0 or off, probe, mhc, wkv, mhc,wkv or all" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

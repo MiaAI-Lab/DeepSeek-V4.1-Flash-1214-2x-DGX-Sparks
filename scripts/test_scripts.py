@@ -771,6 +771,26 @@ class ResidentLimit(ScriptTest):
                 self.assertIn("SESSION_RESIDENT_GIB must be", out)
 
 
+class FrontSplit(StartRestart):
+    """FRONT_SPLIT forwards TF_DSV41_FRONT_SPLIT to both containers when set; unset sends nothing."""
+
+    def test_unset_set_and_both_containers(self):
+        for extra, want in [
+            ({}, []),
+            ({"FRONT_SPLIT": ""}, []),
+            ({"FRONT_SPLIT": "mhc,wkv"}, ["TF_DSV41_FRONT_SPLIT=mhc,wkv"]),
+            ({"TF_DSV41_FRONT_SPLIT": "mhc,wkv"}, ["TF_DSV41_FRONT_SPLIT=mhc,wkv"]),
+            ({"TF_DSV41_FRONT_SPLIT": "mhc,wkv", "FRONT_SPLIT": "0"}, ["TF_DSV41_FRONT_SPLIT=0"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_FRONT_SPLIT=")], want)
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "FRONT_SPLIT": "mhc,wkv"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_DSV41_FRONT_SPLIT="), 2, out)
+
+
 class LookupRows(ScriptTest):
     """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
 
