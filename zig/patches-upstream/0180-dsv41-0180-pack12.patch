@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0740 router gates and mHC mixers also held in 12 bits, exact (TF_DSV41_PACK12, off)
+Subject: [PATCH] dsv41: 0180 router gates and mHC mixers also held in 12 bits, exact (TF_DSV41_PACK12, off)
 
 Decode windows of up to 16 rows read the router's gates (1), the mHC mixers (2) or both (3) from a second copy in 12 bits:
 about 0.76 of the bytes. Every value comes back bit for bit. Values that no code can hold are kept beside the codes, and a

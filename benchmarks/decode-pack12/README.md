@@ -23,4 +23,4 @@ The standard error of each difference is about 0.02 ms. Two starts of one settin
 
 - One start with the setting on, one benchmark text, one writer, one pair of Sparks.
 - The measured engine had an earlier form of this patch. The packers, the loader and the kernels are the same files; the launch code also handled router settings that `main` does not have. The form in this repository was not started on Sparks yet.
-- `mhc` in `FRONT_SPLIT` (patch `0750`) reads the mixers in 16 bits, so it cannot be combined with `PACK12=2` or `3`.
+- `mhc` in `FRONT_SPLIT` (patch `0179`) reads the mixers in 16 bits, so it cannot be combined with `PACK12=2` or `3`.
