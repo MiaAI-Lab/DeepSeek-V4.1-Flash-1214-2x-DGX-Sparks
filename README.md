@@ -101,6 +101,7 @@ docker logs -f dsv41-1017-exl3-tf                  # rank 0 logs
 ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
 python3 tools/bench.py --suite decode,multi --streams 4
 python3 tools/vision_order.py                       # optional, requires vision and eight images per request
+python3 tools/vision_order.py --reuse               # optional, requires vision, two images and prompt caching
 ```
 
 The optional order check sends 22 requests one at a time to the running server. It compares six single-color
@@ -109,6 +110,12 @@ controls with two sets of eight rotated galleries, including repeated colors. Us
 counts exact mappings by group and how often every slot names the first card's color. Exit status 0 means
 all checks passed, 1 means at least one answer failed, and 2 signals a request error. An incorrect order
 does not identify which part of the vision path caused it.
+
+With `--reuse`, the check instead sends a fresh two-card prompt, repeats it exactly, then swaps only the
+images. Run it on an idle server with sessions enabled. It checks the colors on all three requests and
+requires at least 90% cached prompt tokens on the repeat. Missing or invalid usage on the repeat also
+exits 1. The swap can reuse shared text, so only the colors determine its result. This measures the
+server's reported prompt reuse, independently of the sidecar embedding cache.
 
 ### Run at boot (systemd user unit)
 

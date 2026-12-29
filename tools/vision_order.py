@@ -3,11 +3,13 @@
 Run python3 tools/vision_order.py on the head. Each line is a JSON result.
 Six single-card controls precede two families of eight rotations. The cards
 are generated in memory. A pass requires a finished, exact mapping for every request.
+Use --reuse instead to repeat a two-card prompt and then swap only the images.
 """
 import argparse
 import base64
 import json
 import struct
+import uuid
 import zlib
 
 import checklib
@@ -62,10 +64,11 @@ def keys(size):
     return ["p" + str(i + 1) for i in range(size)]
 
 
-def messages(order):
+def messages(order, prefix=""):
     content = []
     for key, color in zip(keys(len(order)), order):
-        content.extend([{"type": "text", "text": key + "\n"}, CARDS[color]])
+        content.extend([{"type": "text", "text": prefix + key + "\n"}, CARDS[color]])
+        prefix = ""
     content.append({"type": "text", "text": (
         "Give exactly one lowercase color for the centered colored rectangle in each attached picture. "
         "Use the printed p-number as the key, even when labels repeat. Choose from " + ", ".join(COLORS) + ". "
@@ -111,6 +114,32 @@ def result(row, expected):
             "repeated_first": len(set(expected)) > 1 and set(got) == {expected[0]}}
 
 
+def run_reuse(server):
+    """Check prompt reuse and image order separately. A swap can still reuse shared text."""
+    tag = "Run " + uuid.uuid4().hex + "\n"
+    pair = ["red", "blue"]
+    failed = False
+    for step, order in (("first", pair), ("repeat", pair), ("swap", pair[::-1])):
+        row = server.stream(messages(order, prefix=tag), 64, keep_text=True)
+        answer = result(row, order)
+        tokens, cached = row.get("prompt_tokens"), row.get("cached_tokens")
+        report = dict(step=step, expected=order, **answer)
+        if type(tokens) is int and tokens > 0:
+            report["prompt_tokens"] = tokens
+            if type(cached) is int and 0 <= cached <= tokens:
+                report["cached_tokens"] = cached
+        if step == "repeat" and answer["status"] != "server_error":
+            if "cached_tokens" not in report:
+                report["reuse"] = "missing_or_invalid_usage"
+            else:
+                report["reuse"] = "pass" if cached * 10 >= tokens * 9 else "low"
+        print(json.dumps(report), flush=True)
+        if answer["status"] == "server_error":
+            return 2
+        failed |= answer["status"] != "pass" or report.get("reuse", "pass") != "pass"
+    return int(failed)
+
+
 def run(server):
     passed, total, repeated = {}, {}, 0
     for family, order in cases():
@@ -130,6 +159,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=checklib.default_url())
     parser.add_argument("--model", default=checklib.DEFAULT_MODEL)
+    parser.add_argument("--reuse", action="store_true", help="check two-card prompt reuse and swapped image order")
     checklib.add_api_key_arg(parser)
     args = checklib.use_api_key_args(parser.parse_args())
-    raise SystemExit(run(OrderServer(args.url, args.model, timeout=120)))
+    server = OrderServer(args.url, args.model, timeout=120)
+    raise SystemExit(run_reuse(server) if args.reuse else run(server))
