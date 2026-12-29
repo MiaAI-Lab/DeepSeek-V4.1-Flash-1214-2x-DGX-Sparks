@@ -199,6 +199,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `VISION_IDLE_UNLOAD_S` | `0` (`60` on worker) | Idle timeout in seconds (`0`–`999999`) before `vision_encoder.py` unloads vision weights (`60` by default whenever placed on worker via `VISION_ON_WORKER=1` or `auto`, `0` on head unless set explicitly; nonzero also skips startup `VISION_PRELOAD` so weights stay off the host during boot; forwarded as `--idle-unload-s`) |
 | `KV_SPLIT` | `0` | Replicated compressed MLA KV (`0` eliminates 8 KV exchanges/round) |
 | `DRAFTS` | `1` | DSpark speculative decoding (`DSPARK_WIDTH=5`, `DSPARK_NARROW=3`, `DS_COMPACT=1`, `MARKOV_FP8=1`) |
+| `CALIB_FILE` | unset | Pin a draft cost table for a controlled comparison. Use a container path under `/cache/` on rank 0. The default `CALIB=zig` and modes `cached` and `real` honor this setting. Modes `measure` and `default` ignore it. |
 | `COPY_DRAFTER`, `COPY_FIRST`, `PREDICTION` | `1`, `1`, `1` | Priced suffix copy-drafting, DSpark skip on copy hits, and OpenAI `prediction` support (`PREDICTION_MAX=65536`) |
 | `LOOKUP_MAX_ROWS` | unset (`16`) | Optional per-stream lookup/copy window including current token (`2`–`16`, maps to `TF_DSV41_MAX_ROWS`; smaller windows can trade copy throughput for batch stability) |
 | `EXPERT_TOPP` | `0.85` | MoE top-p expert pruning (see [tool-call troubleshooting](#tool-call-troubleshooting)) |
@@ -232,13 +233,13 @@ After the first boot writes prepared images, you can reclaim ~199 GiB of raw che
 2. Keep `config.json` and the tokenizer files in `MODEL_DIR` on rank 0 (the HTTP frontend still reads them). If `VISION=1`, keep `model.safetensors.index.json` and the vision weight shard(s) on the node hosting `dsv41-vision` (or set `VISION=0` for fully checkpoint-free serving on both Sparks).
 3. Set `PREPARED_ONLY=1` in `scripts/local.sh` (and optionally `PREPARED_KEY=<64-hex>` when `PREPARED_DIR` contains more than one prepared key). `prepare.sh` skips syncing raw checkpoint shards to the worker, and any manifest or image mismatch fails closed.
 
-### Single-Stream (`C=1`) Low-Latency Profile
-
 ### Tool-call troubleshooting
 
 If a required tool repeats until the output limit, try **full expert routing** before changing the parser. Set `EXPERT_TOPP=` (explicitly empty, not omitted) in `scripts/local.sh`, leave `ADAPT_BYPASS` automatic, then restart both ranks. The default threshold is 0.85; the empty override removes backbone pruning and changes automatic `ADAPT_BYPASS` from 0 to 4. Remove the override and restart to revert.
 
 Compare the same one-city weather request with `tool_choice` set to `required` and `auto`, both streamed and non-streamed. Check for one structured call, no literal tool tags in content, and a successful follow-up after returning the tool result. On one fine-tuned 1214 model the default produced 1,260 identical calls in a single required response (32,768 tokens). Full routing passed all four cases through a 30-minute mixed run. This is a diagnostic, not a guarantee across checkpoints. It can cost throughput; measure on your prompts.
+
+### Single-Stream (`C=1`) Low-Latency Profile
 
 If your pair primarily serves a single interactive chat or coding agent stream (`C=1`), see [`scripts/local.sh.c1-example`](scripts/local.sh.c1-example) for an opt-in low-latency preset (keeps the stock `EXPERT_TOPP=0.85` setting; note that backbone expert top-p pruning is lossy, not unpruned bit-exact):
 
@@ -247,6 +248,14 @@ If your pair primarily serves a single interactive chat or coding agent stream (
 - Enables 4K prefill (`PF_4K=1`, `PF_WS_SHARE=1`, `GM_GU2=1`, `PREFILL_PIECES=0`) on the `1.5M` KV pool — run `./scripts/prepare.sh` once after enabling `PF_4K=1` to compile the 4K Triton AOT cubins (omit `PREFILL_PIECES=0`/`PF_4K` for multi-user `C>=2` interactivity).
 - With `PREFILL_PIECES=0`, replay prefill checks for cancellation every 4K rows in this profile (8K with `PF_TBO=1`). A disconnect does not interrupt a running GPU operation or create a new cache checkpoint. Keep `PREFILL_PIECES=1` to let other streams decode during long prompts.
 - Author-reported results on 2× DGX Spark (`v1.4.2` + `#236` FP8 scratch fix, driver `595.112.07`, `1.5M` pool, `VISION=1`, passing author's math/code/parallel-tool/`103K` 3-needle gate): `3,010–3,182 tok/s` `50.5K` cold prefill, `3,039 tok/s` `103K` cold prefill, `71.6 tok/s` greedy prose (`T=0`), `82.4 tok/s` sampled prose (`T=1`), `120.5 tok/s` fresh code, `189.6 tok/s` history edit, and `216.8 tok/s` OpenAI `prediction` copy-edit.
+
+#### Hold draft costs fixed while tuning
+
+Changing `L2PF_PACE_GBPS` changes TensorFold's calibration key. A new timing measurement can change the draft depth and the resulting greedy token sequence. To compare prefetch settings with the same costs, start the baseline profile and copy the `/cache/calib/calib-zig-…json` path from the head's `dsv41 draft costs` log line into `CALIB_FILE` in `scripts/local.sh`. The file lives under `$RUNTIME_CACHE_DIR/calib/` on the head.
+
+For a text-heavy workload, try `L2PF_PACE_GBPS=210` and `VISION_IDLE_UNLOAD_S=300` with that table pinned. The first image after an idle unload pays the vision load time. Run `./start.sh restart`, check the logged table path, and repeat the same prompts with `tools/bench.py` and `tools/exact.py`.
+
+An explicit file bypasses automatic table selection. Keep the same model, engine, slot count and transport for the comparison. Remove `CALIB_FILE` and restart to resume automatic selection.
 
 ### Many-Agents (`C=6`) Profile
 

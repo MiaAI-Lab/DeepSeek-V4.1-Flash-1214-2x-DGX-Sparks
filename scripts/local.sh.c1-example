@@ -60,6 +60,12 @@ LOOKUP_MIN=3
 ROCE_BLOCKS=8
 L2PF_O_NO_IX=1
 
+# Optional A/B test for text-heavy workloads. Pin the baseline draft costs first
+# using the /cache/calib/... path from rank 0's "draft costs" log line (see README).
+# CALIB_FILE='/cache/calib/calib-zig-<id>.json'
+# L2PF_PACE_GBPS=210
+# VISION_IDLE_UNLOAD_S=300     # load vision on demand and unload after five idle minutes
+
 # Blackwell sm_121 Programmatic Dependent Launch on dense GEMMs.
 DENSE_PDL=1
 

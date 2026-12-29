@@ -321,6 +321,15 @@ done
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
 check_prepared_knobs
+# Rank 0 reads the draft cost table from its /cache mount. Check it before stopping a live pair.
+if [[ -n "$CALIB_FILE" && "${CALIB,,}" != measure && "${CALIB,,}" != default ]]; then
+  [[ "$CALIB_FILE" == /cache/* && "$CALIB_FILE/" != */../* && "$CALIB_FILE" != *[[:cntrl:]]* ]] || \
+    die "CALIB_FILE must be a container path under /cache/"
+  if (( ! DRY )); then
+    table="$RUNTIME_CACHE_DIR/${CALIB_FILE#/cache/}"
+    [[ -f "$table" && -r "$table" && -s "$table" ]] || die "CALIB_FILE needs a readable, non-empty file on the head at $table"
+  fi
+fi
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
 done
