@@ -26,6 +26,20 @@ A sweep on a faster build (ten more exact switches and three opt-in prompt patch
 
 9 and 11 are equal within the noise. 9 is the smaller of the two. The two controls lie 0.039 ms apart, so differences below about 0.05 ms mean nothing here.
 
+## On `main`, with one, two and four writers
+
+Measured on December 29, 2026 UTC. Run `python3 -IB on_main.py` in this folder to recompute the table from `on-main.csv`.
+
+| Writers | Starts | `L2PF_X_MB=16`, tokens/s each | `L2PF_X_MB=9`, tokens/s each | Change | ms a round |
+|---:|---|---:|---:|---:|---:|
+| 1 | 3 and 2 | 59.25 | **59.82** | **+1.0%** | -0.37 |
+| 2 | 2 and 2 | 43.91 | **44.29** | **+0.9%** | -0.55 |
+| 4 | 2 and 2 | 30.15 | **30.52** | **+1.3%** | -0.35 |
+
+Every start with the change was faster than every start without it, at each number of writers. With one writer all 10 replies had the same tokens and rounds in every start. With several writers the replies are not compared: which requests share a round changes from run to run, also on `main`.
+
+One image: `main` (`1035d44`) with patch `0182`, both of its settings off. One, two and four writers, 192 tokens a reply, 10 replies with one writer and 8 rounds of replies with several, a fixed table of draft costs. The settings are otherwise as below.
+
 ## Setup
 
 - Two GB10 (SM121), TP2, dual-port 200 Gb/s RoCE. DeepSeek-V4.1-Flash-1214-DERISKED EXL3 2.9 bpw, `CONTEXT=1048576`, `PARALLEL=6`, `VISION=1`, `EXPERT_TOPP=0.85`, `DRAFTS=1`.
@@ -35,8 +49,7 @@ A sweep on a faster build (ten more exact switches and three opt-in prompt patch
 ## Limits
 
 - One start with 9 at the recipe's settings, one benchmark text, one pair of Sparks.
-- Only one writer was compared so far. Several writers are being measured.
-- `main` alone, without the further patches, was not started.
+- The sweep over 5 to 11 MiB was run with one writer only.
 - Energy was not different: 1.769 and 1.788 J a token for the controls, 1.768 with 9 (GPUs only, one reading about every 4 s).
 
 The saved table of draft costs is keyed to this setting, so the first start after the change measures it again.
