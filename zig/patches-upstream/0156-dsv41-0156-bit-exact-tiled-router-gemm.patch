@@ -9,10 +9,10 @@ Subject: [PATCH] dsv41: 0156 bit-exact 2D-tiled FP32 SIMT prefill router GEMM
  5 files changed, 194 insertions(+), 1 deletion(-)
 
 diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
-index c301fc48..bbf09b6b 100644
+index dbd79251..3ee97422 100644
 --- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
 +++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
-@@ -577,4 +577,164 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
+@@ -578,5 +578,165 @@ tf_dsv41_router_select_logits(const dsv41_rg::Args a) {
      }
  }
  
@@ -177,24 +177,25 @@ index c301fc48..bbf09b6b 100644
 +}
 +
  #include "engram_fp8.cuh"
+ #include "engram_x8.cuh"
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 0e60e03f..a6823f98 100644
+index 6d3ebb1d..6840d749 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 134, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 137, 75, 46, 57 }, counts);
++    try t.expectEqual([4]usize{ 138, 75, 46, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
 diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
-index a3fa31ba..c824bb47 100644
+index 53d64dfd..0aecb318 100644
 --- a/zig/src/families/deepseek_v41/kernels.zig
 +++ b/zig/src/families/deepseek_v41/kernels.zig
-@@ -129,6 +129,7 @@ pub const Kernels = struct {
+@@ -130,6 +130,7 @@ pub const Kernels = struct {
          const m = k.mods;
          k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
          try k.ops.resolveEngramFp8(m[11], optin);
@@ -202,7 +203,7 @@ index a3fa31ba..c824bb47 100644
          k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
          k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
          errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
-@@ -151,6 +152,10 @@ pub const Kernels = struct {
+@@ -152,6 +153,10 @@ pub const Kernels = struct {
                  std.log.scoped(.dsv41).warn("router tc: TF_DSV41_PF_ROUTER_TC=1 requested but cuBLASLt or tf_dsv41_router_select_logits unavailable; staying on router_gemv", .{});
              }
          }
@@ -214,10 +215,10 @@ index a3fa31ba..c824bb47 100644
      }
  
 diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
-index 131e88a2..1e767232 100644
+index f119f45c..bf1c9acf 100644
 --- a/zig/src/families/deepseek_v41/kernels_ops.zig
 +++ b/zig/src/families/deepseek_v41/kernels_ops.zig
-@@ -37,7 +37,10 @@ pub const Functions = struct {
+@@ -39,7 +39,10 @@ pub const Functions = struct {
      narrow_extra: [rg.narrow_extra.len]cuda.Function,
      /// 0112 (TF_DSV41_PF_ROUTER_TC): select top-K from cuBLASLt fp32 logits; null in older fatbins
      router_select_logits: ?cuda.Function = null,
@@ -228,7 +229,7 @@ index 131e88a2..1e767232 100644
      pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
      pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
      /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
-@@ -129,7 +132,9 @@ pub const Functions = struct {
+@@ -132,7 +135,9 @@ pub const Functions = struct {
              f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(p[0], p[1]));
          }
          f.router_select_logits = m_rg.function("tf_dsv41_router_select_logits") catch null;
@@ -238,7 +239,7 @@ index 131e88a2..1e767232 100644
          inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
              inline for (0..pfd.cfgs.len) |c| {
                  if (lanes and k2 == 16) {
-@@ -197,6 +202,14 @@ pub const Functions = struct {
+@@ -200,6 +205,14 @@ pub const Functions = struct {
          return f;
      }
  
@@ -253,7 +254,7 @@ index 131e88a2..1e767232 100644
      pub fn resolveEngramFp8(f: *Functions, m_rg: cuda.Module, optin: u32) !void {
          const quant_w = m_rg.function("tf_dsv41_engram_quant_fp8") catch return;
          const quant_x = m_rg.function("tf_dsv41_engram_quant_x_fp8") catch return;
-@@ -680,6 +693,20 @@ pub const Ops = struct {
+@@ -693,6 +706,20 @@ pub const Ops = struct {
                      return;
                  }
              }
@@ -275,10 +276,10 @@ index 131e88a2..1e767232 100644
          var args: cuda.Args = .{};
          args.add(a);
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 3e622844..cca33a30 100644
+index d737c7db..bd0f6ab2 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -55,6 +55,7 @@ pub const rules = [_]Rule{
+@@ -59,6 +59,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_PF_MOE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_PF_MOE_BF16_Y", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_PF_ROUTER_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

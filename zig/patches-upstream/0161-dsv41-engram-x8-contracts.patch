@@ -16,7 +16,7 @@ index 0f167388..e0bb3eb9 100644
  // The release stores these two matrices as FP8 with a power-of-two scale; the checkpoint's 16-bit values are those
  // numbers written out, so each 32 x 32 block is E4M3 codes times one 2^s, exactly. tf_dsv41_engram_x8_pack finds s, writes the
 diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
-index f101ff44..3f5334f8 100644
+index 2102ecac..2ca0894d 100644
 --- a/zig/src/core/contract/dsv41_1214_records.zig
 +++ b/zig/src/core/contract/dsv41_1214_records.zig
 @@ -25,6 +25,8 @@ const entries = [_]Entry{
@@ -41,7 +41,7 @@ index e554bdd6..bd7bf3ab 100644
      entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
      var sampling = try dk.sampling.Functions.load(&driver);
 diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
-index d2416870..52e353f8 100644
+index 71572095..edb6715a 100644
 --- a/zig/src/families/deepseek_v41/catalog_geometry.zig
 +++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
 @@ -8,6 +8,10 @@ fn note(f: cuda.Function, threads: u32, shared: u32, cluster: u32) void {
@@ -90,13 +90,15 @@ index 4f90711c..accd3524 100644
      const t: Twin = .{ .w = 4096, .n = 12800, .k = 6144, .codes = 8192, .linear = undefined };
      try std.testing.expect(t.standsFor(4096, 2, 12800, 6144) and t.standsFor(4096, 16, 12800, 6144));
 diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
-index 2f99a8d2..13e167fb 100644
+index 794ec6fd..79706039 100644
 --- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
 +++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
-@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
              checked += 1;
          }
      }
--    try t.expectEqual(@as(usize, 74), checked);
-+    try t.expectEqual(@as(usize, 76), checked);
+-    try t.expectEqual(@as(usize, 75), checked);
++    try t.expectEqual(@as(usize, 77), checked);
  }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {

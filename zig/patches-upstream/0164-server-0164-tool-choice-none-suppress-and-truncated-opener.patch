@@ -1,5 +1,5 @@
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e..f73a7b03 100644
+index 2f2857e9..ba73b9a2 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -9,7 +9,7 @@ const Fixture = struct {
@@ -15,8 +15,8 @@ index 4182666e..f73a7b03 100644
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 139, 75, 46, 57 }, counts);
++    try t.expectEqual([4]usize{ 140, 75, 46, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -32,11 +32,11 @@ index 4182666e..f73a7b03 100644
  
  test "DeepSeek strict env: copy-drafter lookup-off refusal names TF_DSV41_COPY_DRAFTER and TF_DSV41_LOOKUP" {
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb642..580034e2 100644
+index ad4b055f..38d1b867 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -102,6 +102,7 @@ pub const rules = [_]Rule{
-     .{ .name = "TF_DSV41_SESSION_MARKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0)" },
+@@ -109,6 +109,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_REWIND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 resumes a changed prompt inside a longer kept one, at the page where they part; replay prefill; unset or blank: 0)" },
      .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
 +    .{ .name = "TF_DSV41_TOOL_NONE_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_NONE_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_NONE_GRAMMAR is set)" },
@@ -44,10 +44,10 @@ index cc6cb642..580034e2 100644
      .{ .name = "TF_DSV41_REPLAY_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_JOIN_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index 6d05950d..7bda3d1e 100644
+index 40feb82a..086890c7 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
-@@ -515,6 +515,12 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+@@ -517,6 +517,12 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
          return cx.refuse("kv_transfer_params.mcdma_handoff: max_tokens/max_completion_tokens must be at most 1; this request exports a prompt state");
      if (request.handoff != null) request.max_tokens = @min(request.max_tokens, 1);
      try srv.checkFeatures(cx, f, input.tools.len > 0, reasoning, rendered.ids, input.tools, &request);
@@ -182,10 +182,10 @@ index 9e496027..338dfab3 100644
  pub fn autoWanted(tools: []const Value, all: bool) bool {
      if (tools.len == 0) return false;
 diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
-index e86389ac..6183646c 100644
+index 1a1dca1b..9dc5db3e 100644
 --- a/zig/src/server/tool_grammar_xgrammar_test.zig
 +++ b/zig/src/server/tool_grammar_xgrammar_test.zig
-@@ -323,6 +323,22 @@ test "forced tools through xgrammar: local $defs, unanchored pattern search, and
+@@ -458,6 +458,22 @@ test "forced XML tools through xgrammar: top-level minLength, maxLength, unrecog
      }
  }
  
@@ -209,10 +209,10 @@ index e86389ac..6183646c 100644
      _ = @import("structural_tag_xgrammar_test.zig");
  }
 diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
-index fbc1fdb1..a51b316a 100644
+index 0ea25f85..1cecab12 100644
 --- a/zig/src/server/tool_parse.zig
 +++ b/zig/src/server/tool_parse.zig
-@@ -216,10 +216,38 @@ pub const Suppressed = struct {
+@@ -230,10 +230,38 @@ pub const Suppressed = struct {
      incomplete: usize = 0,
  };
  
@@ -254,7 +254,7 @@ index fbc1fdb1..a51b316a 100644
  }
  
  /// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
-@@ -236,7 +264,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
+@@ -250,7 +278,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
          cursor = env.end;
          if (env.complete) {
              suppressed += 1;

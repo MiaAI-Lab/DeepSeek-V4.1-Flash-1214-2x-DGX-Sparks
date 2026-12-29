@@ -1,18 +1,18 @@
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e..0e60e03f 100644
+index ba73b9a2..a6660afc 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 140, 75, 46, 57 }, counts);
++    try t.expectEqual([4]usize{ 141, 75, 46, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
 diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
-index 0c6597a3..f45dc88c 100644
+index 5c8087e4..9e564660 100644
 --- a/zig/src/families/deepseek_v41/plain_blas.zig
 +++ b/zig/src/families/deepseek_v41/plain_blas.zig
 @@ -1,5 +1,10 @@
@@ -26,7 +26,7 @@ index 0c6597a3..f45dc88c 100644
  
  const std = @import("std");
  const cuda = @import("cuda");
-@@ -7,7 +12,10 @@ const lt_mod = cuda.cublaslt;
+@@ -8,7 +13,10 @@ const engram_x8 = @import("engram_x8.zig");
  
  pub const PlainBlas = struct {
      const capacity = 256;
@@ -36,8 +36,8 @@ index 0c6597a3..f45dc88c 100644
 +    pub const shared_probe_rows: u64 = 2;
      pub const workspace_bytes: usize = 8 * 1024 * 1024;
  
-     const Key = struct {
-@@ -19,6 +27,20 @@ pub const PlainBlas = struct {
+     pub const Key = struct {
+@@ -20,6 +28,20 @@ pub const PlainBlas = struct {
          out_dt: lt_mod.DataType,
      };
  
@@ -58,7 +58,7 @@ index 0c6597a3..f45dc88c 100644
      const Entry = struct {
          key: Key,
          gemm: lt_mod.Gemm,
-@@ -32,11 +54,24 @@ pub const PlainBlas = struct {
+@@ -33,13 +55,26 @@ pub const PlainBlas = struct {
      ws: [max_streams]cuda.DeviceBuffer,
      streams: [max_streams]cuda.abi.Stream = @splat(null),
      n_streams: usize = 0,
@@ -69,6 +69,8 @@ index 0c6597a3..f45dc88c 100644
      entries: [capacity]Entry = undefined,
      len: usize = 0,
      next_evict: usize = 0,
+     /// TF_DSV41_ENGRAM_X8: matrices also held in 8 bits, which a window of 2-16 rows reads instead, for the same bytes
+     twins: std.ArrayList(engram_x8.Twin) = .empty,
  
 +    pub fn sharedPlanEnabled() !bool {
 +        return @import("sys").environment.read(bool, "TF_DSV41_PLAIN_BF16_SHARED_PLAN", false);
@@ -83,7 +85,7 @@ index 0c6597a3..f45dc88c 100644
          const pb = try std.heap.page_allocator.create(PlainBlas);
          errdefer std.heap.page_allocator.destroy(pb);
          pb.lt = try lt_mod.Library.open();
-@@ -51,6 +86,9 @@ pub const PlainBlas = struct {
+@@ -54,6 +89,9 @@ pub const PlainBlas = struct {
          }
          pb.streams = @splat(null);
          pb.n_streams = 0;
@@ -92,8 +94,8 @@ index 0c6597a3..f45dc88c 100644
 +        pb.shared_next = 0;
          pb.len = 0;
          pb.next_evict = 0;
-         // Tiny warmup on scratch inside ws[0] so cuBLASLt initializes its context before any graph capture.
-@@ -73,6 +111,9 @@ pub const PlainBlas = struct {
+         pb.twins = .empty;
+@@ -77,6 +115,9 @@ pub const PlainBlas = struct {
              d.synchronize() catch {};
          } else |_| {}
          std.log.scoped(.dsv41).info("plain_blas: cuBLASLt BF16 Tensor Core GEMM enabled ({d}x{d} MiB per-stream workspaces)", .{ max_streams, workspace_bytes >> 20 });
@@ -103,10 +105,14 @@ index 0c6597a3..f45dc88c 100644
          return pb;
      }
  
-@@ -106,6 +147,121 @@ pub const PlainBlas = struct {
-         return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
+@@ -163,12 +204,84 @@ pub const PlainBlas = struct {
+         return gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
      }
  
+-    /// The plan of a shape, made the first time it is asked for; valid until the next call.
+-    pub fn planned(pb: *PlainBlas, key: Key) !*const lt_mod.Gemm {
+-        for (pb.entries[0..pb.len]) |*e| {
+-            if (std.meta.eql(e.key, key)) return &e.gemm;
 +    /// Select a single non-split-K cuBLASLt algorithm using the 2-row probe shape (no hardcoded algo ID).
 +    fn selectSharedAlgo(pb: *PlainBlas, sk: SharedKey, ws_limit: usize) ?lt_mod.Algo {
 +        var probe = lt_mod.Gemm.init(&pb.lt, pb.handle, .{
@@ -160,7 +166,8 @@ index 0c6597a3..f45dc88c 100644
 +            checked.state != 0 or checked.workspace_size > ws_limit)
 +        {
 +            return error.NoAlgorithm;
-+        }
+         }
+-        const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
 +        g.algo = algo;
 +        g.workspace_need = checked.workspace_size;
 +        return g;
@@ -185,17 +192,14 @@ index 0c6597a3..f45dc88c 100644
 +
 +    fn planGemm(pb: *PlainBlas, key: Key, ws_limit: usize) !lt_mod.Gemm {
 +        const spec: lt_mod.Spec = .{
-+            .ta = .t,
-+            .tb = .n,
-+            .m = key.n,
-+            .n = key.m,
-+            .k = key.k,
-+            .a = .bf16,
-+            .b = .bf16,
-+            .c = key.out_dt,
-+            .lda = key.k,
-+            .ldb = key.x_rs,
-+            .ldc = key.y_rs,
+             .ta = .t,
+             .tb = .n,
+             .m = key.n,
+@@ -180,7 +293,38 @@ pub const PlainBlas = struct {
+             .lda = key.k,
+             .ldb = key.x_rs,
+             .ldc = key.y_rs,
+-        }, workspace_bytes);
 +        };
 +        if (pb.shared_plan and key.out_dt == .bf16 and key.m <= shared_max_rows) {
 +            const sk: SharedKey = .{
@@ -222,32 +226,17 @@ index 0c6597a3..f45dc88c 100644
 +        return lt_mod.Gemm.init(&pb.lt, pb.handle, spec, ws_limit);
 +    }
 +
-     fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
-         const ws = try pb.workspaceFor(stream);
-         const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
-@@ -114,19 +270,7 @@ pub const PlainBlas = struct {
-                 return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
-             }
-         }
--        const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
--            .ta = .t,
--            .tb = .n,
--            .m = n,
--            .n = m,
--            .k = k,
--            .a = .bf16,
--            .b = .bf16,
--            .c = out_dt,
--            .lda = k,
--            .ldb = x_rs,
--            .ldc = y_rs,
--        }, ws.len);
-+        const gemm = try pb.planGemm(key, ws.len);
++    /// The plan of a shape, made the first time it is asked for; valid until the next call.
++    pub fn planned(pb: *PlainBlas, key: Key) !*const lt_mod.Gemm {
++        for (pb.entries[0..pb.len]) |*e| {
++            if (std.meta.eql(e.key, key)) return &e.gemm;
++        }
++        const gemm = try pb.planGemm(key, workspace_bytes);
          const slot = if (pb.len < capacity) blk: {
              const idx = pb.len;
              pb.len += 1;
-@@ -141,3 +285,15 @@ pub const PlainBlas = struct {
-         return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
+@@ -195,3 +339,15 @@ pub const PlainBlas = struct {
+         return &pb.entries[slot].gemm;
      }
  };
 +
@@ -263,10 +252,10 @@ index 0c6597a3..f45dc88c 100644
 +    try testing.expectEqual(true, try PlainBlas.sharedPlanEnabled());
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb642..20eb779a 100644
+index 38d1b867..32a25a51 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -172,6 +172,7 @@ pub const rules = [_]Rule{
+@@ -182,6 +182,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
      .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
      .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },

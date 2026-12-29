@@ -3,11 +3,11 @@ Subject: [PATCH] dsv41 0160 Record the missing narrow router and selector launch
 Describe already resolved kernels with CUDA 13.3 SM 121 resources.
 
 diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
-index 8543d47a..f101ff44 100644
+index db057144..2102ecac 100644
 --- a/zig/src/core/contract/dsv41_1214_records.zig
 +++ b/zig/src/core/contract/dsv41_1214_records.zig
 @@ -21,6 +21,10 @@ fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32,
-
+ 
  // Launch geometry from the wrappers, then registers, static bytes and the compiled thread bound.
  const entries = [_]Entry{
 +    entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi3ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 80, 5376, 128),
@@ -18,10 +18,10 @@ index 8543d47a..f101ff44 100644
      entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
      entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
 diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
-index 14e5d9e8..d2416870 100644
+index dcdf2053..71572095 100644
 --- a/zig/src/families/deepseek_v41/catalog_geometry.zig
 +++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
-@@ -24,6 +24,7 @@ pub fn operators(f: dk.ops.Functions) void {
+@@ -25,6 +25,7 @@ pub fn operators(f: dk.ops.Functions) void {
      for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
      for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
      for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
@@ -30,13 +30,15 @@ index 14e5d9e8..d2416870 100644
          note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
      };
 diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
-index d4c345e6..2f99a8d2 100644
+index c66114d1..794ec6fd 100644
 --- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
 +++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
-@@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
              checked += 1;
          }
      }
--    try t.expectEqual(@as(usize, 70), checked);
-+    try t.expectEqual(@as(usize, 74), checked);
+-    try t.expectEqual(@as(usize, 71), checked);
++    try t.expectEqual(@as(usize, 75), checked);
  }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {

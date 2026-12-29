@@ -79,7 +79,7 @@ index 7ca1a2ab..db4f524d 100644
      var other = try calib_env.load(gpa, io, .{ .mode = "zig", .dir = root }, .{ .slots = 4, .world = 1, .dspark = true }, 64);
      defer other.deinit(gpa);
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb..0031031f 100644
+index 5cdef415..f4c346d0 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
 @@ -117,7 +117,7 @@ pub const Served = struct {
@@ -91,7 +91,7 @@ index 5307accb..0031031f 100644
          var cal = try calib_env.load(gpa, io, knobs, want, 64);
          defer if (cal.path) |p| gpa.free(p);
          if (cal.source == .measure) {
-@@ -235,10 +235,20 @@ pub const Served = struct {
+@@ -236,10 +236,20 @@ pub const Served = struct {
          return s;
      }
  
@@ -114,15 +114,15 @@ index 5307accb..0031031f 100644
          h.update("\x00buckets=");
          for (@import("rowtab.zig").buckets) |b| {
              var tmp: [16]u8 = undefined;
-@@ -279,6 +289,7 @@ pub const Served = struct {
-             "TF_DSV41_KV_SPLIT_EARLY",
+@@ -281,6 +291,7 @@ pub const Served = struct {
              "TF_DSV41_KV_SPLIT_HISTORY",
              "TF_DSV41_ENGRAM_WKV_SHARD",
+             "TF_DSV41_ENGRAM_X8",
 +            "TF_COMM_BACKEND",
              "TF_TP_ROCE_CHUNKED_KB",
              "TF_TP_MAILBOX_MAX_KB",
              "TF_DSV41_INDEX_BUDGET_MIB",
-@@ -321,11 +332,10 @@ pub const Served = struct {
+@@ -323,11 +334,10 @@ pub const Served = struct {
              "TF_DSV41_BUCKET_VERIFY",
              "TF_DSV41_SHORT_IDX_SKIP",
          };
@@ -135,7 +135,7 @@ index 5307accb..0031031f 100644
              h.update("\x00");
          }
          var digest: [32]u8 = undefined;
-@@ -654,3 +664,29 @@ test "token recorder: a refused submission releases its prompt and live entry" {
+@@ -662,3 +672,29 @@ test "token recorder: a refused submission releases its prompt and live entry" {
      try std.testing.expectEqual(@as(usize, 2), f.calls);
      try std.testing.expectEqual(@as(usize, 0), r.live.count());
  }

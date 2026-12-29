@@ -1,5 +1,5 @@
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8..ca8c1463 100644
+index ac9d62db..0d7010fa 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
 @@ -602,7 +602,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
@@ -8,9 +8,9 @@ index 1a5e3aa8..ca8c1463 100644
  | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
 -| `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
 +| `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 60) |
+ | `TF_DSV41_ENGRAM_X8` | 0 or 1 (default 0). 1: the Engram projection's matrices are also held in 8 bits, every value exact, for windows of 2 to 16 rows (one row stays on cuBLASLt, which adds up in another order there); about 157 MB more a rank. The start is refused if a value does not fit or if one output byte differs from cuBLASLt's at any of the 15 row counts |
  | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
  | `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
- | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
 diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
 index 23a933b4..270ea3b9 100644
 --- a/zig/src/families/deepseek_v41/engram_gate.zig
@@ -209,10 +209,10 @@ index c92ddb9a..1ab92412 100644
  }
  
 diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
-index 8d9081f4..e8421a63 100644
+index 334778f7..6b6ad1fb 100644
 --- a/zig/src/families/deepseek_v41/engram_rows_test.zig
 +++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
-@@ -484,3 +484,35 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
+@@ -536,3 +536,35 @@ test "engram rows: TF_DSV41_ENGRAM_REAP_BATCH keeps single-completion waits by d
          try r.closeChecked();
      }
  }
@@ -249,7 +249,7 @@ index 8d9081f4..e8421a63 100644
 +    try testing.expectEqual(@as(u64, 1 * std.time.ns_per_s), eio.reapTimeoutNs());
 +}
 diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
-index 39d8151f..44e02436 100644
+index e41bb29b..20d3244d 100644
 --- a/zig/src/platform/environment_deepseek.zig
 +++ b/zig/src/platform/environment_deepseek.zig
 @@ -41,7 +41,7 @@ fn Rules(comptime Rule: type) type {

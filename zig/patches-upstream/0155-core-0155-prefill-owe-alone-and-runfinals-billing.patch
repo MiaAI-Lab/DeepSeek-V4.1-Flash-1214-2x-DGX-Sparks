@@ -1,10 +1,10 @@
 Subject: [PATCH] core: 0155 bill runFinals as prompt time and owe no prefill debt when read alone
 
 diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
-index f6f459ae..f184b5f6 100644
+index 79ceffea..096d3830 100644
 --- a/zig/src/core/lane_rounds.zig
 +++ b/zig/src/core/lane_rounds.zig
-@@ -189,9 +189,16 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+@@ -190,9 +190,16 @@ fn round(h: *LaneHost, rd: Rounds) bool {
      const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
      // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
      const join = h.core.cfg.join_tail;
@@ -21,7 +21,7 @@ index f6f459ae..f184b5f6 100644
      }
      var stepped = false;
      if (h.core.activeCount() > 0) {
-@@ -211,11 +218,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+@@ -212,11 +219,13 @@ fn round(h: *LaneHost, rd: Rounds) bool {
          // Flush already-decoding streams' newly sampled tokens before blocking on joiners'
          // non-join final passes; skip keys still in `h.finals` so their jobs stay live.
          if (stepped) deliverReady(h, h.finals.items);
@@ -104,15 +104,15 @@ index 61c22f2f..822a4927 100644
  
      /// What prompt row `at` feeds: its token, or with `image_words` inside an image a word of that image and row.
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index d4a88539..45a3a2c7 100644
+index f6a2c4ad..6d3ebb1d 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 133, 75, 46, 55 }, counts);
-+    try t.expectEqual([4]usize{ 134, 75, 46, 55 }, counts);
+-    try t.expectEqual([4]usize{ 136, 75, 46, 57 }, counts);
++    try t.expectEqual([4]usize{ 137, 75, 46, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -191,10 +191,10 @@ index 712b9229..203599bb 100644
 +    }
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 3e622844..b8130727 100644
+index b51858ff..d737c7db 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -135,6 +135,7 @@ pub const rules = [_]Rule{
+@@ -140,6 +140,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
      .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
      .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },

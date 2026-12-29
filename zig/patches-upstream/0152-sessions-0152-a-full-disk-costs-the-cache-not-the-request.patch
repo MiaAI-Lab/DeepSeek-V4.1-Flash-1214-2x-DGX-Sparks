@@ -1,10 +1,10 @@
 Subject: [PATCH] sessions: 0152 a full disk costs the cache, not the request
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 97d6966d..cab9ab6f 100644
+index e098ae74..7f68358b 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
-@@ -550,6 +550,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+@@ -554,6 +554,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
  | `TF_DSV41_SESSIONS` | tool, test | other |
  | `TF_DSV41_SESSION_DELTA` | tool, test | other |
  | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
@@ -13,10 +13,10 @@ index 97d6966d..cab9ab6f 100644
  | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
  | `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8..324d995f 100644
+index 10f3f204..74d03f43 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -635,6 +635,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+@@ -638,6 +638,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_SESSION_RAM_MIB` | a whole count 0..18446744073709551615 (default existing budget) |
  | `TF_DSV41_SESSION_STAGING_MIB` | a whole session staging MiB count from 0 to 4294967295 (unset: 128; blank refused) |
  | `TF_DSV41_SESSION_DISK_GIB` | a finite number from 0 to 17179869183 (default existing budget) |
@@ -49,15 +49,15 @@ index 982963f7..75d4b765 100644
          defer _ = env.unsetenv(name);
          try t.expectError(error.InvalidEnvironment, sg.optionsFromEnv());
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 0e60e03f..d4a88539 100644
+index fd926775..f6a2c4ad 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 46, 55 }, counts);
+-    try t.expectEqual([4]usize{ 136, 75, 45, 57 }, counts);
++    try t.expectEqual([4]usize{ 136, 75, 46, 57 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -462,7 +462,7 @@ index 3306a4aa..d969bba1 100644
 +    _ = @import("park_failure_test.zig");
  }
 diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
-index d126bd64..27cb2b5d 100644
+index 8a4b8267..7f3365a5 100644
 --- a/zig/src/sessions/store.zig
 +++ b/zig/src/sessions/store.zig
 @@ -86,11 +86,26 @@ pub const Stats = struct {
@@ -501,7 +501,7 @@ index d126bd64..27cb2b5d 100644
      policy: Policy,
      clock: u64 = 0,
      bounded_total: u64 = 0,
-@@ -359,7 +376,13 @@ pub const Store = struct {
+@@ -360,7 +377,13 @@ pub const Store = struct {
                  if (j.src.base) |b| d.get(b).?.refs -= 1;
                  const e = s.index.get(j.entry);
                  e.extra.job = null;
@@ -516,7 +516,7 @@ index d126bd64..27cb2b5d 100644
                  _ = try d.register(&j.src, j.size);
                  e.extra.file = true;
                  s.stats.parks += 1;
-@@ -394,6 +417,22 @@ pub const Store = struct {
+@@ -395,6 +418,22 @@ pub const Store = struct {
          }
      }
  
@@ -539,7 +539,7 @@ index d126bd64..27cb2b5d 100644
      /// Settles every pending job in submission order (one rank, or the plan's "settle all").
      pub fn settleAll(s: *Store) !void {
          while (s.pending.items.len > 0) {
-@@ -499,10 +538,15 @@ pub const Store = struct {
+@@ -500,10 +539,15 @@ pub const Store = struct {
  
      /// Files the NVMe budget deleted leave the index (a RAM entry with that key stays, unwritten again).
      fn trimDisk(s: *Store) !void {
