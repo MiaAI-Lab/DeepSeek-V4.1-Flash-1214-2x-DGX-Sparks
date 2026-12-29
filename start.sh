@@ -342,6 +342,7 @@ done
 [[ "$LOOP_GUARD" =~ ^[01]$ ]] || die "LOOP_GUARD must be 0 or 1, not $LOOP_GUARD"
 [[ "$LOOP_GUARD_STOP" =~ ^[01]$ ]] || die "LOOP_GUARD_STOP must be 0 or 1, not $LOOP_GUARD_STOP"
 [[ "$LOOP_GUARD_STOP" != 1 || "$LOOP_GUARD" == 1 ]] || die "LOOP_GUARD_STOP=1 requires LOOP_GUARD=1"
+[[ "$TOOL_NONE_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_NONE_GRAMMAR must be 0 or 1, not $TOOL_NONE_GRAMMAR"
 [[ -z "$TEMPERATURE" || "$TEMPERATURE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TEMPERATURE must be a non-negative number, not $TEMPERATURE"
 [[ -z "$TOP_P" || "$TOP_P" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "TOP_P must be a decimal above 0 and at most 1, not $TOP_P"
 [[ -z "$TOP_K" || "$TOP_K" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "TOP_K must be a non-negative integer, not $TOP_K"
