@@ -285,3 +285,41 @@ index 3e622844..a6dec6fa 100644
      .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 97d6966d..4aba76f4 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -574,11 +574,13 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_STAGE_LINK` | tool, test | loads |
+ | `TF_DSV41_STAGE_PEER` | tool, test | other |
+ | `TF_DSV41_STALL_EXIT_S` | tool, test | other |
++| `TF_DSV41_STREAM_DIRECT` | tool, test | other |
+ | `TF_DSV41_STREAM_LAZY` | tool, test | other |
+ | `TF_DSV41_STREAM_RB` | tool, test | other |
+ | `TF_DSV41_SYNC_EACH` | tool, test | other |
+ | `TF_DSV41_TAIL_JOIN` | tool, test | other |
+ | `TF_DSV41_TOOL_GRAMMAR` | release, tool, test | other |
++| `TF_DSV41_TOP_CACHE` | tool, test | other |
+ | `TF_DSV41_TRACE_TOKENS` | tool, test | writes-content |
+ | `TF_DSV41_TREE` | tool, test | other |
+ | `TF_DSV41_TREE_DUP_MS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 1a5e3aa8..c317dbce 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -640,6 +640,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
+ | `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
++| `TF_DSV41_STREAM_DIRECT` | 0 or 1 (default 0; needs `TF_DSV41_TOP_CACHE=1`) |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+@@ -654,6 +655,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_MHC_SITE_ROWS` | a whole count 0 or 256..4096, a multiple of 16 (default 0) |
+ | `TF_DSV41_PF_TBO_GM_SMS` | a whole count 0 or 8..48 (default 0) |
+ | `TF_DSV41_STREAM_RB` | a whole count 0 / 1 / 2 / 4 (default 0) |
++| `TF_DSV41_TOP_CACHE` | 0 or 1 (default 0) |
+ | `TF_DSV41_MHC_PFDEC` | a whole count 0..64 (default 0) |
+ | `TF_DSV41_PREFILL` | full or replay |
+ | `TF_DSV41_PROMPT_TAIL` | verify or prefill |
