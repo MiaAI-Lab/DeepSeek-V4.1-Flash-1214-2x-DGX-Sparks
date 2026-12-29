@@ -1867,6 +1867,28 @@ echo "disk 1 1 $(( (free - n * per) * 1048576 )) 1% /"
                 self.assertNotEqual(code, 0, out)
                 self.assertIn(var, out)
                 self.assertEqual(self.left("head"), [NAME])
+class EngramX8Knobs(StartRestart):
+    def test_opt_in_reaches_both_ranks(self):
+        key = "TF_DSV41_ENGRAM_X8"
+        for env, value in [({}, None), ({key: "1"}, "1"), ({"ENGRAM_X8": "1"}, "1"),
+                           ({key: "1", "ENGRAM_X8": "0"}, "0")]:
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out.count(key + "="), 0 if value is None else 2, out)
+                if value is not None:
+                    self.assertEqual(out.count(f"{key}={value}"), 2, out)
+    def test_bad_values_stop_before_the_running_pair_does(self):
+        for env, said in [({"ENGRAM_X8": "2"}, "ENGRAM_X8 must be 0 or 1, not 2"), ({"TF_DSV41_ENGRAM_X8": "yes"}, "ENGRAM_X8 must be 0 or 1, not yes"),
+                          ({"ENGRAM_X8": "1", "ENGRAM_WKV_FP8": "1"}, "set only one of them"), ({"TF_DSV41_ENGRAM_X8": "1", "TF_DSV41_ENGRAM_WKV_FP8": "1"}, "set only one of them")]:
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertIn(said, out)
+                self.assertNotIn("TF_DSV41_ENGRAM_X8=", out)
+        for env in ({"ENGRAM_WKV_FP8": "1"}, {"ENGRAM_X8": "0", "ENGRAM_WKV_FP8": "1"}, {"ENGRAM_X8": "1", "ENGRAM_WKV_FP8": "0"}):
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertEqual(code, 0, out)
 
 
 if __name__ == "__main__":
