@@ -358,6 +358,7 @@ done
 engram_x8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 [[ "$engram_x8" =~ ^(0|1)$ ]] || die "ENGRAM_X8 must be 0 or 1, not $engram_x8"
 [[ "$engram_x8" == 0 || "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-0}}" == 0 ]] || die "ENGRAM_X8=1 needs the 16-bit matrices that ENGRAM_WKV_FP8=1 replaces; set only one of them"
+[[ -z "${SHARED_BF16_PLAN:-}" || "$SHARED_BF16_PLAN" =~ ^(0|1)$ ]] || die "SHARED_BF16_PLAN must be 0 or 1, not $SHARED_BF16_PLAN"
 nccl_extra_collect
 check_workers
 need_workers
