@@ -70,7 +70,10 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(a[::2], b[::2])
         self.assertEqual(a[1::2], [order.CARDS["red"], order.CARDS["blue"]])
         self.assertEqual(b[1::2], a[1::2][::-1])
-        self.assertNotEqual(first, self.reuse()[2][0])
+        _, _, fresh_calls = self.reuse()
+        fresh = fresh_calls[0].args[0][0]["content"]
+        self.assertNotEqual(a[0]["text"], fresh[0]["text"])
+        self.assertEqual(a[1:], fresh[1:])
 
     def test_reuse_rejects_bad_usage_and_stale_colors(self):
         for cached, tokens in [(89, 100), (None, 100), (0, 0), (1, None), (101, 100), (True, 1), (1, True)]:
