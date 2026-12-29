@@ -1,0 +1,564 @@
+From 6b66f35e13a4790a5e0dca04e4af417e229276ab Mon Sep 17 00:00:00 2001
+From: totallyareaa <375399378+totallyareaa@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:18:59 -0500
+Subject: [PATCH] dsv41: 0139 Engram read-ahead on reader threads beside
+ io_uring
+
+TF_DSV41_ENGRAM_BULK=n (default 0): read-ahead of more extents than the ring holds goes to n threads, each on a ring of its own, so the engine thread does not wait in submit. Their batches are packed by sector instead of by page.
+---
+ zig/src/families/deepseek_v41/engram_io.zig   | 123 ++++++++++++++++--
+ .../deepseek_v41/engram_recovery_test.zig     |   1 +
+ .../deepseek_v41/engram_rows_darwin.zig       |  10 +-
+ .../deepseek_v41/engram_rows_linux.zig        |  13 +-
+ .../deepseek_v41/engram_rows_test.zig         | 116 ++++++++++++-----
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/serve_knobs_apply.zig        |   5 +
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 8 files changed, 221 insertions(+), 50 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index c92ddb9a6d5e27ad7185ee2d3b8de1d85e69b95d..7d0867463155804c433bb6572abbbd61afa9aa1c 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -27,6 +27,8 @@ pub const Batch = struct {
+     left: u32,
+     failed: bool = false,
+     in_use: bool = true,
++    /// read by the threads (`left` / `failed` under their lock), not by the engine thread's ring
++    pooled: bool = false,
+     /// a `rows` call took at least half its rows (a bulk batch is read through once read); `taken`: this call's count
+     read: bool = false,
+     taken: u32 = 0,
+@@ -324,7 +326,8 @@ const Job = struct {
+     }
+ };
+ 
+-/// The reader threads without io_uring; `mu` guards the queue, every batch's `left` / `failed`, and the batch list.
++/// The reader threads: every batch without io_uring, or beside it (`min` > 0, TF_DSV41_ENGRAM_BULK) the read-ahead
++/// of more than `min` extents; a batch its caller waits for at once stays on the caller's ring. `mu` guards the queue, their batches' `left` / `failed`, and the batch list.
+ pub const Pool = struct {
+     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+     work: std.c.pthread_cond_t = .{},
+@@ -333,6 +336,7 @@ pub const Pool = struct {
+     head: usize = 0,
+     stop: bool = false,
+     threads: []std.Thread = &.{},
++    min: usize = 0,
+ 
+     pub fn lock(p: *Pool) void {
+         _ = std.c.pthread_mutex_lock(&p.mu);
+@@ -507,12 +511,33 @@ pub fn startAio(r: *Rows) !void {
+     if (r.aio == null) r.aio = try Aio.init();
+ }
+ 
++/// TF_DSV41_ENGRAM_BULK: reader threads beside io_uring for the read-ahead its ring cannot hold (default 0: none). A
++/// prefill segment reads ~24,500 extents a layer; on the ring alone the engine thread stays in submit until they land.
++pub fn bulkThreads() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_BULK", 0);
++}
++
++/// Extents a bulk reader keeps in flight, and the largest batch the engine thread's ring takes whole.
++pub const bulk_depth = 32;
++pub const ring_depth = 512;
++
+ /// The reader threads (no io_uring): `n` workers waiting for extents.
+ pub fn startPool(r: *Rows, n: u32) !void {
+-    if (r.pool != null or r.ring != null or n == 0) return error.EngramPool;
++    if (r.ring != null) return error.EngramPool;
++    return spawnPool(r, n, 0, worker);
++}
++
++/// The reader threads beside io_uring: read-ahead of more than `min` (> 0) extents, each thread on a ring of its own.
++pub fn startBulk(r: *Rows, n: u32, min: usize) !void {
++    if (r.ring == null or min == 0) return error.EngramPool;
++    return spawnPool(r, n, min, bulkWorker);
++}
++
++fn spawnPool(r: *Rows, n: u32, min: usize, comptime run: fn (*Rows) void) !void {
++    if (r.pool != null or n == 0) return error.EngramPool;
+     const p = try r.gpa.create(Pool);
+     errdefer r.gpa.destroy(p);
+-    p.* = .{};
++    p.* = .{ .min = min };
+     p.threads = try r.gpa.alloc(std.Thread, n);
+     var made: usize = 0;
+     errdefer {
+@@ -521,12 +546,12 @@ pub fn startPool(r: *Rows, n: u32) !void {
+         p.unlock();
+         _ = std.c.pthread_cond_broadcast(&p.work);
+         for (p.threads[0..made]) |t| t.join();
++        r.pool = null; // only now: a started thread reads it first
+         r.gpa.free(p.threads);
+     }
+     r.pool = p;
+-    errdefer r.pool = null;
+     for (p.threads) |*t| {
+-        t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{r});
++        t.* = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, run, .{r});
+         made += 1;
+     }
+ }
+@@ -573,6 +598,66 @@ pub fn worker(r: *Rows) void {
+     }
+ }
+ 
++/// A bulk reader thread: up to `bulk_depth` extents at a time off the queue, read together on its own ring.
++fn bulkWorker(r: *Rows) void {
++    var g = linux.IoUring.init(bulk_depth, 0) catch return worker(r);
++    defer g.deinit();
++    const p = r.pool.?;
++    var jobs: [bulk_depth]Job = undefined;
++    while (true) {
++        p.lock();
++        while (p.head == p.jobs.items.len and !p.stop) _ = std.c.pthread_cond_wait(&p.work, &p.mu);
++        const m = @min(jobs.len, p.jobs.items.len - p.head);
++        @memcpy(jobs[0..m], p.jobs.items[p.head..][0..m]);
++        p.head += m;
++        if (p.head == p.jobs.items.len) {
++            p.jobs.clearRetainingCapacity();
++            p.head = 0;
++        }
++        p.unlock();
++        if (m == 0) return; // stopped, the queue drained
++        const ok = readTogether(&g, jobs[0..m]);
++        var last = false;
++        p.lock();
++        for (jobs[0..m], ok[0..m]) |j, good| {
++            const b = &r.batches.items[j.bi];
++            if (!good) b.failed = true;
++            b.left -= 1;
++            if (b.left == 0) last = true;
++        }
++        p.unlock();
++        if (last) _ = std.c.pthread_cond_broadcast(&p.done);
++    }
++}
++
++/// Reads `jobs` on the idle ring `g`; returns once the kernel is done with every buffer. A short or failed read is
++/// repeated by `readAt`, whose answer counts.
++fn readTogether(g: *linux.IoUring, jobs: []const Job) [bulk_depth]bool {
++    var ok: [bulk_depth]bool = @splat(false);
++    for (jobs, 0..) |j, i| _ = g.read(i, j.fd, .{ .buffer = j.buf }, j.off) catch unreachable; // the ring is idle and holds them all
++    var left: u32 = @intCast(jobs.len);
++    while (left > 0) {
++        _ = g.submit_and_wait(left) catch |e| switch (e) {
++            error.SignalInterrupt => {},
++            error.SystemResources, error.CompletionQueueOvercommitted => sleepBackoffNs(50 * std.time.ns_per_us),
++            // the reads in flight still own their buffers: there is no safe way on
++            else => std.debug.panic("engram: a bulk reader's io_uring_enter failed ({t})", .{e}),
++        };
++        var cqes: [bulk_depth]linux.io_uring_cqe = undefined;
++        const n = g.copy_cqes(&cqes, 0) catch 0;
++        for (cqes[0..n]) |c| {
++            const j = jobs[@intCast(c.user_data)];
++            ok[@intCast(c.user_data)] = c.res >= 0 and @as(u64, @intCast(c.res)) >= @min(j.buf.len, j.size - j.off);
++        }
++        left -= n;
++    }
++    for (jobs, ok[0..jobs.len]) |j, *good| {
++        if (!good.*) good.* = if (readAt(j.fd, j.size, j.direct, j.buf, j.off)) true else |_| false;
++        if (!j.direct) _ = linux.fadvise(j.fd, @intCast(j.off), @intCast(j.buf.len), linux.POSIX_FADV.DONTNEED);
++    }
++    return ok;
++}
++
+ pub fn openFile(path: [:0]const u8) !File {
+     var direct = true;
+     var rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true }, 0);
+@@ -637,7 +722,8 @@ pub fn closeTable(r: *Rows, t: *Table) void {
+ /// Recover failed destinations before callers classify cached/pending ids or remember reusable batch indices.
+ pub fn recover(r: anytype) !void {
+     // A previously failed drain still owns its destinations and map entries until completion.
+-    if (r.pool == null) for (r.batches.items, 0..) |*b, i| if (b.in_use and b.failed) {
++    // (The reader threads' failed batches are dropped by `settle`.)
++    for (r.batches.items, 0..) |*b, i| if (b.in_use and !b.pooled and b.failed) {
+         try r.drain(@intCast(i));
+         discard(r, @intCast(i));
+     };
+@@ -651,6 +737,7 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     var ext: std.ArrayList(Extent) = .empty;
+     errdefer ext.deinit(gpa);
+     var total: usize = 0;
++    const dense = if (r.pool) |p| p.min > 0 else false;
+     for (rows_in, 0..) |x, k| {
+         const s = header_bytes + (x - t.h.lo) * row_bytes;
+         const s0 = s / sector * sector;
+@@ -665,7 +752,9 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+                 continue;
+             }
+         }
+-        total = std.mem.alignForward(usize, total, page);
++        // TF_DSV41_ENGRAM_BULK packs the extents: whole sectors each, so every one still starts on a sector (a file system
++        // that wants more is read buffered). A page each is about five times the fresh memory of a segment's batch.
++        if (!dense) total = std.mem.alignForward(usize, total, page);
+         try ext.append(gpa, .{ .off = s0, .len = s1 - s0, .at = total, .first = @intCast(k), .count = 1 });
+         total += @intCast(s1 - s0);
+     }
+@@ -687,7 +776,7 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     errdefer if (!published) gpa.free(extents);
+     const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .split_reads = split_reads, .left = 0 };
+     try t.map.ensureUnusedCapacity(gpa, @intCast(owned.len));
+-    if (r.pool) |p| {
++    if (r.pool) |p| if (p.min == 0 or (!urgent and b.readCount() > p.min)) {
+         // the batch's slot and its extents queued under the pool's lock (a worker settles batches.items[bi])
+         p.lock();
+         const queued = r.queue(p, t, b, urgent);
+@@ -697,8 +786,13 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         _ = std.c.pthread_cond_broadcast(&p.work);
+         for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
+         return bi;
+-    }
+-    const bi = try r.slotFor(b);
++    };
++    const bi = blk: {
++        // the batch list may move: not while a reader thread looks into it
++        if (r.pool) |p| p.lock();
++        defer if (r.pool) |p| p.unlock();
++        break :blk try r.slotFor(b);
++    };
+     published = true;
+     errdefer {
+         r.batches.items[bi].failed = true;
+@@ -790,6 +884,7 @@ pub fn queue(r: anytype, p: *Pool, t: *const Table, b: Batch, urgent: bool) !u32
+     try p.jobs.ensureUnusedCapacity(r.gpa, n);
+     const bi = try r.slotFor(b);
+     const bp = &r.batches.items[bi];
++    bp.pooled = true;
+     r.stats.reads += n;
+     const at = if (urgent) p.head else p.jobs.items.len;
+     if (urgent) {
+@@ -904,12 +999,12 @@ pub fn reap(r: *Rows, at_least: u32) !void {
+ 
+ /// Completes every accepted or queued request. Errors leave the full owner published for retry/close.
+ pub fn drain(r: *Rows, bi: u32) !void {
+-    if (r.pool) |p| {
++    if (r.pool) |p| if (r.batches.items[bi].pooled) {
+         p.lock();
+         defer p.unlock();
+         while (r.batches.items[bi].left > 0) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+         return;
+-    }
++    };
+     if (r.ring) |*g| {
+         // Include SQEs not accepted by a failed/partial submit in the completion barrier.
+         try flushSq(r, g);
+@@ -932,13 +1027,13 @@ pub fn discard(r: anytype, bi: u32) void {
+ 
+ /// Blocks until batch `bi`'s reads are done.
+ pub fn wait(r: *Rows, bi: u32) !void {
+-    if (r.pool) |p| {
++    if (r.pool) |p| if (r.batches.items[bi].pooled) {
+         p.lock();
+         defer p.unlock();
+         while (r.batches.items[bi].left > 0) _ = std.c.pthread_cond_wait(&p.done, &p.mu);
+         if (r.batches.items[bi].failed) return error.EngramReadFailed;
+         return;
+-    }
++    };
+     if (r.ring) |*g| {
+         if (g.sq_ready() > 0) try flushSq(r, g);
+     }
+diff --git a/zig/src/families/deepseek_v41/engram_recovery_test.zig b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+index 773936f5795d3b42cec6afb73bd12222994da8c9..38689af4a2b853418f0ae651be41db5960b836c4 100644
+--- a/zig/src/families/deepseek_v41/engram_recovery_test.zig
++++ b/zig/src/families/deepseek_v41/engram_recovery_test.zig
+@@ -5,6 +5,7 @@ const io = @import("engram_io.zig");
+ const format = @import("engram_rows.zig");
+ const production = @import("engram_rows_linux.zig");
+ const Fake = struct {
++    hold: u8 = 1,
+     gpa: std.mem.Allocator,
+     tables: []io.Table,
+     batches: std.ArrayList(io.Batch) = .empty,
+diff --git a/zig/src/families/deepseek_v41/engram_rows_darwin.zig b/zig/src/families/deepseek_v41/engram_rows_darwin.zig
+index 481da66ca89a0508bb87bcd6bbcf507e1702dcca..7326980b329bffea4eddeb9a09ca500093aaaf6a 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_darwin.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_darwin.zig
+@@ -35,6 +35,8 @@ pub const Rows = struct {
+     /// no native AIO on Darwin: always null, startAio refuses
+     aio: ?Aio = null,
+     batches: std.ArrayList(Batch) = .empty,
++    /// as engram_rows_linux.zig's
++    hold: u8 = 1,
+     lut: *[65536]u16,
+     cap: u32,
+     stats: Stats = .{},
+@@ -181,6 +183,12 @@ pub const Rows = struct {
+         return error.EngramAioUnavailable;
+     }
+ 
++    /// TF_DSV41_ENGRAM_BULK's threads stand beside io_uring: none here.
++    pub fn startBulk(r: *Rows, n: u32, min: usize) !void {
++        _ = .{ r, n, min };
++        return error.EngramPool;
++    }
++
+     /// The reader threads: `n` workers each reading queued extents with pread.
+     pub fn startPool(r: *Rows, n: u32) !void {
+         if (r.pool != null or n == 0) return error.EngramPool;
+@@ -312,7 +320,7 @@ pub const Rows = struct {
+         const t = &r.tables[b.table];
+         const keep = !bad and b.rows.len <= r.cap / 4;
+         // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+-        if (!keep and !bad and !b.read and (b.unread < 1 or li != b.table)) {
++        if (!keep and !bad and !b.read and (b.unread < r.hold or li != b.table)) {
+             if (li == b.table) b.unread += 1;
+             return;
+         }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 3514fd425688d4456e0b96ea2366cd4a4ec181db..96918037808a80ce27602c5fe96abe0ba80cf679 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -36,6 +36,9 @@ pub const Rows = struct {
+     /// TF_DSV41_ENGRAM_REAP_BATCH=1: wait/drain reap up to 64 completions at a time (default off: 1)
+     reap_batch: bool = false,
+     batches: std.ArrayList(Batch) = .empty,
++    /// The reads of its table a finished bulk batch waits through unread: a segment's; a pair's three (TF_DSV41_PF_PAIR:
++    /// both segments before it, then the first of its own pair)
++    hold: u8 = 1,
+     lut: *[65536]u16,
+     cap: u32,
+     stats: Stats = .{},
+@@ -92,7 +95,7 @@ pub const Rows = struct {
+         r.reap_batch = try reapBatchEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
+-        r.ring = (if (uring_off) error.PermissionDenied else (linux.IoUring.init(512, 0) catch linux.IoUring.init(256, 0))) catch |e| blk: {
++        r.ring = (if (uring_off) error.PermissionDenied else (linux.IoUring.init(engram_io.ring_depth, 0) catch linux.IoUring.init(256, 0))) catch |e| blk: {
+             if ((try aioEnv())) {
+                 if (Aio.init()) |a| {
+                     r.aio = a;
+@@ -107,6 +110,11 @@ pub const Rows = struct {
+             } else if (!quiet) std.log.scoped(.dsv41).warn("engram: no io_uring ({t}) and TF_DSV41_ENGRAM_QD=0; rows are read when a window needs them", .{e});
+             break :blk null;
+         };
++        const bulk = try engram_io.bulkThreads();
++        if (bulk > 0 and r.ring != null) {
++            try r.startBulk(bulk, engram_io.ring_depth);
++            std.log.scoped(.dsv41).info("engram: read-ahead of more than {d} reads on {d} threads (TF_DSV41_ENGRAM_BULK)", .{ engram_io.ring_depth, bulk });
++        }
+         const ka_ms = engram_io.keepaliveMsEnv() catch 25;
+         if (ka_ms > 0) if (keepaliveFd(r.tables, release != null)) |fd| {
+             r.ka = engram_io.Keepalive.start(gpa, fd, &r.last_io_ns, ka_ms) catch |e| blk: {
+@@ -141,6 +149,7 @@ pub const Rows = struct {
+ 
+     pub const startAio = engram_io.startAio;
+     pub const startPool = engram_io.startPool;
++    pub const startBulk = engram_io.startBulk;
+     pub const stopPool = engram_io.stopPool;
+     const worker = engram_io.worker;
+     const openTable = engram_io.openTable;
+@@ -248,7 +257,7 @@ pub const Rows = struct {
+             const bulk_limit = @min(r.cap / 4, 16384);
+             const keep = !b.failed and b.rows.len <= bulk_limit;
+             // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+-            if (!keep and !b.failed and !b.read and (b.unread < 1 or li != b.table)) {
++            if (!keep and !b.failed and !b.read and (b.unread < r.hold or li != b.table)) {
+                 if (li == b.table) b.unread += 1;
+                 continue;
+             }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 8d9081f44da339b407da1fe9ddc7de436f44ef5c..fbd1434f3a6b41a52e766618908890b3e93f6b29 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -65,10 +65,11 @@ fn sha(out: []const u16) [32]u8 {
+ }
+ 
+ /// How a test reads: serially on the calling thread, by the reader threads (no io_uring), or by io_uring.
+-const Mode = enum { sync, pool, uring, aio, aio_poll };
++/// bulk: io_uring, and the threads for read-ahead of more than 4 extents.
++const Mode = enum { sync, pool, uring, bulk, aio, aio_poll };
+ // Darwin has no io_uring or native AIO: serial and the reader threads only.
+ const modes = if (@import("builtin").os.tag == .linux)
+-    [_]Mode{ .sync, .pool, .uring, .aio, .aio_poll }
++    [_]Mode{ .sync, .pool, .uring, .bulk, .aio, .aio_poll }
+ else
+     [_]Mode{ .sync, .pool };
+ 
+@@ -86,10 +87,11 @@ fn openRows(a: std.mem.Allocator, io: std.Io, tmp: *testing.TmpDir, mode: Mode)
+         r.aio.?.deinit();
+         r.aio = null;
+     }
+-    if (mode != .uring) if (r.ring) |*g| {
++    if (mode != .uring and mode != .bulk) if (r.ring) |*g| {
+         g.deinit();
+         r.ring = null;
+     };
++    if (mode == .bulk and r.pool == null) try r.startBulk(8, 4);
+     if (mode == .pool and r.pool == null) try r.startPool(8);
+     if (mode == .sync) r.stopPool(); // no io_uring here: open started the pool
+     return r;
+@@ -215,6 +217,49 @@ test "engram rows: a prompt segment's bulk reads issued ahead wait through one u
+     }
+ }
+ 
++test "engram rows: a pair's bulk reads (TF_DSV41_PF_PAIR) wait through the pair before and each other" {
++    // both segments of pair k + 1 issued, pair k reads twice, then k + 1's first and second: no miss, no read
++    const a = testing.allocator;
++    const io = testing.io;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var lut_sha: [32]u8 = undefined;
++    const fx = try parseFx(arena.allocator(), &lut_sha);
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try writeShard(a, io, tmp.dir, fx);
++    const all = try a.alloc(i64, fx.rows);
++    defer a.free(all);
++    for (all, 0..) |*x, k| x.* = @intCast(fx.lo + k);
++    const half = all.len / 2;
++    try testing.expect(half > 4096 / 4); // each a bulk batch
++    const big = try a.alloc(u16, half * 256);
++    defer a.free(big);
++    const few = [_]i64{ all[0], all[half] }; // rows pair k shares with either batch
++    var two: [2 * 256]u16 = undefined;
++    for (modes) |mode| for ([_]u8{ 3, 1 }) |hold| {
++        const r = try openRows(a, io, &tmp, mode);
++        defer r.close();
++        r.hold = hold;
++        try r.issue(0, all[0..half]);
++        try r.issue(0, all[half..][0..half]);
++        const reads = r.stats.reads;
++        try r.rows(0, &few, 256, &two);
++        try r.rows(0, &few, 256, &two);
++        for ([_][]const i64{ all[0..half], all[half..][0..half] }) |ids| {
++            try r.rows(0, ids, 256, big);
++            for (ids, 0..) |x, k| for (0..256) |j| {
++                const row: u64 = @intCast(x);
++                try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], big[k * 256 + j]);
++            };
++        }
++        // one read's wait, as before: the pair's rows are thrown away and read again
++        try testing.expectEqual(hold == 1, r.stats.misses > 0);
++        if (hold == 3) try testing.expectEqual(reads, r.stats.reads);
++        for (r.batches.items) |b| try testing.expect(!b.in_use);
++    };
++}
++
+ test "engram rows: a prompt segment ahead on two tables survives the segment's layer-1 then layer-14 reads" {
+     // both layers' batches of k + 1 issued, k reads 1 then 14, k + 1 reads 1 (settle) then 14: no miss on either table
+     const a = testing.allocator;
+@@ -240,10 +285,11 @@ test "engram rows: a prompt segment ahead on two tables survives the segment's l
+         defer a.free(root);
+         const r = try er.Rows.open(a, root, 0, 2, &.{ 1, 14 }, 4096);
+         defer r.close();
+-        if (mode != .uring) if (r.ring) |*g| {
++        if (mode != .uring and mode != .bulk) if (r.ring) |*g| {
+             g.deinit();
+             r.ring = null;
+         };
++        if (mode == .bulk and r.pool == null) try r.startBulk(8, 4);
+         if (mode == .pool and r.pool == null) try r.startPool(8);
+         if (mode == .sync) r.stopPool();
+         try r.issue(0, all);
+@@ -276,34 +322,40 @@ test "engram rows: the reader threads with many batches in flight (issued, misse
+     var tmp = testing.tmpDir(.{});
+     defer tmp.cleanup();
+     try writeShard(a, io, tmp.dir, fx);
+-    const r = try openRows(a, io, &tmp, .pool);
+-    defer r.close();
+-    var rng = std.Random.DefaultPrng.init(4101);
+-    const rand = rng.random();
+-    const sets = try a.alloc([]i64, 48);
+-    defer {
+-        for (sets) |q| a.free(q);
+-        a.free(sets);
+-    }
+-    for (sets) |*q| {
+-        q.* = try a.alloc(i64, 1 + rand.uintLessThan(usize, 300));
+-        for (q.*) |*x| x.* = @intCast(fx.lo + rand.uintLessThan(u64, fx.rows));
+-    }
+-    // every set issued ahead, then read in reverse (later batches waited for first), each read checked value by value
+-    for (sets) |q| try r.issue(0, q);
+-    var k = sets.len;
+-    while (k > 0) {
+-        k -= 1;
+-        const q = sets[k];
+-        const out = try a.alloc(u16, q.len * 256);
+-        defer a.free(out);
+-        try r.rows(0, q, 256, out);
+-        for (q, 0..) |x, i| for (0..256) |j| {
+-            const row: u64 = @intCast(x);
+-            try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
+-        };
+-    }
+-    try testing.expect(r.stats.issued > 0);
++    for (modes) |mode| if (mode == .pool or mode == .bulk) {
++        const r = try openRows(a, io, &tmp, mode);
++        defer r.close();
++        var rng = std.Random.DefaultPrng.init(4101);
++        const rand = rng.random();
++        const sets = try a.alloc([]i64, 48);
++        defer {
++            for (sets) |q| a.free(q);
++            a.free(sets);
++        }
++        for (sets) |*q| {
++            q.* = try a.alloc(i64, 1 + rand.uintLessThan(usize, 300));
++            for (q.*) |*x| x.* = @intCast(fx.lo + rand.uintLessThan(u64, fx.rows));
++        }
++        // every set issued ahead, then read in reverse (later batches waited for first), each read checked value by value
++        for (sets) |q| try r.issue(0, q);
++        var k = sets.len;
++        while (k > 0) {
++            k -= 1;
++            const q = sets[k];
++            const out = try a.alloc(u16, q.len * 256);
++            defer a.free(out);
++            try r.rows(0, q, 256, out);
++            for (q, 0..) |x, i| for (0..256) |j| {
++                const row: u64 = @intCast(x);
++                try testing.expectEqual(r.lut[@as(usize, recordByte(row, 256 + j / 32)) << 8 | recordByte(row, j)], out[i * 256 + j]);
++            };
++        }
++        try testing.expect(r.stats.issued > 0);
++        // beside io_uring both readers took part
++        var on = [2]usize{ 0, 0 };
++        for (r.batches.items) |b| on[@intFromBool(b.pooled)] += 1;
++        if (mode == .bulk) try testing.expect(on[1] > 0);
++    };
+ }
+ 
+ test "engram rows: shard headers" {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 0e60e03fe6d9c577043e064a08b7dfee7c8c132d..9b2d89c2394808fd562219084fe925f2258741ca 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 133, 76, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index f9d43f6a1b5e134fd5841f49624fa46246218af8..8ad09e97f0f405b7aa892101425f5f02d163e6d8 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -176,4 +176,9 @@ fn untried(f: *const Forward) !void {
+         log.err("TF_DSV41_PF_COMPACT is for FP16 experts: not tried with TF_DSV41_PF_MOE_FP8=1", .{});
+         return error.BadKnob;
+     }
++    const inplace = std.mem.eql(u8, env("TF_DSV41_ENGRAM_INPLACE") orelse "0", "1");
++    if (inplace and try sys_env.read(u32, "TF_DSV41_ENGRAM_BULK", 0) > 0) {
++        log.err("TF_DSV41_ENGRAM_BULK is not tried with TF_DSV41_ENGRAM_INPLACE=1", .{});
++        return error.BadKnob;
++    }
+ }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index d1f000f15c0a5038b649b871df8bce128f565087..fbb052efa9e731e255c0559b76b3e4ac520e6893 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -111,6 +111,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_SESSION_SKIP_COVERED", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_DELTA", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_SESSION_SLOTS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ENGRAM_BULK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 64, .forms = "reader threads, 0 to 64, for the Engram read-ahead io_uring's ring cannot hold (0: none)" },
+     .{ .name = "TF_DSV41_ENGRAM_QD", .scope = .dsv41, .kind = .u32, .forms = "a whole reader-thread count from 0 to 4294967295 (0 reads serially)" },
+     .{ .name = "TF_DSV41_ENGRAM_READERS", .scope = .dsv41, .kind = .u32, .max = 32, .forms = "a whole reader-thread count from 0 to 32 (0 reads serially)" },
+     .{ .name = "TF_DSV41_GEN_STREAMS", .scope = .dsv41, .kind = .size, .min = 1, .forms = "a whole request count from 1 to the native size maximum" },
+-- 
+2.43.0
+

@@ -177,6 +177,7 @@ PF_MOE_FP8="${PF_MOE_FP8:-0}"
 PF_MOE_BF16_Y="${PF_MOE_BF16_Y:-0}"
 PF_ROUTER_TC="${PF_ROUTER_TC:-0}"
 PF_WS_KEEP="${PF_WS_KEEP:-0}"
+PREFILL_FAST="${PREFILL_FAST:-0}"
 PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
 OWN_PREFILL="${OWN_PREFILL:-1}"
@@ -408,7 +409,24 @@ check_runtime_memory_knobs() {
   fi
 }
 
+# PREFILL_FAST (patches 0137-0141) has only been run on the stock prefill path: refuse the rest before a restart.
+check_prefill_fast() {
+  case "$PREFILL_FAST" in 0) return 0 ;; 1|2) ;; *) die "PREFILL_FAST must be 0, 1 or 2" ;; esac
+  local bad=()
+  [[ "$PREFILL_MODE" == replay ]] || bad+=("PREFILL_MODE=$PREFILL_MODE")
+  [[ "$GM_V2" == 1 ]] || bad+=("GM_V2=$GM_V2")
+  [[ "$GM_GU2" != 1 ]] || bad+=("GM_GU2=1")
+  [[ "$PF_4K" != 1 ]] || bad+=("PF_4K=1")
+  [[ "${PF_TBO:-0}" == 0 ]] || bad+=("PF_TBO=$PF_TBO")
+  [[ "${PF_OVERLAP:-0}" == 0 ]] || bad+=("PF_OVERLAP=$PF_OVERLAP")
+  [[ "${PF_MOE_FP8:-0}" == 0 ]] || bad+=("PF_MOE_FP8=$PF_MOE_FP8")
+  [[ "$PF_ROUTER_TC" != 1 ]] || bad+=("PF_ROUTER_TC=1")
+  [[ "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-0}}" == 0 ]] || bad+=("ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
+  (( ${#bad[@]} == 0 )) || die "PREFILL_FAST=$PREFILL_FAST does not work with ${bad[*]}"
+}
+
 check_prefill_rows() {
+  check_prefill_fast
   [[ -n "$PREFILL_ROWS" ]] || return 0
   if [[ "$PF_4K" == 1 ]]; then
     [[ "$PREFILL_ROWS" == 4096 ]] || die "PF_4K=1 requires PREFILL_ROWS unset or 4096"
@@ -601,6 +619,15 @@ dsv41_engine_env() {
   [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
+  [[ "$PREFILL_FAST" == 0 ]] || _out+=(
+    "TF_DSV41_PF_COMPACT=1"    # 0137: compact routed-expert kernels
+    "TF_DSV41_ENGRAM_BULK=16"  # 0139: Engram reader threads
+    # 0140 (its exchanges use 0138): row halves, segment pairs, wider kernels
+    "TF_DSV41_PF_SPLIT=2" "TF_DSV41_PF_SWAP=1" "TF_DSV41_PF_PAIR=1" "TF_DSV41_PF_EARLY=2" "TF_DSV41_PF_GROUP=15"
+    "TF_DSV41_PF_RING=3" "TF_DSV41_PF_SHORT=1" "TF_DSV41_PF_DENSE_NARROW=1" "TF_DSV41_PF_CSA=1" "TF_DSV41_PF_ROUTER=1" "TF_DSV41_PF_IX=1"
+  )
+  # 0141, lossy: pairs keep expert outputs in fp16, and prefill drops low-weight experts as EXPERT_TOPP does in decode
+  [[ "$PREFILL_FAST" != 2 ]] || _out+=("TF_DSV41_PF_Y16=1" "TF_DSV41_PF_TOPP=0.85")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
   [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
@@ -649,7 +676,7 @@ dsv41_engine_env() {
   [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
   if [[ "$ENGINE_NCCL_TRIM" == 1 ]]; then
     [[ -n "${NCCL_MAX_NCHANNELS:-}" ]] || _out+=("NCCL_MAX_NCHANNELS=4")
-    [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=2097152")
+    [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=$([[ "$PREFILL_FAST" == 0 ]] && echo 2097152 || echo 1048576)")
     [[ -n "${NCCL_PROTO:-}" || "$COMM_BACKEND" != roce ]] || _out+=("NCCL_PROTO=Simple")
   fi
   if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then

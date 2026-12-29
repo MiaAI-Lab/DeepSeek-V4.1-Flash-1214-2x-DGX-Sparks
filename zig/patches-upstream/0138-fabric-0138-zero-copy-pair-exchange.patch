@@ -1,0 +1,809 @@
+From 4cf6b41294f3eb217a766ad14909807353158d70 Mon Sep 17 00:00:00 2001
+From: totallyareaa <375399378+totallyareaa@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 15:18:59 -0500
+Subject: [PATCH] fabric: 0138 zero-copy pair exchange through pinned slots
+ over RoCE
+
+tp.swap: slots registered with the HCAs that the GPU writes and reads directly, rung and awaited on the stream. Opened only when a family sets Config.swap_bytes (default 0).
+---
+ zig/src/cuda/driver.zig              |   5 +-
+ zig/src/fabric/tp/config.zig         |   9 +
+ zig/src/fabric/tp/hybrid.zig         |   4 +
+ zig/src/fabric/tp/roce_guard.zig     |  67 +++-
+ zig/src/fabric/tp/roce_post_test.zig |  23 ++
+ zig/src/fabric/tp/roce_verbs.zig     |  35 ++-
+ zig/src/fabric/tp/swap.zig           | 442 +++++++++++++++++++++++++++
+ zig/src/fabric/tp/tp.zig             |  19 ++
+ 8 files changed, 598 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/fabric/tp/swap.zig
+
+diff --git a/zig/src/cuda/driver.zig b/zig/src/cuda/driver.zig
+index 8e68b4aa30e598fa824dcf500c026084565d9133..3521948130a4cc75f3a3a7c3c9ad571e3e72ed9b 100644
+--- a/zig/src/cuda/driver.zig
++++ b/zig/src/cuda/driver.zig
+@@ -25,9 +25,12 @@ pub const Driver = struct {
+     func_name: ?FuncGetName = null,
+     /// Optional, as cuFuncGetName: only TF_CUDA_HOST_WFE's stream waits use it.
+     write_value32: ?WriteValue32 = null,
++    /// Optional, as cuFuncGetName: the zero-copy swap's waits (fabric/tp/swap.zig).
++    wait_value32: ?WaitValue32 = null,
+ 
+     pub const FuncGetName = *const fn (*?[*:0]const u8, abi.Function) callconv(.c) abi.Result;
+     pub const WriteValue32 = *const fn (abi.Stream, abi.DevicePtr, u32, c_uint) callconv(.c) abi.Result;
++    pub const WaitValue32 = *const fn (abi.Stream, abi.DevicePtr, u32, c_uint) callconv(.c) abi.Result;
+ 
+     pub fn open() Error!Driver {
+         return openPath(platform.cuda_driver);
+@@ -45,7 +48,7 @@ pub const Driver = struct {
+                 return error.MissingSymbol;
+             };
+         }
+-        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName"), .write_value32 = lib.lookup(WriteValue32, "cuStreamWriteValue32_v2") };
++        const d: Driver = .{ .lib = lib, .api = api, .func_name = lib.lookup(FuncGetName, "cuFuncGetName"), .write_value32 = lib.lookup(WriteValue32, "cuStreamWriteValue32_v2"), .wait_value32 = lib.lookup(WaitValue32, "cuStreamWaitValue32_v2") };
+         try d.check(api.cuInit(0), "cuInit");
+         var buf: [256]u8 = undefined;
+         if (d.tooOld(&buf)) |why| {
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index e3bbbab97176168df7f06cc35fcf3708e48b6a47..3d64d42a4797dfed3824d6728726042bef7dbca1 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -49,6 +49,10 @@ pub const Config = struct {
+     mailbox_ranks: u32 = 2,
+     /// TF_TP_ROCE_CHUNKED_KB: `allGatherV` strides up to this go RoCE in ops of at most a slot (0: off).
+     roce_chunked_bytes: usize = 0,
++    /// swap.zig: bytes a slot of the zero-copy pair exchange (0: none), set by a family before `Session.open`.
++    swap_bytes: usize = 0,
++    /// Its slots each way (swap.zig: 2 to `max_slots`, used in turn).
++    swap_slots: u32 = 2,
+     /// A mailbox wait for the peer gives up after this long and poisons the transport (fail-stop).
+     mailbox_timeout_ns: u64 = 120 * std.time.ns_per_s,
+     /// TF_TP_INBOX (Inbox): host keeps every existing family's region.
+@@ -225,6 +229,11 @@ pub const Config = struct {
+             h.update(std.mem.asBytes(&c.mailbox_ranks));
+         }
+         h.update(std.mem.asBytes(&c.roce_chunked_bytes));
++        if (c.swap_bytes > 0) {
++            h.update("swap");
++            h.update(std.mem.asBytes(&c.swap_bytes));
++            h.update(std.mem.asBytes(&c.swap_slots));
++        }
+         h.update(std.mem.asBytes(&c.failfast));
+         h.update(std.mem.asBytes(&c.roce_wire));
+         h.update(std.mem.asBytes(&c.roce_fallback));
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 78bbb66eff6c4ae65357f673d62bf95d7e353852..6c69605c772bd7407f1c357d90045358b7985b5b 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -75,6 +75,8 @@ pub const Hybrid = struct {
+     chunked_bytes: usize = 0,
+     /// Every rank's `varFits(16)`, agreed at `Session.open` (the bootstrap's all-gather): `varAgreed`'s answer.
+     var_agreed: bool = false,
++    /// The session's zero-copy pair exchange, checked and aborted with the rest.
++    swap: ?*@import("swap.zig").Swap = null,
+ 
+     pub fn iface(h: *Hybrid) collective.Collective {
+         return .{ .ptr = h, .vtable = if (h.small == .mailbox) &mailbox_vtable else &roce_vtable };
+@@ -191,12 +193,14 @@ pub const Hybrid = struct {
+     fn check(ptr: *anyopaque) Error!void {
+         const h = self_(ptr);
+         try h.small.check();
++        if (h.swap) |w| try w.check();
+         try Nccl.iface(h.nccl).check();
+     }
+ 
+     fn abort(ptr: *anyopaque) void {
+         const h = self_(ptr);
+         h.small.abort();
++        if (h.swap) |w| w.abort();
+         Nccl.iface(h.nccl).abort();
+     }
+ };
+diff --git a/zig/src/fabric/tp/roce_guard.zig b/zig/src/fabric/tp/roce_guard.zig
+index 515200b80084a2bb425e9913a71258e33bcf2464..d8deb232600a33eb21e10d0928760ff964169c79 100644
+--- a/zig/src/fabric/tp/roce_guard.zig
++++ b/zig/src/fabric/tp/roce_guard.zig
+@@ -16,8 +16,9 @@ pub fn activeHcas(n_hca: u32, padded: u32) u32 {
+     return if (n_hca > 1 and padded <= single_hca_bytes) 1 else n_hca;
+ }
+ 
+-/// Both ranks' region layout (roce.zig's): byte offsets and the registered length every post must stay inside.
+-pub const Layout = struct { send: u64, recv: u64, flags: u64, slot: u64, len: u64 };
++/// Both ranks' region layout (roce.zig's): byte offsets and the registered length every post must stay inside; `slots`:
++/// send slots and as many receive slots (a long post's: 2 or more).
++pub const Layout = struct { send: u64, recv: u64, flags: u64, slot: u64, len: u64, slots: u32 = 2 };
+ 
+ /// One HCA's share of a post: its data stripe in this rank's send slot and the peer's receive slot, and its flag word.
+ pub const Stripe = struct { local: u64, remote: u64, len: u32, flag: u64 };
+@@ -39,6 +40,33 @@ pub fn stripes(l: Layout, n_hca: u32, slot: u32, padded: u32, out: *[max_hcas]St
+     }
+ }
+ 
++/// The largest piece of a long post (swap.zig): under `max_write`, and four of them fill `VerbsWire`'s bytes in flight.
++pub const long_piece: u32 = 512 << 10;
++
++/// Rail `hca`'s part of slot `slot`'s first `bytes` bytes, [from, to): halves cut on a page, so a rail never splits one.
++pub fn railSpan(n_hca: u32, hca: u32, bytes: u64) [2]u64 {
++    if (n_hca < 2) return .{ 0, bytes };
++    const cut = @min(bytes, std.mem.alignForward(u64, bytes / 2, 4096));
++    return if (hca == 0) .{ 0, cut } else .{ cut, bytes };
++}
++
++/// The piece at `offset` of rail `hca`'s part of a long post. The slot's flag word goes with the rail's last piece; the
++/// others write a word nobody waits on (past the last slot's), so one posting path serves both. Bounds before the verb, as `stripes`.
++pub fn piece(l: Layout, n_hca: u32, hca: u32, slot: u32, bytes: u64, offset: u64) Error!Stripe {
++    if (n_hca == 0 or n_hca > max_hcas or hca >= n_hca or slot >= l.slots) return error.OutOfRegion;
++    if (bytes == 0 or bytes % 16 != 0 or bytes > l.slot) return error.OutOfRegion;
++    const span = railSpan(n_hca, hca, bytes);
++    if (offset % long_piece != 0 or span[0] + offset >= span[1]) return error.OutOfRegion;
++    const len = @min(long_piece, span[1] - span[0] - offset);
++    const last = span[0] + offset + len == span[1];
++    const at = slot * l.slot + span[0] + offset;
++    const word = (@as(u64, if (last) slot else l.slots) * max_hcas + hca) * flag_stride;
++    const o: Stripe = .{ .local = l.send + at, .remote = l.recv + at, .len = @intCast(len), .flag = l.flags + word };
++    if (!within(o.local, len, l.send + slot * l.slot, l.slot) or !within(o.remote, len, l.recv + slot * l.slot, l.slot)) return error.OutOfRegion;
++    if (!within(o.flag, 4, l.flags, l.send - l.flags) or !within(o.local, len, 0, l.len) or !within(o.remote, len, 0, l.len)) return error.OutOfRegion;
++    return o;
++}
++
+ fn within(at: u64, len: u64, lo: u64, size: u64) bool {
+     return at >= lo and at + len <= lo + size;
+ }
+@@ -78,3 +106,38 @@ test "a post past its slot, a third slot, an unpadded or empty post, or no HCA i
+     short.len -= 16;
+     try std.testing.expectError(error.OutOfRegion, stripes(short, 2, 1, @intCast(l.slot), &s));
+ }
++
++test "a long post's pieces tile the slot's bytes once, each at most 512 KiB, the flag with each rail's last" {
++    const slot: u64 = 10 << 20;
++    for ([_]u32{ 2, 4 }) |slots| {
++        const l: Layout = .{ .send = 8192, .recv = 8192 + slots * slot, .flags = 4096, .slot = slot, .len = 8192 + 2 * slots * slot, .slots = slots };
++        try longPieces(l);
++    }
++}
++
++fn longPieces(l: Layout) !void {
++    const slot = l.slot;
++    for ([_]u32{ 1, 2 }) |n_hca| for ([_]u64{ 16, 4096, 4112, long_piece, 2 * long_piece + 16, 9_999_984, slot }) |bytes| for (0..l.slots) |k| {
++        var next: u64 = 0;
++        for (0..n_hca) |h| {
++            const span = railSpan(n_hca, @intCast(h), bytes);
++            try std.testing.expectEqual(next, span[0]);
++            var o: u64 = 0;
++            while (span[0] + o < span[1]) : (o += long_piece) {
++                const p = try piece(l, n_hca, @intCast(h), @intCast(k), bytes, o);
++                try std.testing.expect(p.len > 0 and p.len <= long_piece and p.len <= max_write);
++                try std.testing.expectEqual(l.send + k * slot + next, p.local);
++                try std.testing.expectEqual(l.recv + k * slot + next, p.remote);
++                next += p.len;
++                const word: u64 = if (next == span[1]) k else l.slots;
++                try std.testing.expectEqual(l.flags + (word * max_hcas + h) * flag_stride, p.flag);
++            }
++        }
++        try std.testing.expectEqual(bytes, next);
++    };
++    try std.testing.expectError(error.OutOfRegion, piece(l, 2, 0, 0, slot + 16, 0));
++    try std.testing.expectError(error.OutOfRegion, piece(l, 2, 0, l.slots, 4096, 0));
++    try std.testing.expectError(error.OutOfRegion, piece(l, 2, 0, 0, 24, 0));
++    try std.testing.expectError(error.OutOfRegion, piece(l, 2, 0, 0, slot, slot / 2));
++    try std.testing.expectError(error.OutOfRegion, piece(l, 2, 0, 0, slot, 4096));
++}
+diff --git a/zig/src/fabric/tp/roce_post_test.zig b/zig/src/fabric/tp/roce_post_test.zig
+index a284293000b9c589dd226ce6ce4b3279aa2230c7..9dd1092dd44b903f1e63856dd3901b201740d484 100644
+--- a/zig/src/fabric/tp/roce_post_test.zig
++++ b/zig/src/fabric/tp/roce_post_test.zig
+@@ -103,6 +103,29 @@ test "chunked strides posted back to back: at most 2 MiB in flight over both HCA
+     }
+ }
+ 
++test "a long post: every byte once in writes of at most 512 KiB, at most 2 MiB in flight, nothing outside the slot" {
++    const big: u64 = 10 << 20;
++    const region = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), Roce.regionBytes(big));
++    defer std.testing.allocator.free(region);
++    Fake.region = region;
++    Fake.slot_bytes = big;
++    defer Fake.slot_bytes = fake.slot;
++    for ([_]u32{ 1, 3, 17 }) |lag| {
++        Fake.reset(lag);
++        var hw: fake.Hw = .{};
++        var w = hw.wire(region);
++        for ([_]u64{ big, 4112, big - 16 }, 1..) |n, seq| try w.postLong(@intCast(seq & 1), @intCast(seq), n);
++        while (Fake.inflight > 0) try w.reap();
++        try std.testing.expectEqual(2 * big - 16 + 4112, Fake.bytes);
++        try std.testing.expectEqual(@as(u64, 0), Fake.outside);
++        try std.testing.expect(Fake.max_write <= 512 << 10);
++        try std.testing.expect(Fake.max_inflight <= 2 << 20);
++        const posts = Fake.posts;
++        try std.testing.expectError(error.OutOfRegion, w.postLong(0, 9, big + 16));
++        try std.testing.expectEqual(posts, Fake.posts);
++    }
++}
++
+ test "Roce.abort (the fail-fast hook) moves both QPs to error: no send goes out and no peer write lands" {
+     const region = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), Roce.regionBytes(fake.slot));
+     defer std.testing.allocator.free(region);
+diff --git a/zig/src/fabric/tp/roce_verbs.zig b/zig/src/fabric/tp/roce_verbs.zig
+index 62d33a315dd0354c971103772722238711346cf1..b10e87701a1821354181851bd939322e40411ad3 100644
+--- a/zig/src/fabric/tp/roce_verbs.zig
++++ b/zig/src/fabric/tp/roce_verbs.zig
+@@ -231,6 +231,8 @@ pub const VerbsWire = struct {
+     flag_off: usize,
+     send_off: usize,
+     slot_bytes: usize,
++    /// send slots, and as many receive slots
++    slots: u32 = 2,
+     region: []u8,
+     posted: u64 = 0,
+     /// The most stripe bytes in flight at once (posted, not completed), for tests and reports.
+@@ -244,9 +246,9 @@ pub const VerbsWire = struct {
+     abort_flag: ?*const std.atomic.Value(bool) = null,
+ 
+     /// Opens the HCAs, registers `region` on each and creates the queue pairs (INIT); `record` then goes to the peer.
+-    pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize }, traffic_class: u8) !VerbsWire {
++    pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize, slots: u32 = 2 }, traffic_class: u8) !VerbsWire {
+         if (specs.len == 0 or specs.len > max_hcas) return error.NoHca;
+-        var w: VerbsWire = .{ .v = try Verbs.open(null), .traffic_class = traffic_class, .recv_off = layout.recv, .flag_off = layout.flags, .send_off = layout.send, .slot_bytes = layout.slot, .region = region };
++        var w: VerbsWire = .{ .v = try Verbs.open(null), .traffic_class = traffic_class, .recv_off = layout.recv, .flag_off = layout.flags, .send_off = layout.send, .slots = layout.slots, .slot_bytes = layout.slot, .region = region };
+         errdefer w.close();
+         for (specs) |s| {
+             try w.openHca(s);
+@@ -575,6 +577,33 @@ pub const VerbsWire = struct {
+         w.posted += 1;
+     }
+ 
++    /// Slot `slot`'s first `bytes` bytes to the peer in pieces over every HCA (swap.zig), `seq` in the slot's flag word of
++    /// each rail behind its last piece. The caps are `post`'s: no write past guard.max_write, `max_inflight` over all HCAs.
++    pub fn postLong(w: *VerbsWire, slot: u32, seq: u32, bytes: u64) !void {
++        const l = w.regionLayout();
++        var seq_copy = seq;
++        var offset: u64 = 0;
++        var more = true;
++        while (more) : (offset += guard.long_piece) {
++            more = false;
++            for (w.hcas[0..w.n_hca], 0..) |*h, i| {
++                const span = guard.railSpan(w.n_hca, @intCast(i), bytes);
++                if (span[0] + offset >= span[1]) continue;
++                const s = try guard.piece(l, w.n_hca, @intCast(i), slot, bytes, offset);
++                while (w.inflight() + s.len > max_inflight) try w.reapWait();
++                while (h.outstanding >= ring_len) try w.reapWait();
++                try w.postStripe(h, i, s, seq, &seq_copy);
++                h.ring[(h.head + h.outstanding) % ring_len] = s.len;
++                h.outstanding += 1;
++                h.inflight += s.len;
++                _ = h.posts.fetchAdd(1, .release);
++                more = true;
++            }
++            if (w.inflight() > w.peak.load(.monotonic)) w.peak.store(w.inflight(), .monotonic);
++        }
++        w.posted += 1;
++    }
++
+     fn aborted(w: *const VerbsWire) bool {
+         return if (w.abort_flag) |f| f.load(.acquire) else false;
+     }
+@@ -668,7 +697,7 @@ pub const VerbsWire = struct {
+ 
+     /// This rank's layout; the MR covers `region` exactly and the peer's record matched it at connect.
+     pub fn regionLayout(w: *const VerbsWire) guard.Layout {
+-        return .{ .send = w.send_off, .recv = w.recv_off, .flags = w.flag_off, .slot = w.slot_bytes, .len = w.region.len };
++        return .{ .send = w.send_off, .recv = w.recv_off, .flags = w.flag_off, .slot = w.slot_bytes, .len = w.region.len, .slots = w.slots };
+     }
+ 
+     fn reapHca(w: *VerbsWire, h: *Hca) !void {
+diff --git a/zig/src/fabric/tp/swap.zig b/zig/src/fabric/tp/swap.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa3fdaaa75e230c8602167b20d5de57cec972fec
+--- /dev/null
++++ b/zig/src/fabric/tp/swap.zig
+@@ -0,0 +1,442 @@
++//! A zero-copy pair exchange of large slots: kernels write a pinned send slot, the stream rings, RDMA moves it, the
++//! stream waits. No kernel and no copy between; other work of the stream runs while the bytes move.
++//!
++//! Two to four slots, the same order on both ranks: write slot k, `ring(k)`, any work, `wait(k)`, read slot k's received
++//! bytes; the next ring is another slot's. A send slot is written again after the peer's next swap arrived, which the peer
++//! rings after its own wait for this one. A receive slot is written by the peer's next ring of that slot, which it makes
++//! after waiting for this rank's ring before it: so slot k's received bytes are to be read before the ring that precedes
++//! slot k's next one (two slots: before the next ring). Then nothing is overwritten while it is still sent or read.
++const std = @import("std");
++const log = @import("log.zig");
++const cuda = @import("cuda");
++const collective = @import("collective.zig");
++const Bootstrap = @import("bootstrap.zig").Bootstrap;
++const sock = @import("sock.zig");
++const rv = @import("roce_verbs.zig");
++const guard = @import("roce_guard.zig");
++const DevicePtr = collective.DevicePtr;
++const Error = collective.Error;
++
++const page = std.heap.page_size_min;
++// region: ctrl [4 KiB], flags [slots, then one unread][2 HCAs] at 128 B, send [slots][slot], recv [slots][slot]
++const flag_off = 4096;
++const send_off = 8192;
++pub const max_slots: u32 = 4;
++// ctrl words the stream writes: the doorbell, then bytes | slot of the swap in word 4 + (seq & 1), written before it
++const w_seq = 0;
++const w_op = 4;
++/// Polls with nothing issued before the proxy naps: it costs no core outside a prefill.
++const idle_spins: u32 = 20_000;
++const nap_ns = 50 * std.time.ns_per_us;
++/// cuStreamWaitValue32: (int32)(*word - value) >= 0.
++const wait_geq: c_uint = 0;
++
++pub const Options = struct {
++    hcas: []const rv.HcaSpec = &.{},
++    traffic_class: u8 = 0,
++    slot_bytes: usize,
++    slots: u32 = 2,
++    timeout_ns: u64 = 120 * std.time.ns_per_s,
++};
++
++const Wire = union(enum) {
++    verbs: rv.VerbsWire,
++    /// Host tests: the peer's region in this process, the same pieces in the same order.
++    mem: []u8,
++
++    fn post(w: *Wire, l: guard.Layout, local: []const u8, slot: u32, seq: u32, bytes: u64) !void {
++        switch (w.*) {
++            .verbs => |*v| try v.postLong(slot, seq, bytes),
++            .mem => |peer| for (0..guard.max_hcas) |h| {
++                const span = guard.railSpan(guard.max_hcas, @intCast(h), bytes);
++                var o: u64 = 0;
++                while (span[0] + o < span[1]) : (o += guard.long_piece) {
++                    const s = try guard.piece(l, guard.max_hcas, @intCast(h), slot, bytes, o);
++                    @memcpy(peer[s.remote..][0..s.len], local[s.local..][0..s.len]);
++                    word(peer, s.flag).store(seq, .release);
++                }
++            },
++        }
++    }
++
++    fn reap(w: *Wire) !void {
++        if (w.* == .verbs) try w.verbs.reap();
++    }
++
++    fn rails(w: *const Wire) u32 {
++        return if (w.* == .verbs) w.verbs.n_hca else guard.max_hcas;
++    }
++
++    /// No byte of this rank's goes out and none of the peer's lands after it.
++    fn halt(w: *Wire) void {
++        if (w.* == .verbs) if (!w.verbs.halt()) log.warn("[tensorfold] tp swap: a QP refused ERR", .{});
++    }
++};
++
++fn word(region: []u8, off: u64) *std.atomic.Value(u32) {
++    return @ptrCast(@alignCast(region[off..].ptr));
++}
++
++pub const Swap = struct {
++    me: u32,
++    slot_bytes: usize,
++    slots: u32 = 2,
++    timeout_ns: u64,
++    region: []align(page) u8,
++    wire: Wire,
++    d: ?*const cuda.Driver = null,
++    dev: DevicePtr = 0,
++    // the issuing thread's side
++    seq: u32 = 0,
++    last_slot: u32 = std.math.maxInt(u32),
++    waited: u32 = 0,
++    // shared with the proxy
++    issued: std.atomic.Value(u32) = .init(0),
++    aborted: std.atomic.Value(bool) = .init(false),
++    failed: std.atomic.Value(bool) = .init(false),
++    running: std.atomic.Value(bool) = .init(false),
++    alive: std.atomic.Value(bool) = .init(false),
++    thread: ?std.Thread = null,
++
++    pub fn regionBytes(slot: usize, slots: u32) usize {
++        return send_off + 2 * slots * slot;
++    }
++
++    pub fn layout(slot: usize, slots: u32) guard.Layout {
++        return .{ .send = send_off, .recv = send_off + slots * slot, .flags = flag_off, .slot = slot, .len = regionBytes(slot, slots), .slots = slots };
++    }
++
++    /// Both ranks call it after the bootstrap (collective); a rank that fails makes both return an error.
++    pub fn init(d: *const cuda.Driver, b: *Bootstrap, o: Options) !*Swap {
++        if (b.world != 2 or o.slot_bytes == 0 or o.slot_bytes % page != 0 or o.slots < 2 or o.slots > max_slots) return error.Unsupported;
++        const s = try std.heap.page_allocator.create(Swap);
++        errdefer std.heap.page_allocator.destroy(s);
++        s.* = .{ .me = b.rank, .slot_bytes = o.slot_bytes, .slots = o.slots, .timeout_ns = o.timeout_ns, .region = undefined, .wire = undefined, .d = d };
++        const opened = if (s.open(o)) |_| true else |e| blk: {
++            log.warn("[tensorfold] tp swap: rank {d} setup failed: {t}", .{ b.rank, e });
++            break :blk false;
++        };
++        if (!try agreeAll(b, opened)) {
++            if (opened) s.release();
++            return error.SwapUnavailable;
++        }
++        errdefer s.release();
++        const connected = if (s.connect(b)) |_| true else |e| blk: {
++            log.warn("[tensorfold] tp swap: rank {d} connect failed: {t}", .{ b.rank, e });
++            break :blk false;
++        };
++        if (!try agreeAll(b, connected)) return error.SwapUnavailable;
++        s.wire.verbs.abort_flag = &s.aborted;
++        try s.start();
++        log.info("[tensorfold] tp swap: rank {d}, {d} slots of {d} B each way pinned ({d} MiB), {d} HCA(s)", .{ s.me, s.slots, s.slot_bytes, s.region.len >> 20, s.wire.rails() });
++        return s;
++    }
++
++    fn agreeAll(b: *Bootstrap, ok: bool) !bool {
++        var blobs: [2][]const u8 = undefined;
++        var buf: [2]u8 = undefined;
++        const all = try b.allGather(&.{@intFromBool(ok)}, &buf, &blobs);
++        return all[0][0] == 1 and all[1][0] == 1;
++    }
++
++    fn open(s: *Swap, o: Options) !void {
++        const d = s.d.?;
++        if (d.write_value32 == null or d.wait_value32 == null) return error.MissingSymbol;
++        const len = regionBytes(s.slot_bytes, s.slots);
++        // the driver's own pinned pages: plain mapped memory takes the GPU's writes at 60% of their speed
++        var p: ?*anyopaque = null;
++        try d.check(d.api.cuMemHostAlloc(@ptrCast(&p), len, cuda.abi.host_alloc_portable | cuda.abi.host_alloc_devicemap), "cuMemHostAlloc");
++        errdefer _ = d.api.cuMemFreeHost(@ptrCast(p.?));
++        s.region = @as([*]align(page) u8, @ptrCast(@alignCast(p.?)))[0..len];
++        @memset(s.region, 0);
++        try d.check(d.api.cuMemHostGetDevicePointer_v2(&s.dev, s.region.ptr, 0), "cuMemHostGetDevicePointer");
++        const l = layout(s.slot_bytes, s.slots);
++        s.wire = .{ .verbs = try rv.VerbsWire.open(o.hcas, s.region, .{ .send = l.send, .recv = l.recv, .flags = l.flags, .slot = l.slot, .slots = l.slots }, o.traffic_class) };
++    }
++
++    fn connect(s: *Swap, b: *Bootstrap) !void {
++        const v = &s.wire.verbs;
++        const mine = v.record();
++        var blobs: [2][]const u8 = undefined;
++        var buf: [2 * @sizeOf(rv.Record)]u8 = undefined;
++        const all = try b.allGather(std.mem.asBytes(&mine), &buf, &blobs);
++        if (all[1 - s.me].len != @sizeOf(rv.Record)) return error.BadRecord;
++        var peer: rv.Record = undefined;
++        @memcpy(std.mem.asBytes(&peer), all[1 - s.me]);
++        try v.connect(peer);
++    }
++
++    fn start(s: *Swap) !void {
++        s.running.store(true, .release);
++        s.alive.store(true, .release);
++        s.thread = std.Thread.spawn(.{}, proxy, .{s}) catch |err| {
++            s.alive.store(false, .release);
++            s.running.store(false, .release);
++            return err;
++        };
++    }
++
++    /// The wire and the pinned region, once no request and no GPU work uses them.
++    fn release(s: *Swap) void {
++        if (s.wire == .verbs) s.wire.verbs.close();
++        if (s.d) |d| _ = d.api.cuMemFreeHost(@ptrCast(s.region.ptr));
++    }
++
++    /// Proxy, HCAs and GPU quiet, then unregister and free; a transport that failed keeps its region until exit.
++    pub fn deinit(s: *Swap) void {
++        const bad = s.broken();
++        s.running.store(false, .release);
++        if (s.thread) |t| t.join();
++        const quiet = s.wire != .verbs or s.wire.verbs.quiesce(rv.quiesce_ns);
++        const gpu = if (s.d) |d| d.api.cuCtxSynchronize() == cuda.abi.success else true;
++        if (bad or !quiet or !gpu) {
++            log.warn("[tensorfold] tp swap: rank {d}: not quiet; {d} B kept registered until exit", .{ s.me, s.region.len });
++            return;
++        }
++        s.release();
++        std.heap.page_allocator.destroy(s);
++    }
++
++    // -- the issuing thread ------------------------------------------------------------------------------------------
++
++    /// Device address of a slot this rank's kernels write (`send`) or read after `wait`.
++    pub fn address(s: *const Swap, slot: u32, send: bool) DevicePtr {
++        return s.dev + send_off + (if (send) @as(usize, 0) else s.slots * s.slot_bytes) + slot * s.slot_bytes;
++    }
++
++    /// The next swap's number, or why it cannot be issued: never the slot before, each swap waited for before the next.
++    fn next(s: *Swap, slot: u32, bytes: usize) Error!u32 {
++        try s.check();
++        if (slot >= s.slots or slot == s.last_slot or s.waited != s.seq) return error.Invalid;
++        if (bytes == 0 or bytes % 16 != 0 or bytes > s.slot_bytes) return error.Invalid;
++        s.seq +%= 1;
++        s.last_slot = slot;
++        s.issued.store(s.seq, .release);
++        return s.seq;
++    }
++
++    /// After the stream's work so far, slot `slot`'s first `bytes` bytes go to the peer.
++    pub fn ring(s: *Swap, slot: u32, bytes: usize, stream: collective.Stream) Error!void {
++        const d = s.d orelse return error.Unsupported;
++        const seq = try s.next(slot, bytes);
++        const write = d.write_value32.?;
++        // flags 0: each write is ordered after the stream's earlier work and writes, with a system fence
++        d.check(write(stream, s.dev + 4 * (w_op + (seq & 1)), @intCast(bytes | slot), 0), "cuStreamWriteValue32") catch return error.BackendFailed;
++        d.check(write(stream, s.dev + 4 * w_seq, seq, 0), "cuStreamWriteValue32") catch return error.BackendFailed;
++    }
++
++    /// The stream holds until the peer's bytes of the last `ring` are in the receive slot.
++    pub fn wait(s: *Swap, slot: u32, stream: collective.Stream) Error!void {
++        const d = s.d orelse return error.Unsupported;
++        if (slot != s.last_slot or s.waited == s.seq) return error.Invalid;
++        for (0..s.wire.rails()) |h| {
++            const at = s.dev + flag_off + (@as(u64, slot) * guard.max_hcas + h) * guard.flag_stride;
++            d.check(d.wait_value32.?(stream, at, s.seq, wait_geq), "cuStreamWaitValue32") catch return error.BackendFailed;
++        }
++        s.waited = s.seq;
++    }
++
++    fn broken(s: *const Swap) bool {
++        return s.aborted.load(.acquire) or s.failed.load(.acquire);
++    }
++
++    pub fn check(s: *const Swap) Error!void {
++        if (s.failed.load(.acquire)) return error.PeerFailed;
++        if (s.aborted.load(.acquire)) return error.Aborted;
++    }
++
++    /// Ends this rank's waits (the peer learns through the fate channel and aborts its own).
++    pub fn abort(s: *Swap) void {
++        s.aborted.store(true, .release);
++        if (!s.alive.load(.acquire)) s.letGo();
++    }
++
++    // -- the proxy thread --------------------------------------------------------------------------------------------
++
++    /// The HCAs stop, then every wait issued or still to come is over: a stream never holds on a dead peer. What it
++    /// reads next is not the peer's; `check` fails, so nothing made from it is used.
++    fn letGo(s: *Swap) void {
++        s.wire.halt();
++        for (0..s.slots * guard.max_hcas) |i| word(s.region, flag_off + i * guard.flag_stride).store(s.issued.load(.acquire) +% (1 << 30), .release);
++    }
++
++    fn fail(s: *Swap, comptime fmt: []const u8, args: anytype) void {
++        var buf: [160]u8 = undefined;
++        log.err("[tensorfold] tp swap: rank {d}: {s}", .{ s.me, std.fmt.bufPrint(&buf, fmt, args) catch "failure" });
++        s.failed.store(true, .release);
++        s.letGo();
++    }
++
++    /// The peer's swap `seq` of `slot` is here on every rail.
++    fn arrived(s: *Swap, slot: u32, seq: u32) bool {
++        for (0..s.wire.rails()) |h| {
++            const v = word(s.region, flag_off + (@as(u64, slot) * guard.max_hcas + h) * guard.flag_stride).load(.acquire);
++            if (@as(i32, @bitCast(v -% seq)) < 0) return false;
++        }
++        return true;
++    }
++
++    fn proxy(s: *Swap) void {
++        defer s.alive.store(false, .release);
++        var last: u32 = 0; // posted
++        var slot: u32 = 0;
++        var t_post: u64 = 0;
++        var idle: u32 = 0;
++        while (s.running.load(.acquire)) {
++            if (s.aborted.load(.acquire)) return s.letGo();
++            const seq = word(s.region, 4 * w_seq).load(.acquire);
++            if (seq == last) {
++                idle +%= 1;
++                if (idle % 64 == 0) s.wire.reap() catch |e| return s.fail("completion: {t}", .{e});
++                const here = last == 0 or s.arrived(slot, last);
++                if (!here) {
++                    if (idle % 1024 == 0 and sock.nowNs() - t_post > s.timeout_ns) return s.fail("the peer's swap {d} did not arrive in {d} ms", .{ last, s.timeout_ns / std.time.ns_per_ms });
++                } else if (s.issued.load(.acquire) == last and idle >= idle_spins) {
++                    sock.sleepNs(nap_ns);
++                    continue;
++                }
++                std.atomic.spinLoopHint();
++                continue;
++            }
++            idle = 0;
++            if (seq -% last > 2) return s.fail("doorbell skipped from swap {d} to {d}", .{ last, seq });
++            while (last != seq) {
++                const op = word(s.region, 4 * (w_op + ((last +% 1) & 1))).load(.acquire);
++                slot = op & 15; // bytes are a multiple of 16
++                s.wire.post(layout(s.slot_bytes, s.slots), s.region, slot, last +% 1, op & ~@as(u32, 15)) catch |e| return s.fail("post of swap {d}: {t}", .{ last +% 1, e });
++                last +%= 1;
++                t_post = sock.nowNs();
++            }
++        }
++    }
++};
++
++// -- host tests: two ranks in one process, the stream's side done by the test ---------------------------------------------
++
++const testing = std.testing;
++
++const Pair = struct {
++    mem: [2][]align(page) u8,
++    s: [2]Swap,
++
++    fn open(p: *Pair, slot: usize, slots: u32, timeout_ns: u64) !void {
++        for (&p.mem) |*m| {
++            m.* = try testing.allocator.alignedAlloc(u8, .fromByteUnits(page), Swap.regionBytes(slot, slots));
++            @memset(m.*, 0);
++        }
++        for (&p.s, 0..) |*s, i| s.* = .{ .me = @intCast(i), .slot_bytes = slot, .slots = slots, .timeout_ns = timeout_ns, .region = p.mem[i], .wire = .{ .mem = p.mem[1 - i] } };
++    }
++
++    fn close(p: *Pair) void {
++        for (&p.s) |*s| {
++            s.running.store(false, .release);
++            if (s.thread) |t| t.join();
++        }
++        for (p.mem) |m| testing.allocator.free(m);
++    }
++
++    fn slotOf(s: *Swap, slot: u32, send: bool) []u8 {
++        return s.region[send_off + (if (send) @as(usize, 0) else s.slots * s.slot_bytes) + slot * s.slot_bytes ..][0..s.slot_bytes];
++    }
++
++    fn hostRing(s: *Swap, slot: u32, bytes: usize) !void {
++        const seq = try s.next(slot, bytes);
++        word(s.region, 4 * (w_op + (seq & 1))).store(@intCast(bytes | slot), .release);
++        word(s.region, 4 * w_seq).store(seq, .release);
++    }
++
++    fn hostWait(s: *Swap, slot: u32) !void {
++        const t0 = sock.nowNs();
++        while (!s.arrived(slot, s.seq)) if (sock.nowNs() - t0 > 10 * std.time.ns_per_s) return error.Timeout else std.atomic.spinLoopHint();
++        s.waited = s.seq;
++    }
++};
++
++fn bytesAt(round: usize) usize {
++    return if (round % 5 == 4) 4112 else 3 * guard.long_piece;
++}
++
++fn byteAt(rank: usize, round: usize, i: usize) u8 {
++    return @truncate((i *% 2654435761 +% round *% 977 +% rank *% 131) >> 3);
++}
++
++test "swaps in turn: every byte of every round is the peer's, whichever rank runs ahead, read as late as allowed" {
++    for ([_]u32{ 2, 3, 4 }) |slots| try inTurn(slots);
++}
++
++fn inTurn(slots: u32) !void {
++    const slot: usize = 3 * guard.long_piece;
++    var p: Pair = undefined;
++    try p.open(slot, slots, 10 * std.time.ns_per_s);
++    defer p.close();
++    for (&p.s) |*s| try s.start();
++    const Rank = struct {
++        fn run(s: *Swap, bad: *std.atomic.Value(u32)) void {
++            go(s) catch {
++                _ = bad.fetchAdd(1, .monotonic);
++            };
++        }
++        fn go(s: *Swap) !void {
++            for (0..24) |round| {
++                const k: u32 = @intCast(round % s.slots);
++                const n = bytesAt(round);
++                for (Pair.slotOf(s, k, true)[0..n], 0..) |*b, i| b.* = byteAt(s.me, round, i);
++                try Pair.hostRing(s, k, n);
++                if (round % 3 == s.me) sock.sleepNs(200 * std.time.ns_per_us);
++                try Pair.hostWait(s, k);
++                // the oldest swap whose slot the peer may not have written again: `slots` - 2 rounds back
++                if (round + 2 < s.slots) continue;
++                const was = round + 2 - s.slots;
++                for (Pair.slotOf(s, @intCast(was % s.slots), false)[0..bytesAt(was)], 0..) |b, i| if (b != byteAt(1 - s.me, was, i)) return error.WrongByte;
++            }
++        }
++    };
++    var bad: std.atomic.Value(u32) = .init(0);
++    const other = try std.Thread.spawn(.{}, Rank.run, .{ &p.s[1], &bad });
++    Rank.run(&p.s[0], &bad);
++    other.join();
++    try testing.expectEqual(@as(u32, 0), bad.load(.monotonic));
++    for (&p.s) |*s| try s.check();
++}
++
++test "the same slot twice, a swap not waited for, or a size past the slot is refused before the doorbell" {
++    var p: Pair = undefined;
++    try p.open(4096, 2, std.time.ns_per_s);
++    defer p.close();
++    const s = &p.s[0];
++    try testing.expectError(error.Invalid, s.next(2, 4096)); // past the last slot
++    try testing.expectError(error.Invalid, s.next(0, 4112));
++    try testing.expectError(error.Invalid, s.next(0, 24));
++    try testing.expectEqual(@as(u32, 1), try s.next(0, 4096));
++    try testing.expectError(error.Invalid, s.next(1, 4096)); // swap 1 was not waited for
++    s.waited = 1;
++    try testing.expectError(error.Invalid, s.next(0, 4096));
++    try testing.expectEqual(@as(u32, 2), try s.next(1, 4096));
++    try testing.expectEqual(@as(u32, 2), s.issued.load(.acquire));
++}
++
++test "a peer that never answers: the wait ends at the timeout and the rank reports it" {
++    var p: Pair = undefined;
++    try p.open(4096, 2, 20 * std.time.ns_per_ms);
++    defer p.close();
++    const s = &p.s[0];
++    try s.start();
++    try Pair.hostRing(s, 0, 4096);
++    try Pair.hostWait(s, 0);
++    try testing.expectError(error.PeerFailed, s.check());
++    try testing.expectError(error.PeerFailed, s.next(1, 4096));
++}
++
++test "abort ends a wait, with the proxy running or not" {
++    for ([_]bool{ true, false }) |threaded| {
++        var p: Pair = undefined;
++        try p.open(4096, 2, 100 * std.time.ns_per_s);
++        defer p.close();
++        const s = &p.s[0];
++        if (threaded) try s.start();
++        try Pair.hostRing(s, 0, 4096);
++        s.abort();
++        try Pair.hostWait(s, 0);
++        try testing.expectError(error.Aborted, s.check());
++    }
++}
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 1eefc602142ae965fea8e230d303484aeeef259d..e95a6b5f8b8332e212fcf530058cea897be781f2 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -22,6 +22,7 @@ pub const hybrid = @import("hybrid.zig");
+ pub const roce = @import("roce.zig");
+ pub const roce_multi = @import("roce_multi.zig");
+ pub const roce_suite_policy = @import("roce_suite_policy.zig");
++pub const swap = @import("swap.zig");
+ pub const RoceLink = @import("roce_link.zig").Link;
+ pub const roce_verbs = @import("roce_verbs.zig");
+ pub const roce_pick = @import("roce_pick.zig");
+@@ -44,6 +45,8 @@ pub const Session = struct {
+     roce: ?*roce.Roce = null,
+     roce_multi: ?*roce_multi.Roce = null,
+     route: hybrid.Hybrid = undefined,
++    /// The zero-copy pair exchange (Config.swap_bytes), beside `route` on the same HCAs.
++    swap: ?*swap.Swap = null,
+     /// The round plan's link (rank 0 sends, the others receive), on its own TCP connection.
+     plan: planlink.PlanLink = undefined,
+     fate: ?Fate = null,
+@@ -79,6 +82,8 @@ pub const Session = struct {
+             },
+             .roce => if (cfg.world == 2) try s.openRoce(d, &b, kernel_image) else try @import("roce_multi_session.zig").open(s, d, &b, kernel_image),
+         }
++        errdefer if (s.swap) |w| w.deinit();
++        if (cfg.swap_bytes > 0) try s.openSwap(d, &b);
+         try s.agreeVar(&b);
+         cuda.p2p_report.afterInit(&diag, .{ .lib = &s.lib, .comm = s.nccl.comm, .d = d }); // after the probes' NCCL calls
+         s.plan = planlink.PlanLink.init(cfg.rank, cfg.world, b.releasePlan());
+@@ -122,6 +127,17 @@ pub const Session = struct {
+         };
+     }
+ 
++    /// The zero-copy exchange over the HCAs `openRoce` found; asked for by name, so no fallback.
++    fn openSwap(s: *Session, d: *const cuda.Driver, b: *Bootstrap) !void {
++        const cfg = s.cfg;
++        const r = s.roce orelse return error.SwapNeedsRoce;
++        if (r.wire != .verbs) return error.SwapNeedsRoce;
++        var specs: [roce_verbs.max_hcas]roce_verbs.HcaSpec = undefined;
++        const n = try roce_pick.resolve(cfg, b, &specs);
++        s.swap = try swap.Swap.init(d, b, .{ .hcas = specs[0..n], .traffic_class = cfg.roce_tc, .slot_bytes = cfg.swap_bytes, .slots = cfg.swap_slots, .timeout_ns = cfg.mailbox_timeout_ns });
++        s.route.swap = s.swap;
++    }
++
+     /// `Collective.varAgreed`: whether every rank's transport moves device lengths, agreed once a session.
+     fn agreeVar(s: *Session, b: *Bootstrap) !void {
+         var blobs: [bootstrap.max_ranks][]const u8 = undefined;
+@@ -203,8 +219,10 @@ pub const Session = struct {
+         // a failed transport: every rank goes down (the peers stop posting) before this one lets go of anything
+         if (s.roce_multi) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+         if (s.roce) |r| if (r.failed()) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
++        if (s.swap) |w| if (w.failed.load(.acquire)) if (s.fate) |*f| f.fatal("transport", error.BackendFailed);
+         if (s.fate) |*f| f.close();
+         s.plan.close();
++        if (s.swap) |w| w.deinit();
+         if (s.roce) |r| r.deinit();
+         if (s.roce_multi) |r| r.deinit();
+         if (s.mail) |*m| m.deinit();
+@@ -225,6 +243,7 @@ test {
+     _ = roce_pick;
+     _ = planlink;
+     _ = @import("roce_guard.zig");
++    _ = swap;
+     _ = @import("roce_multi_guard.zig");
+     _ = @import("roce_multi_pairs.zig");
+     _ = @import("roce_verbs_test.zig");
+-- 
+2.43.0
+
