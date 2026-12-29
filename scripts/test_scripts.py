@@ -745,6 +745,40 @@ class PreparedState(ScriptTest):
 
 
 
+class PromptSplitKnobs(StartRestart):
+    """PF_SEARCH_SPLIT and PF_ROUTER_SPLIT forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+
+    def test_unset_set_wrong_and_both_containers(self):
+        run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
+        for name, on, bad_values, message in [
+            ("PF_SEARCH_SPLIT", "all", ("2", "both", "Stream", "all "), "PF_SEARCH_SPLIT must be 0, stream or all"),
+            ("PF_ROUTER_SPLIT", "1", ("2", "-1", "on", "1 "), "PF_ROUTER_SPLIT must be 0 or 1"),
+        ]:
+            engine = f"TF_DSV41_{name}"
+            for extra, want in [
+                ({}, []),
+                ({name: ""}, []),
+                ({name: on}, [f"{engine}={on}"]),
+                ({engine: on}, [f"{engine}={on}"]),
+                ({engine: on, name: "0"}, [f"{engine}=0"]),
+            ]:
+                with self.subTest(extra=extra):
+                    code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual([x for x in out.splitlines() if x.startswith(engine + "=")], want)
+            code, out = self.run_script(["start.sh"], {**run, name: on})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"{engine}={on}"), 2, out)
+            for bad in bad_values:
+                with self.subTest(name=name, bad=bad):
+                    code, out = self.run_script(["start.sh"], {**run, name: bad})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn(message, out)
+        code, out = self.run_script(["start.sh"], {**run, "PF_ROUTER_SPLIT": "1", "PF_ROUTER_TC": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("does not work with PF_ROUTER_TC=1", out)
+
+
 class ResidentLimit(ScriptTest):
     """SESSION_RESIDENT_GIB forwards when set and validates finite non-negative range before restart."""
 

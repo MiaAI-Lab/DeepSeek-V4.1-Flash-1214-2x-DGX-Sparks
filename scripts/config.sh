@@ -601,6 +601,8 @@ dsv41_engine_env() {
   [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
+  [[ -z "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-}}" ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=${PF_ROUTER_SPLIT:-$TF_DSV41_PF_ROUTER_SPLIT}")
+  [[ -z "${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-}}" ]] || _out+=("TF_DSV41_PF_SEARCH_SPLIT=${PF_SEARCH_SPLIT:-$TF_DSV41_PF_SEARCH_SPLIT}")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
   [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
@@ -673,6 +675,12 @@ die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c
 hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
+
+check_prompt_split_knobs() {
+  [[ "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}" =~ ^[01]$ ]] || die "PF_ROUTER_SPLIT must be 0 or 1, not ${PF_ROUTER_SPLIT:-$TF_DSV41_PF_ROUTER_SPLIT}"
+  [[ "${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}" =~ ^(0|off|1|stream|all)$ ]] || die "PF_SEARCH_SPLIT must be 0, stream or all, not ${PF_SEARCH_SPLIT:-$TF_DSV41_PF_SEARCH_SPLIT}"
+  [[ "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}" != 1 || "$PF_ROUTER_TC" != 1 ]] || die "PF_ROUTER_SPLIT=1 does not work with PF_ROUTER_TC=1: set one of them"
+}
 
 check_prepared_knobs() {
   [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
