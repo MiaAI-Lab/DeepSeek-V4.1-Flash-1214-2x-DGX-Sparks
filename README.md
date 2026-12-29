@@ -103,6 +103,11 @@ python3 tools/bench.py --suite decode,multi --streams 4
 python3 tools/vision_order.py                       # optional, requires vision and eight images per request
 ```
 
+The benchmark reports prefill throughput from uncached prompt tokens divided by time to first token.
+It uses the per-request count from `usage.prompt_tokens_details.cached_tokens`, then `tensorfold.cached_tokens`
+or `tensorfold.cached`. A missing count leaves the rate unset. An explicit zero means a cold prompt.
+Invalid counts produce a request error.
+
 The optional order check sends 22 requests one at a time to the running server. It compares six single-color
 controls with two sets of eight rotated galleries, including repeated colors. Use `--url`, `--model` and
 `--api-key-file` as needed. No external images or downloads are involved. Each line is JSON. The summary
