@@ -1718,6 +1718,18 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertNotEqual(c, 0, o)
         self.assertIn("PREFILL_OWE_ALONE must be 0 or 1", o)
 
+    def test_session_async_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_SESSION_ASYNC", out)   # unset: the engine's own default
+        for value in ("0", "1"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": value})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"TF_DSV41_SESSION_ASYNC={value}"), 2, out)   # both ranks alike
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": "2"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("SESSION_ASYNC must be 0 or 1", out)
+
 
 class LoopGuardKnobs(StartRestart):
     def test_default_omits_loop_guard_flags(self):

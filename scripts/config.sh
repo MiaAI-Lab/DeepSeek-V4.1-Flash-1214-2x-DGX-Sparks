@@ -148,6 +148,8 @@ SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 SESSION_DISK_KEEP="${SESSION_DISK_KEEP:-2}"
 # 0152: free disk space (GiB) the session store leaves alone on each Spark (unset = engine's 8; 0 = no check)
 SESSION_DISK_FLOOR_GIB="${SESSION_DISK_FLOOR_GIB:-${TF_DSV41_SESSION_DISK_FLOOR_GIB:-}}"
+# 0157: 1 (engine default): evicted sessions are written to NVMe in the background with restore priority; 0: synchronous
+SESSION_ASYNC="${SESSION_ASYNC:-${TF_DSV41_SESSION_ASYNC:-}}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
@@ -544,6 +546,7 @@ dsv41_engine_env() {
     )
     [[ -z "$SESSION_DISK_FLOOR_GIB" ]] || _out+=("TF_DSV41_SESSION_DISK_FLOOR_GIB=$SESSION_DISK_FLOOR_GIB")
   fi
+  [[ -z "$SESSION_ASYNC" ]] || _out+=("TF_DSV41_SESSION_ASYNC=$SESSION_ASYNC")
   [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
   [[ -z "$GRAPH_FLOOR_GIB" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB")
   [[ -z "$GRAPHS_MAX" ]] || _out+=("TF_DSV41_GRAPHS_MAX=$GRAPHS_MAX")
