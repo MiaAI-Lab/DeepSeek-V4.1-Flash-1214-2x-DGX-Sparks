@@ -27,6 +27,8 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # ROCE_INLINE=924                # 0111 negotiated RC inline write limit in bytes
 # L2PF_SKIP_IX=1                 # 0112 omit unused ix_wq_b from site .x L2PF when short-context indexer skip is active
 # BUS_PIECES=4 BUS_LEAD_US=18   # 0195 L2 prefetches that leave the memory bus free for the work beside them (unset: off; same replies)
+# L2PF_O_LATE=1                  # 0205 in layers that search the context, fetch the output projections behind the search's scores (unset: off; same replies)
+# REINDEX_FIRST=1                # 0205 compute the query of layers that search older keys in front of wq_b (unset: off; same replies)
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
