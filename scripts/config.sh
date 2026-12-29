@@ -585,6 +585,10 @@ dsv41_engine_env() {
   [[ -z "$L2PF_HEAD_MB" ]] || _out+=("TF_DSV41_L2PF_HEAD_MB=$L2PF_HEAD_MB")
   [[ -z "$L2PF_DELAY_US" ]] || _out+=("TF_DSV41_L2PF_DELAY_US=$L2PF_DELAY_US")
   [[ -z "$L2PF_ENGRAM_LATE" ]] || _out+=("TF_DSV41_L2PF_ENGRAM_LATE=$L2PF_ENGRAM_LATE")
+  [[ -z "${BUS_PIECES:-${TF_DSV41_BUS_PIECES:-}}" ]] || _out+=("TF_DSV41_BUS_PIECES=${BUS_PIECES:-$TF_DSV41_BUS_PIECES}")
+  [[ -z "${BUS_LEAD_US:-${TF_DSV41_BUS_LEAD_US:-}}" ]] || _out+=("TF_DSV41_BUS_LEAD_US=${BUS_LEAD_US:-$TF_DSV41_BUS_LEAD_US}")
+  [[ -z "${BUS_PREFETCH:-${TF_DSV41_BUS_PREFETCH:-}}" ]] || _out+=("TF_DSV41_BUS_PREFETCH=${BUS_PREFETCH:-$TF_DSV41_BUS_PREFETCH}")
+  [[ -z "${L2PF_O_PACE_GBPS:-${TF_DSV41_L2PF_O_PACE_GBPS:-}}" ]] || _out+=("TF_DSV41_L2PF_O_PACE_GBPS=${L2PF_O_PACE_GBPS:-$TF_DSV41_L2PF_O_PACE_GBPS}")
   [[ -z "$ENGRAM_WKV_SHARD" ]] || _out+=("TF_DSV41_ENGRAM_WKV_SHARD=$ENGRAM_WKV_SHARD")
   [[ -z "${PF_TBO:-}" ]] || _out+=("TF_DSV41_PF_TBO=$PF_TBO")
   [[ -z "$ATTN_SPLIT_P2" ]] || _out+=("TF_DSV41_ATTN_SPLIT_P2=$ATTN_SPLIT_P2")
@@ -673,6 +677,15 @@ die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c
 hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
+
+check_bus_knobs() {
+  local pieces="${BUS_PIECES:-${TF_DSV41_BUS_PIECES:-0}}" lead="${BUS_LEAD_US:-${TF_DSV41_BUS_LEAD_US:-12}}"
+  local first="${BUS_PREFETCH:-${TF_DSV41_BUS_PREFETCH:-0}}" pace="${L2PF_O_PACE_GBPS:-${TF_DSV41_L2PF_O_PACE_GBPS:-0}}"
+  [[ "$pieces" =~ ^(0|[1-9][0-9]?)$ ]] && (( pieces <= 64 )) || die "BUS_PIECES must be an integer from 0 to 64, not $pieces"
+  [[ "$lead" =~ ^(0|[1-9][0-9]?)$ ]] && (( lead <= 63 )) || die "BUS_LEAD_US must be an integer from 0 to 63, not $lead"
+  [[ "$first" =~ ^(0|mhc)$ ]] || die "BUS_PREFETCH must be 0 or mhc, not $first"
+  [[ "$pace" =~ ^(0|[1-9][0-9]{0,3})(\.[0-9]+)?$ ]] || die "L2PF_O_PACE_GBPS must be a number from 0 to below 10000, not $pace"
+}
 
 check_prepared_knobs() {
   [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
