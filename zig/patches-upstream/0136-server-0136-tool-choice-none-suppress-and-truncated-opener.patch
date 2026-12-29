@@ -74,10 +74,10 @@ index aeabf976..0aa9a7f7 100644
      }
  
 diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
-index 2e5b5999..8ccceec1 100644
+index 2e5b5999..c62bdd43 100644
 --- a/zig/src/server/stream_dsml_test.zig
 +++ b/zig/src/server/stream_dsml_test.zig
-@@ -618,3 +618,55 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
+@@ -618,3 +618,61 @@ test "raw DSML is stripped under tool_choice none and on truncated unoffered inv
      try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
      try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
  }
@@ -110,6 +110,12 @@ index 2e5b5999..8ccceec1 100644
 +    try std.testing.expectEqualStrings(prose, s3.content);
 +    try std.testing.expectEqual(@as(usize, 0), s3.suppressed);
 +    try std.testing.expectEqual(@as(usize, 0), s3.incomplete);
++
++    const bare = "<｜DSML｜ calls>";
++    const s4 = try tool_parse.stripSuppressed(a, bare);
++    try std.testing.expectEqualStrings(bare, s4.content);
++    try std.testing.expectEqual(@as(usize, 0), s4.suppressed);
++    try std.testing.expectEqual(@as(usize, 0), s4.incomplete);
 +}
 +
 +test "suppressNoneEnv strictly validates TENSORFOLD_TOOL_NONE_GRAMMAR (#336)" {
@@ -203,10 +209,10 @@ index e86389ac..6183646c 100644
      _ = @import("structural_tag_xgrammar_test.zig");
  }
 diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
-index fbc1fdb1..5c863f1c 100644
+index fbc1fdb1..a51b316a 100644
 --- a/zig/src/server/tool_parse.zig
 +++ b/zig/src/server/tool_parse.zig
-@@ -216,10 +216,36 @@ pub const Suppressed = struct {
+@@ -216,10 +216,38 @@ pub const Suppressed = struct {
      incomplete: usize = 0,
  };
  
@@ -229,15 +235,17 @@ index fbc1fdb1..5c863f1c 100644
 +}
 +
 +/// True when an unclosed DSML envelope at the end of a reply was cut off before its invoke finished (#336):
-+/// either an invoke already started, or nothing but whitespace / a partial invoke tag (matching any DSML
-+/// invoke spacing variant) follows the opener.
-+/// Prose mentioning the opener (e.g. "Use <｜DSML｜function_calls> to open a block.") returns false.
++/// either an invoke already started, a newline follows the opener (cut off before the invoke line), or a
++/// partial invoke tag (matching any DSML invoke spacing variant) follows the opener.
++/// Bare openers without a trailing newline/partial invoke (e.g. a quoted "<｜DSML｜ calls>") and prose
++/// mentioning the opener (e.g. "Use <｜DSML｜function_calls> to open a block.") return false.
 +fn isTruncatedDsmlEnvelope(text: []const u8, env: Envelope) bool {
 +    const sp = tool_dsml.openedBy(env.payload) orelse return false;
 +    if (hasDsmlInvoke(env.payload)) return true;
 +    if (env.end != text.len) return false;
-+    const rest = strip(env.payload[sp.open.len..]);
-+    if (rest.len == 0) return true;
++    const after = env.payload[sp.open.len..];
++    const rest = strip(after);
++    if (rest.len == 0) return std.mem.indexOfAny(u8, after, "\r\n") != null;
 +    if (std.mem.startsWith(u8, sp.invoke_open, rest)) return true;
 +    for (dsml_invoke_prefixes) |p| {
 +        if (std.mem.startsWith(u8, p, rest)) return true;
@@ -246,7 +254,7 @@ index fbc1fdb1..5c863f1c 100644
  }
  
  /// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
-@@ -236,7 +262,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
+@@ -236,7 +264,7 @@ pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppresse
          cursor = env.end;
          if (env.complete) {
              suppressed += 1;
