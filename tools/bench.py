@@ -3,7 +3,7 @@
 
 Suites (--suite, comma separated, default prefill,decode,multi,needle):
   prefill  prompts of --prefill-sizes tokens (thinking off, max_tokens 1): TTFT, prefill tok/s = uncached prompt
-           tokens / TTFT, cached tokens as the server reports them.
+           tokens / TTFT. Missing per-request cache counts leave prefill throughput unset.
   decode   a short prompt, --decode-tokens tokens out: TTFT and decode tok/s = (completion - 1) / (end - first token).
   multi    --streams concurrent decode requests released together: each stream's decode tok/s, and the aggregate
            (all completion tokens / the window from the first token anywhere to the last token anywhere).
@@ -42,6 +42,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
 from served_model import default_model  # noqa: E402
+from cache_usage import prompt_counts  # noqa: E402
 
 SCHEMA = 1
 DEFAULT_MODEL = default_model()
@@ -155,14 +156,16 @@ def stream_chat(c: Ctx, messages: list, max_tokens: int, start_gate=None) -> dic
     end = time.monotonic()
     if first is None or usage is None:
         return {"error": f"no tokens or no usage chunk (events={events}, usage={usage})"}
-    pt, ct = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-    if cached is None and isinstance(server, dict):
-        cached = next((v for k, v in server.items() if "cached" in k.lower() and isinstance(v, int)), None)
+    try:
+        pt, cached = prompt_counts(usage, server)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    ct = usage.get("completion_tokens")
+    if type(ct) is not int or ct < 0:
+        return {"error": "invalid completion_tokens"}
     ttft = first - t0
-    uncached = pt - (cached or 0)
     r = {"prompt_tokens": pt, "completion_tokens": ct, "cached_tokens": cached, "ttft_s": ttft,
-         "prefill_tok_s": uncached / ttft if ttft > 0 else None,
+         "prefill_tok_s": (pt - cached) / ttft if ttft > 0 and cached is not None else None,
          "decode_tok_s": (ct - 1) / (last - first) if ct > 1 and last > first else None,
          "total_s": end - t0, "sse_events": events, "finish_reason": finish,
          "t_first": first, "t_last": last, "text": "".join(text)}
