@@ -23,6 +23,11 @@ for arg in "$@"; do
   esac
 done
 
+# BUILD_JOBS: native build parallelism forwarded to zig/Dockerfile (default 4).
+BUILD_JOBS="${BUILD_JOBS:-4}"
+[[ "$BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || \
+  die "BUILD_JOBS must be a positive integer (e.g. 4), not '$BUILD_JOBS'"
+
 # ---------------------------------------------------------------- 1. preflight
 check_prefill_rows
 check_prepared_knobs
@@ -60,6 +65,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
     --build-arg ZIG_VERSION="$ZIG_VERSION" \
     --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg ZIG_MIRRORS="$ZIG_MIRRORS" \
+    --build-arg BUILD_JOBS="$BUILD_JOBS" \
     --build-arg IMAGE_HASH="$hash" \
     "$ctx"
   rm -rf -- "$ctx"; trap - EXIT
