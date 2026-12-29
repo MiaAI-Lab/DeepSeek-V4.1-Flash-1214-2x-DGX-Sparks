@@ -36,9 +36,9 @@ Measured on December 29, 2026 UTC. Run `python3 -IB on_main.py` in this folder t
 | 2 | 2 and 2 | 43.91 | **44.29** | **+0.9%** | -0.55 |
 | 4 | 2 and 2 | 30.15 | **30.52** | **+1.3%** | -0.35 |
 
-Every start with the change was faster than every start without it, at each number of writers. With one writer all 10 replies had the same tokens and rounds in every start. With several writers the replies are not compared: which requests share a round changes from run to run, also on `main`.
+Every start with the change was faster than every start without it, at each number of writers. With one writer all 10 replies had the same tokens and rounds in every start. With several writers the replies are not compared: they change from start to start on `main` too (2 of 7 groups equal between two starts without the change with two writers, 0 of 7 with four).
 
-One image: `main` (`1035d44`) with patch `0182`, both of its settings off. One, two and four writers, 192 tokens a reply, 10 replies with one writer and 8 rounds of replies with several, a fixed table of draft costs. The settings are otherwise as below.
+One image: `main` (`1035d44`) with patch `0182`, both of its settings off. One, two and four writers, 192 tokens a reply, 10 replies with one writer and 7 groups of simultaneous replies with several, a fixed table of draft costs. The settings are otherwise as below.
 
 ## Setup
 
