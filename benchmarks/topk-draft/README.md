@@ -13,6 +13,20 @@ Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `rep
 
 Two equal starts lay at most 0.02 ms apart.
 
+## On `main`, with one, two and four writers
+
+Measured on December 29, 2026 UTC. Run `python3 -IB on_main.py` in this folder to recompute the table from `on-main.csv`.
+
+| Writers | Starts | `off`, tokens/s each | `on`, tokens/s each | Change | ms a round |
+|---:|---|---:|---:|---:|---:|
+| 1 | 3 and 3 | 59.25 | **59.97** | **+1.2%** | -0.46 |
+| 2 | 2 and 2 | 43.91 | **44.35** | **+1.0%** | -1.54 |
+| 4 | 2 and 2 | 30.15 | **30.80** | **+2.2%** | -1.46 |
+
+Every start with the change was faster than every start without it, at each number of writers. With one writer all 10 replies had the same tokens and rounds in every start. With several writers the replies are not compared: they change from start to start on `main` too (2 of 7 groups equal between two starts without the change with two writers, 0 of 7 with four).
+
+One image: `main` (`1035d44`) with patch `0182`, the image of the starts above. One, two and four writers, 192 tokens a reply, 10 replies with one writer and 7 groups of simultaneous replies with several, a fixed table of draft costs. The settings are otherwise as below.
+
 ## Setup
 
 - Two GB10 (SM121), TP2. DeepSeek-V4.1-Flash-1214-DERISKED EXL3 2.9 bpw, `CONTEXT=1048576`, `PARALLEL=6`, `VISION=1`, `EXPERT_TOPP=0.85`, `DRAFTS=1`.
@@ -23,6 +37,6 @@ Two equal starts lay at most 0.02 ms apart.
 ## Limits
 
 - The two settings were only measured together.
-- Two starts each, one benchmark text, one writer, one pair of Sparks.
+- One benchmark text, one pair of Sparks.
 - Only requests with a temperature above 0 can gain. `DRAFT_TOPK=1` also needs a `top_k` of 1 to 64 and no `min_p`.
 - `main` throws away the drafts that the GPU starts for a request with `top_k` and drafts again; #334 changes that. The gain together with #334 was not measured.
