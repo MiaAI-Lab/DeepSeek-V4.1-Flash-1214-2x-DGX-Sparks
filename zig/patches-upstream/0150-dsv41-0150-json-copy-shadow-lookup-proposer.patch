@@ -234,7 +234,7 @@ index 837a21de..4044b985 100644
 +                const hist = r.index.tokens.items;
 +                const p_end = @min(r.prompt_offset + r.prompt_len, hist.len);
 +                if (!r.json.built and r.json.checkCue(codec, hist, &.{}, p_end)) {
-+                    r.json.build(codec, hist[r.prompt_offset..p_end], p.n);
++                    r.json.build(codec, hist[@min(r.prompt_offset, p_end)..p_end], p.n);
 +                }
 +                if (r.json.built) {
 +                    const jm = r.json.match(hist, &.{}, p.n, p.set.min_match, extend_to);
