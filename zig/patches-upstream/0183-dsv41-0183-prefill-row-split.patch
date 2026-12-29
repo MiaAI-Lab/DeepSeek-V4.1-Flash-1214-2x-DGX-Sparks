@@ -292,22 +292,23 @@ index ac617c56..2a2221e3 100644
      }
  }
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 67c0399d..3252928f 100644
+index 67c0399d..6dc3b4bf 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -231,6 +231,12 @@ pub const Model = struct {
-             std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
-             return err;
-         };
+@@ -224,6 +224,13 @@ pub const Model = struct {
+         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
+         defer load_cache.deinit();
+         const protocol = @import("session_protocol.zig");
++        // in front of the frame every rank sends, so a rank that has a split on alone stops both
 +        const pf_split = @import("pf_split.zig");
 +        const prompt_split = try pf_split.read();
 +        if (prompt_split.any()) protocol.agree(&m.session.plan, pf_split.wire(prompt_split, &pf_split.getenv)) catch |err| {
 +            std.log.err("session preflight failed ({t}): TF_DSV41_PF_ROUTER_SPLIT, TF_DSV41_PF_SEARCH_SPLIT and every setting of the prompt's row counts must be the same on both ranks", .{err});
 +            return err;
 +        };
-         if (vision.images and !cuda_stage.isStaged(o))
-             try @import("image_opts.zig").admitPrefill(o.own_prefill);
-         var so = try sg.optionsFromEnv();
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
 diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
 index dc329b10..912fd24d 100644
 --- a/zig/src/families/deepseek_v41/cuda_test.zig
@@ -725,10 +726,10 @@ index 00000000..41e7b8fe
 +}
 diff --git a/zig/src/families/deepseek_v41/pf_split_test.zig b/zig/src/families/deepseek_v41/pf_split_test.zig
 new file mode 100644
-index 00000000..7dde06a0
+index 00000000..a26e2631
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/pf_split_test.zig
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,349 @@
 +//! TF_DSV41_PF_ROUTER_SPLIT and _PF_SEARCH_SPLIT on the prompt emitter: rows, exchanges, roles, variants.
 +const std = @import("std");
 +const t = std.testing;
@@ -739,6 +740,8 @@ index 00000000..7dde06a0
 +const base = @import("pf_base_test.zig");
 +const split = @import("pf_split.zig");
 +const needs = @import("aot_needs.zig");
++const protocol = @import("session_protocol.zig");
++const tp = @import("tp");
 +const Config = @import("config.zig").Config;
 +
 +const Call = calls.Call;
@@ -1038,6 +1041,43 @@ index 00000000..7dde06a0
 +    Env.name = "";
 +    try t.expect(!std.meta.eql(plain, split.wire(.{ .router = true }, &Env.get)));
 +    try t.expectEqual(plain, split.wire(on, &Env.get));
++}
++
++fn noEnv(_: [:0]const u8) ?[]const u8 {
++    return null;
++}
++
++/// A rank's boot up to the session preflight, as cuda_model.zig runs it.
++fn preflight(plan: *tp.planlink.PlanLink, s: split.Settings, result: *?anyerror) void {
++    result.* = null;
++    if (s.any()) protocol.agree(plan, split.wire(s, &noEnv)) catch |e| {
++        result.* = e;
++        return;
++    };
++    protocol.preflight(plan) catch |e| {
++        result.* = e;
++    };
++}
++
++test "prompt split settings: ranks set differently, or only one of them, both refuse; the same settings pass" {
++    const all = [_]split.Settings{ .{}, .{ .router = true }, .{ .search = .stream }, .{ .search = .all }, on };
++    for (all, 0..) |x, i| for (all, 0..) |y, j| {
++        var fds: [2]std.c.fd_t = undefined;
++        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
++        var ends: [2][tp.planlink.max_ranks]tp.sock.Fd = @splat(@splat(-1));
++        ends[0][1] = fds[0];
++        ends[1][0] = fds[1];
++        var root = tp.planlink.PlanLink.init(0, 2, ends[0]);
++        defer root.close();
++        var follower = tp.planlink.PlanLink.init(1, 2, ends[1]);
++        defer follower.close();
++        var result: [2]?anyerror = undefined;
++        const thread = try std.Thread.spawn(.{}, preflight, .{ &follower, y, &result[1] });
++        preflight(&root, x, &result[0]);
++        thread.join();
++        const want: ?anyerror = if (i == j) null else error.SessionProtocolMismatch;
++        for (result) |got| try t.expectEqual(want, got);
++    };
 +}
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 index ba49c226..1bcb7adf 100644
