@@ -1,0 +1,167 @@
+Subject: [PATCH] dsv41: 0136 include comm backend in calibConfigId and meta.comm (#346)
+
+calibConfigId hashed TF_TP_ROCE_CHUNKED_KB and TF_TP_MAILBOX_MAX_KB, but omitted
+both TF_COMM_BACKEND and the resolved communicator backend, so a draft cost table
+measured on NCCL could be reused after switching to RoCE (or after a runtime fallback).
+
+Bump the calibration key version from dsv41-calib-v13-p0070 to dsv41-calib-v14-comm,
+hash both the resolved m.f.comm.kind() and TF_COMM_BACKEND, and record meta.comm in
+stored calibration JSON files written by calib_gpu.
+
+---
+ zig/src/families/deepseek_v41/calib_gpu.zig        |  2 +-
+ zig/src/families/deepseek_v41/draft/calib_env.zig  |  3 ++
+ .../families/deepseek_v41/draft/calib_env_test.zig |  5 ++-
+ zig/src/families/deepseek_v41/serve_engine.zig     | 46 +++++++++++++++++++---
+ 4 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 2a89b226..d46c5395 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -521,7 +521,7 @@ pub fn boot(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, k: cal
+     var path: ?[]u8 = null;
+     var db: [std.fs.max_path_bytes]u8 = undefined;
+     if (calib_env.dirOf(k, &db)) |d| {
+-        path = calib_env.store(gpa, io, d, want, got.costs, .{ .method = how, .seconds = secs, .kept = got.kept[0..got.rows], .tokens = ids.len }, std.Io.Clock.real.now(io).toSeconds()) catch |e| blk: {
++        path = calib_env.store(gpa, io, d, want, got.costs, .{ .method = how, .seconds = secs, .kept = got.kept[0..got.rows], .tokens = ids.len, .comm = @tagName(m.f.comm.kind()) }, std.Io.Clock.real.now(io).toSeconds()) catch |e| blk: {
+             if (!quiet) log.warn("calibration: the table was not stored in {s} ({t})", .{ d, e });
+             break :blk null;
+         };
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f6dae87c..a21af6e0 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -177,6 +177,8 @@ pub const Record = struct {
+     kept: []const f64 = &.{},
+     /// the calibration prompt's ids (rank 0's text, before the slot cuts)
+     tokens: usize = 0,
++    /// the resolved transport backend name (e.g. "roce", "nccl")
++    comm: []const u8 = "",
+ };
+ 
+ /// Writes `c` for `want` into `dir` as zigName atomically; returns its path (gpa-owned); `now_s` stamps meta.time.
+@@ -210,6 +212,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+             .seconds = rec.seconds,
+             .kept_rank0 = rec.kept,
+             .prompt_tokens = rec.tokens,
++            .comm = rec.comm,
+             .engine = "zig",
+         },
+     };
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 7ca1a2ab..db4f524d 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -180,7 +180,7 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
+     var verify = [_]f64{ 20.0004999, 24.5, 24.25, 30.0 };
+     const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.5005, .slot = 0.611 };
+     const kept = [_]f64{ 20.0, 24.4 };
+-    const path = try calib_env.store(gpa, io, root, want, c, .{ .method = .{}, .seconds = 7.25, .kept = &kept, .tokens = 201 }, 1_791_504_000);
++    const path = try calib_env.store(gpa, io, root, want, c, .{ .method = .{}, .seconds = 7.25, .kept = &kept, .tokens = 201, .comm = "roce" }, 1_791_504_000);
+     defer gpa.free(path);
+     var nb: [64]u8 = undefined;
+     const name = try calib_env.zigName(&nb, want);
+@@ -202,13 +202,14 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
+     // the stored file: the reference keys, the engine, a UTC time
+     const bytes = try tmp.dir.readFileAlloc(io, name, gpa, .limited(1 << 20));
+     defer gpa.free(bytes);
+-    const F = struct { engine: []const u8, meta: struct { time: []const u8, seconds: f64, prompt_tokens: u64, shape: struct { slots: u32, context: ?u64 }, method: struct { stat: []const u8, shape: []const u8, reps: u32 } } };
++    const F = struct { engine: []const u8, meta: struct { time: []const u8, seconds: f64, prompt_tokens: u64, comm: []const u8, shape: struct { slots: u32, context: ?u64 }, method: struct { stat: []const u8, shape: []const u8, reps: u32 } } };
+     const f = try std.json.parseFromSlice(F, gpa, bytes, .{ .ignore_unknown_fields = true });
+     defer f.deinit();
+     try std.testing.expectEqualStrings("zig", f.value.engine);
+     try std.testing.expectEqualStrings("2026-10-09T00:00:00", f.value.meta.time);
+     try std.testing.expectEqual(@as(u64, 1048576), f.value.meta.shape.context.?);
+     try std.testing.expectEqualStrings("median", f.value.meta.method.stat);
++    try std.testing.expectEqualStrings("roce", f.value.meta.comm);
+     // another shape's Zig entry is not ours
+     var other = try calib_env.load(gpa, io, .{ .mode = "zig", .dir = root }, .{ .slots = 4, .world = 1, .dspark = true }, 64);
+     defer other.deinit(gpa);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..0031031f 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -117,7 +117,7 @@ pub const Served = struct {
+         s.nd = .{};
+         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
+         const knobs = calib_env.Knobs.fromEnv();
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
++        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir, @tagName(m.f.comm.kind())) };
+         var cal = try calib_env.load(gpa, io, knobs, want, 64);
+         defer if (cal.path) |p| gpa.free(p);
+         if (cal.source == .measure) {
+@@ -235,10 +235,20 @@ pub const Served = struct {
+         return s;
+     }
+ 
+-    fn calibConfigId(dir: []const u8) u64 {
++    fn processEnv(k: [:0]const u8) ?[]const u8 {
++        return @import("sys").environment.Process.get(.{}, k);
++    }
++
++    fn calibConfigId(dir: []const u8, comm_backend: []const u8) u64 {
++        return calibConfigIdWith(dir, comm_backend, processEnv);
++    }
++
++    pub fn calibConfigIdWith(dir: []const u8, comm_backend: []const u8, get_env: *const fn ([:0]const u8) ?[]const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v13-p0070\x00");
++        h.update("dsv41-calib-v14-comm\x00");
+         h.update(dir);
++        h.update("\x00comm=");
++        h.update(comm_backend);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+             var tmp: [16]u8 = undefined;
+@@ -279,6 +289,7 @@ pub const Served = struct {
+             "TF_DSV41_KV_SPLIT_EARLY",
+             "TF_DSV41_KV_SPLIT_HISTORY",
+             "TF_DSV41_ENGRAM_WKV_SHARD",
++            "TF_COMM_BACKEND",
+             "TF_TP_ROCE_CHUNKED_KB",
+             "TF_TP_MAILBOX_MAX_KB",
+             "TF_DSV41_INDEX_BUDGET_MIB",
+@@ -321,11 +332,10 @@ pub const Served = struct {
+             "TF_DSV41_BUCKET_VERIFY",
+             "TF_DSV41_SHORT_IDX_SKIP",
+         };
+-        const env = @import("sys").environment;
+         for (keys) |k| {
+             h.update(k);
+             h.update("=");
+-            if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
++            if (get_env(k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
+         var digest: [32]u8 = undefined;
+@@ -654,3 +664,29 @@ test "token recorder: a refused submission releases its prompt and live entry" {
+     try std.testing.expectEqual(@as(usize, 2), f.calls);
+     try std.testing.expectEqual(@as(usize, 0), r.live.count());
+ }
++
++test "host info: calibConfigId tracks resolved comm backend and TF_COMM_BACKEND (#346)" {
++    const Env = struct {
++        var comm: ?[]const u8 = null;
++        fn get(k: [:0]const u8) ?[]const u8 {
++            if (std.mem.eql(u8, k, "TF_COMM_BACKEND")) return comm;
++            return null;
++        }
++    };
++    Env.comm = null;
++    const id_nccl = Served.calibConfigIdWith("/model", "nccl", Env.get);
++    const id_roce = Served.calibConfigIdWith("/model", "roce", Env.get);
++    const id_mbox = Served.calibConfigIdWith("/model", "mailbox", Env.get);
++    try std.testing.expect(id_nccl != 0);
++    try std.testing.expectEqual(id_nccl, Served.calibConfigIdWith("/model", "nccl", Env.get));
++    try std.testing.expect(id_nccl != id_roce);
++    try std.testing.expect(id_nccl != id_mbox);
++    try std.testing.expect(id_roce != id_mbox);
++    // Changing TF_COMM_BACKEND env also changes the id even for the same resolved backend.
++    Env.comm = "nccl";
++    const env_nccl = Served.calibConfigIdWith("/model", "nccl", Env.get);
++    Env.comm = "roce";
++    const env_roce = Served.calibConfigIdWith("/model", "nccl", Env.get);
++    try std.testing.expect(id_nccl != env_nccl);
++    try std.testing.expect(env_nccl != env_roce);
++}
