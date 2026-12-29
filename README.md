@@ -103,6 +103,19 @@ python3 tools/bench.py --suite decode,multi --streams 4
 python3 tools/vision_order.py                       # optional, requires vision and eight images per request
 ```
 
+To compare simultaneous and staggered arrivals on a shared cold system prompt, run
+`python3 -I tools/prefix_lanes.py --start-mode together` and repeat with `first-token` or
+`first-reply`. Each run sends one history and then six concurrent histories, with a fresh
+synthetic prefix for each group. Only the cold requests are staggered. Five follow-up rounds
+rotate the submission order and check each history's exact marker and at least 90% prompt
+reuse. The six requests may queue on a server with fewer than six slots.
+
+Compare `cold_computed` (sum of prompt tokens minus reported hits), `waves[0].wall` and
+`cold_last_ttft` in the JSON lines. Both times include the delay before sending followers.
+`cold_leader_ttft` is the median request TTFT for lanes with at most 10% reuse. Compare
+direct and gateway runs separately. Repeat with the order reversed. This probe checks
+synthetic replies and reported counts. It does not certify token parity or disk reads.
+
 The optional order check sends 22 requests one at a time to the running server. It compares six single-color
 controls with two sets of eight rotated galleries, including repeated colors. Use `--url`, `--model` and
 `--api-key-file` as needed. No external images or downloads are involved. Each line is JSON. The summary
