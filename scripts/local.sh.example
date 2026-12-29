@@ -56,6 +56,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # SESSION_DISK_GIB=64            # per-identity-folder NVMe session cap in GiB
 # SESSION_DISK_KEEP=2            # newest session identity folders kept on each Spark at start (1..999 or all)
 # SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
+# SESSION_REWIND=0               # opt-in (1: an edited chat resumes where it changed; NVMe entries only when they fit the prompt's pages)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
