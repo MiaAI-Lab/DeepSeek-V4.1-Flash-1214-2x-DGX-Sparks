@@ -2,7 +2,7 @@
 
 On December 29, 2026 UTC, `L2PF_O_LATE=1 REINDEX_FIRST=1` took **0.15 ms less a round** (31.72 instead of 31.87 ms) with one writer on two DGX Sparks. All 10 replies had the same tokens and the same number of rounds.
 
-**This is weak evidence.** It is one start, between two starts without the settings, on our own build. The form in this repository has not been started on Sparks yet.
+That was one start, between two starts without the settings, on our own build. The measurement on `main` is below.
 
 Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `replies.csv`.
 
@@ -11,6 +11,17 @@ Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `rep
 | A1 | off | 31.85 |
 | **B** | **`L2PF_O_LATE=1 REINDEX_FIRST=1`** | **31.72** |
 | A2 | off | 31.89 |
+
+## Alone on `main`
+
+Measured on December 30, 2026 UTC: `L2PF_O_LATE=1 REINDEX_FIRST=1` took 0.27 ms less a round (+0.7%). **A clear gain.** Both starts with it were faster than all four without it. Run `python3 -IB on_main_alone.py` in this folder to recompute the table from `on-main-alone.csv`.
+
+| | Starts | tokens/s | ms a round, each start | Average |
+|---|---:|---:|---|---:|
+| off | 4 | 60.27 | 38.16, 38.15, 38.12, 38.05 | 38.12 |
+| **`L2PF_O_LATE=1 REINDEX_FIRST=1`** | 2 | **60.70** | 37.83, 37.87 | **37.85** |
+
+All 10 replies had the same tokens and rounds in every start. `main` with my ten open patches in one image, everything off except this setting. One writer, a 96K prompt, 10 replies of 192 tokens a start. The starts with and without it took turns.
 
 ## Setup
 
@@ -21,6 +32,6 @@ Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `rep
 
 ## Limits
 
-- Without that pace, the late prefetch asks for all its bytes at once. Its effect on `main` can differ.
+- Without that pace, the late prefetch asks for all its bytes at once. That is how it ran on `main`.
 - The two settings were only measured together.
 - Contexts too short to search cannot gain.
