@@ -13,6 +13,17 @@ Run `python3 -IB reproduce.py` in this folder to recompute the table from `repli
 
 The standard error of each difference is about 0.02 ms. Two starts of one setting lay 0.02 to 0.05 ms apart.
 
+## Alone on `main`
+
+Measured on December 30, 2026 UTC: `PACK12=both` took 0.04 ms less a round (+0.1%). **No gain that stands out from the noise.** Equal starts differ by up to 0.10 ms. On our own build it was 0.15 ms. Run `python3 -IB on_main_alone.py` in this folder to recompute the table from `on-main-alone.csv`.
+
+| | Starts | tokens/s | ms a round, each start | Average |
+|---|---:|---:|---|---:|
+| off | 4 | 60.27 | 38.16, 38.15, 38.12, 38.05 | 38.12 |
+| **`PACK12=both`** | 2 | **60.33** | 38.07, 38.09 | **38.08** |
+
+All 10 replies had the same tokens and rounds in every start. `main` with my ten open patches in one image, everything off except this setting. One writer, a 96K prompt, 10 replies of 192 tokens a start. The starts with and without it took turns.
+
 ## Setup
 
 - Two GB10 (SM121), TP2, dual-port 200 Gb/s RoCE. DeepSeek-V4.1-Flash-1214-DERISKED EXL3 2.9 bpw, `CONTEXT=1048576`, `PARALLEL=6`, `VISION=1`, `EXPERT_TOPP=0.85`, `DRAFTS=1`.
