@@ -4,7 +4,7 @@
 #   - Rank 1 (WORKER):     tf-dsv41 follow /model /assets
 # Usage: ./start.sh [restart|vision] [extra tensorfold-dsv41 serve args]
 #   ./start.sh vision         # restart just the configured sidecar while rank 0 is running
-#   DRY_RUN=1 ./start.sh       # print both docker commands without starting anything
+#   DRY_RUN=1 ./start.sh       # print both container commands without starting anything
 #   FOREGROUND=1 ./start.sh    # stay attached to rank 0 logs (for systemd)
 #   PREPARE=0 ./start.sh       # skip automatic scripts/prepare.sh check
 set -euo pipefail
@@ -30,7 +30,7 @@ check_nonneg_finite_gib SESSION_DISK_FLOOR_GIB "$SESSION_DISK_FLOOR_GIB"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
 
-running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
+running_here()   { [[ "$(ctr inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
 
 vision_args=()
 vision_apply_placement_defaults() {
@@ -162,16 +162,16 @@ wait_vision() {
   local on_worker=$1 state="" running="" code="" vlogs="" where="" check_cmd="" _vline=""
   if [[ "$on_worker" == 1 ]]; then
     where=" on $(worker_host 1)"
-    check_cmd="ssh $(worker_host 1) docker logs $VISION_CONTAINER"
+    check_cmd="ssh $(worker_host 1) $CONTAINER_RT logs $VISION_CONTAINER"
   else
-    check_cmd="docker logs $VISION_CONTAINER"
+    check_cmd="$CONTAINER_RT logs $VISION_CONTAINER"
   fi
   for _ in $(seq 1 "$VISION_WAIT"); do
     vision_ready "$VISION_ADDR" && return 0
     if [[ "$on_worker" == 1 ]]; then
-      state=$(worker 1 "docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' $(printf '%q' "$VISION_CONTAINER") 2>/dev/null" || true)
+      state=$(worker 1 "$RT_WORDS inspect -f '{{.State.Running}} {{.State.ExitCode}}' $(printf '%q' "$VISION_CONTAINER") 2>/dev/null" || true)
     else
-      state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$VISION_CONTAINER" 2>/dev/null || true)
+      state=$(ctr inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$VISION_CONTAINER" 2>/dev/null || true)
     fi
     if [[ "$state" == false\ * ]]; then
       read -r running code <<< "$state" || true
@@ -183,16 +183,16 @@ wait_vision() {
     vision_ready "$VISION_ADDR" && return 0
   fi
   if [[ "$on_worker" == 1 ]]; then
-    vlogs=$(worker 1 "docker logs --tail 20 $(printf '%q' "$VISION_CONTAINER") 2>&1" || true)
+    vlogs=$(worker 1 "$RT_WORDS logs --tail 20 $(printf '%q' "$VISION_CONTAINER") 2>&1" || true)
   else
-    vlogs=$(docker logs --tail 20 "$VISION_CONTAINER" 2>&1 || true)
+    vlogs=$(ctr logs --tail 20 "$VISION_CONTAINER" 2>&1 || true)
   fi
   if [[ -n "$vlogs" ]]; then
     warn "last lines of $VISION_CONTAINER$where:"
     while IFS= read -r _vline; do printf '  %s\n' "$_vline" >&2; done <<< "$vlogs"
   fi
   if [[ "$vlogs" == *"No CUDA GPUs are available"* || "$vlogs" == *"CUDA driver version is insufficient"* ]]; then
-    warn "CUDA is not reachable inside Docker$where; check host nvidia-smi and test: docker run --rm --gpus all $IMAGE nvidia-smi (if the host driver was updated, reboot or refresh nvidia-ctk and restart docker)"
+    warn "CUDA is not reachable inside $CONTAINER_RT$where; check host nvidia-smi and test: $CONTAINER_RT run --rm --gpus all $IMAGE nvidia-smi (if the host driver was updated, reboot or refresh nvidia-ctk and restart the runtime)"
   fi
   if [[ "$running" == false ]]; then
     die "vision sidecar $VISION_CONTAINER$where exited early (code ${code:-?}) before listening at $VISION_ADDR (check: $check_cmd)"
@@ -219,12 +219,12 @@ start_vision() {
         || die "could not copy vision files to $(worker_host 1)"
       worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision" && mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"' \
         || die "could not activate staged vision files on $(worker_host 1)"
-      [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
-      worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
+      [[ "$MODE" == vision ]] || ctr rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+      worker 1 "$RT_WORDS rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
       log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
       local wcmd
       wcmd='test -n "$HOME" && '
-      wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
+      wcmd+="$RT_WORDS run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
       local a
       for a in "${vision_args[@]}"; do wcmd+=" $(printf '%q' "$a")"; done
       wcmd+=" -v $(printf '%q' "$WORKER_MODEL_DIR"):/model:ro -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\""
@@ -241,14 +241,14 @@ start_vision() {
     if (( DRY )); then
       log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
     else
-      docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
-      [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
+      ctr rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
+      [[ "$MODE" == vision ]] || worker 1 "$RT_WORDS rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
       log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S, adaptive_tokens=$VISION_ADAPTIVE_TOKENS)"
       local vcmd=(--model /model --host "$VISION_BIND" --port "$VISION_PORT"
                   --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS"
                   --idle-unload-s "$VISION_IDLE_UNLOAD_S" --cache-mib "$VISION_EMBED_CACHE_MIB")
       [[ "$VISION_ADAPTIVE_TOKENS" != 1 ]] || vcmd+=(--adaptive-tokens)
-      docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
+      ctr run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
         -v "$PWD/tools/vision:/vision:ro" \
@@ -266,7 +266,7 @@ if [[ "$MODE" == vision ]]; then
     vision_preflight
     if (( ! DRY )); then
       running_here || die "rank 0 must be running before restarting vision"
-      r0_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
+      r0_env=$(ctr inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
       dial=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_ADDR=//p')
       [[ -n "$dial" ]] || die "rank 0 has a different vision endpoint or vision is off. Run ./start.sh restart"
       if [[ "${dial%:*}" == localhost || "${dial%:*}" == 127.* ]]; then
@@ -295,7 +295,7 @@ if [[ "$MODE" == vision ]]; then
   vision_lock
   if (( ! DRY )); then
     running_here || die "rank 0 must be running before restarting vision"
-    r0_env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
+    r0_env=$(ctr inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER_NAME")
     dial=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_ADDR=//p')
     [[ "$dial" == "$VISION_ADDR" ]] || die "rank 0 has a different vision endpoint or vision is off. Run ./start.sh restart"
     r0_imgs=$(printf '%s\n' "$r0_env" | sed -n 's/^TF_DSV41_VISION_MAX_IMAGES=//p')
@@ -303,9 +303,9 @@ if [[ "$MODE" == vision ]]; then
     [[ -z "$r0_imgs" || "$r0_imgs" == "$VISION_MAX_IMAGES" ]] || die "rank 0 has VISION_MAX_IMAGES=$r0_imgs (requested $VISION_MAX_IMAGES). Run ./start.sh restart"
     [[ -z "$r0_rows" || "$r0_rows" == "$VISION_MAX_ROWS" ]] || die "rank 0 has VISION_MAX_ROWS=$r0_rows (requested $VISION_MAX_ROWS). Run ./start.sh restart"
     if [[ "$VISION_ON_WORKER" == 1 ]]; then
-      worker 1 "docker image inspect $(printf '%q' "$IMAGE") >/dev/null" || die "image $IMAGE missing on worker"
+      worker 1 "$RT_WORDS image inspect $(printf '%q' "$IMAGE") >/dev/null" || die "image $IMAGE missing on worker"
     else
-      docker image inspect "$IMAGE" >/dev/null || die "image $IMAGE missing"
+      ctr image inspect "$IMAGE" >/dev/null || die "image $IMAGE missing"
     fi
   fi
   start_vision
@@ -336,6 +336,7 @@ if [[ -n "$CALIB_FILE" && "${CALIB,,}" != measure && "${CALIB,,}" != default ]];
     [[ -f "$table" && -r "$table" && -s "$table" ]] || die "CALIB_FILE needs a readable, non-empty file on the head at $table"
   fi
 fi
+[[ -z "$RANK_MEMORY_GIB" || "$RANK_MEMORY_GIB" =~ ^[1-9][0-9]{0,3}$ ]] || die "RANK_MEMORY_GIB must be a positive integer number of GiB, not $RANK_MEMORY_GIB"
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
 done
@@ -410,18 +411,18 @@ printf '%s  %s · 2 x DGX Spark · %s slots · %s ctx / %s pool · EXL3 mul1 · 
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
-command -v docker >/dev/null || die "docker is not installed"
+rt_present
 mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
 [[ "$SESSION_DISK" != 1 ]] || mkdir -p "$SESSIONS_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
-(( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
+(( DRY )) && log "DRY_RUN=1: printing $CONTAINER_RT commands; nothing is stopped, started or prepared"
 
 API_HOST="$HOST"; [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] && API_HOST=127.0.0.1
 URL="http://$API_HOST:$PORT"
-running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" == true ]]; }
-exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
-exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
+running_worker() { [[ "$(worker "$1" "$RT_WORDS inspect -f '{{.State.Running}}' '$CONTAINER_NAME'" 2>/dev/null)" == true ]]; }
+exists_here()    { ctr inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
+exists_worker()  { worker "$1" "$RT_WORDS inspect $CONTAINER_NAME" >/dev/null 2>&1; }
 
 if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; then
   state=$(prepared_state) || die "cannot compute prepared_state"
@@ -471,7 +472,7 @@ if (( need_prepare )); then
 else
   log "Ready: $IMAGE, $MODEL_NAME, packed Engram shards, and assets"
 fi
-docker image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing"
+ctr image inspect "$IMAGE" >/dev/null 2>&1 || (( DRY )) || die "image $IMAGE missing"
 
 # ---------------------------------------------------------------- 2. checks
 step 2 "Checks: link, previous server, port, memory"
@@ -497,8 +498,8 @@ fi
 
 if (( ! DRY )); then
   if exists_here || exists_worker 1; then ./stop.sh; fi
-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  worker 1 "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
+  ctr rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  worker 1 "$RT_WORDS rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
   fi
@@ -578,12 +579,12 @@ foreground() {
             warn "rank 1 on $(worker_host 1) confirmed $st ($fails checks): stopping rank 0"
             : > "$worker_dead_flag"
             while :; do
-              DOCKER_TIMEOUT_S=$(( ${STOP_TIMEOUT:-30} + 15 )) _docker_bounded stop -t "${STOP_TIMEOUT:-30}" "$target" >/dev/null 2>&1 & child_pid=$!
+              DOCKER_TIMEOUT_S=$(( ${STOP_TIMEOUT:-30} + 15 )) _ctr_bounded stop -t "${STOP_TIMEOUT:-30}" "$target" >/dev/null 2>&1 & child_pid=$!
               stop_rc=0; wait "$child_pid" 2>/dev/null || stop_rc=$?; child_pid=""
               if (( stop_rc == 0 )); then
                 break
               fi
-              if [[ "$(_docker_bounded inspect -f '{{.State.Running}}' "$target" 2>/dev/null || true)" == false ]]; then
+              if [[ "$(_ctr_bounded inspect -f '{{.State.Running}}' "$target" 2>/dev/null || true)" == false ]]; then
                 break
               fi
               warn "failed to stop rank 0 after confirmed worker $st (rc=$stop_rc); retrying in ${confirm_s}s"
@@ -612,10 +613,10 @@ foreground() {
     first=1
     while :; do
       if (( first )); then
-        docker logs -f "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
+        "${RT[@]}" logs -f "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
         first=0
       else
-        docker logs -f --tail 0 "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
+        "${RT[@]}" logs -f --tail 0 "$target" & child_pid=$!; wait "$child_pid" 2>/dev/null || true; child_pid=""
       fi
       sleep "$log_backoff_s" & child_pid=$!; wait "$child_pid" 2>/dev/null || exit 0; child_pid=""
     done ) &
@@ -649,7 +650,7 @@ foreground() {
     code=1
   fi
   rm -rf -- "$tmpdir"
-  worker 1 "docker stop -t ${STOP_TIMEOUT:-30} '$CONTAINER_NAME'" >/dev/null 2>&1 || true
+  worker 1 "$RT_WORDS stop -t ${STOP_TIMEOUT:-30} '$CONTAINER_NAME'" >/dev/null 2>&1 || true
   exit "$code"
 }
 
@@ -659,6 +660,7 @@ ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
 
 RUN_ARGS="--init --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
+[[ -z "$RANK_MEMORY_GIB" ]] || RUN_ARGS+=" --memory=${RANK_MEMORY_GIB}g --memory-swap=${RANK_MEMORY_GIB}g"
 [[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
 
 SECCOMP_LOCAL="$PWD/scripts/seccomp-io-uring.json"
@@ -864,7 +866,7 @@ if [[ "$SESSION_DISK" == 1 ]]; then
 fi
 cmd1="tf-dsv41 follow /model /assets"
 remote="mkdir -p $WORKER_PREPARED_DIR${SESSION_MKDIR_R1} $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && \
-  docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
+  $RT_WORDS run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
     -v $WORKER_ASSETS_DIR:/assets:ro \
@@ -885,7 +887,7 @@ else
   worker 1 "$remote" >/dev/null || die "could not start rank 1 on $(worker_host 1)"
 fi
 
-here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+here=(ctr run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$MODEL_DIR:/model:ro"
       -v "$HEAD_ENGRAM_DIR:/engram:ro"
       -v "$ASSETS_DIR:/assets:ro"
@@ -911,7 +913,7 @@ rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
 
 if (( DRY )); then
-  printf '[dry-run] rank 0 here:\n  %s\n' "$(printf '%q ' "${here[@]}")"
+  printf '[dry-run] rank 0 here:\n  %s %s\n' "$RT_WORDS" "$(printf '%q ' "${here[@]:1}")"
   exit 0
 fi
 log "Rank 0 here: ${SERVE[*]}"
@@ -922,18 +924,18 @@ HEAD_CID=${HEAD_CID%%$'\n'*}
 
 # ---------------------------------------------------------------- 4. load
 step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"
-docker logs -f "$CONTAINER_NAME" 2>&1 | sed -u "s/^/  ${D}│${R} /" &
+"${RT[@]}" logs -f "$CONTAINER_NAME" 2>&1 | sed -u "s/^/  ${D}│${R} /" &
 LOGS_PID=$!
 trap 'kill $LOGS_PID 2>/dev/null || true' EXIT
 fail() {
   kill $LOGS_PID 2>/dev/null || true
   printf '%s── rank 1 (%s): last log lines ──%s\n' "$D" "$(worker_host 1)" "$R"
-  worker 1 docker logs --tail 25 "$CONTAINER_NAME" 2>&1 | sed 's/^/  │ /'
+  worker 1 "$RT_WORDS logs --tail 25 '$CONTAINER_NAME'" 2>&1 | sed 's/^/  │ /'
   die "$1"
 }
 start=$SECONDS
 until curl -sf --max-time 5 "${AUTH[@]}" "$URL/v1/models" >/dev/null 2>&1; do
-  running_here || fail "rank 0 exited (code $(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
+  running_here || fail "rank 0 exited (code $(ctr inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")) before it was ready"
   running_worker 1 || fail "rank 1 on $(worker_host 1) exited before the server was ready"
   (( SECONDS - start < WAIT_TIMEOUT )) || fail "not ready after ${WAIT_TIMEOUT}s (WAIT_TIMEOUT)"
   sleep 5
@@ -973,7 +975,7 @@ cat <<EOF
     Engine   ashhart/TensorFold @ ${TF_REF:0:12} (dsv41-serve)
     Weights  $MODEL_DIR (EXL3 mul1)
     Window   $CONTEXT tokens · $PARALLEL slots · pool $POOL_TOKENS · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off)${_attic_line}
-    Logs     docker logs -f $CONTAINER_NAME   (rank 1: ssh $(worker_host 1) docker logs -f $CONTAINER_NAME)
+    Logs     $CONTAINER_RT logs -f $CONTAINER_NAME   (rank 1: ssh $(worker_host 1) $CONTAINER_RT logs -f $CONTAINER_NAME)
     Restart  ./start.sh restart
     Stop     ./stop.sh
 

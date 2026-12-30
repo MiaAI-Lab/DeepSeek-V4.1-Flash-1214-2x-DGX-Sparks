@@ -16,6 +16,7 @@ class RdmaSettingsTest(unittest.TestCase):
             scripts = Path(folder) / "scripts"
             scripts.mkdir()
             shutil.copy2(ROOT / "scripts/config.sh", scripts)
+            shutil.copy2(ROOT / "scripts/runtime.sh", scripts)
             for chunk in ["0", "128"]:
                 with self.subTest(chunk=chunk):
                     env = dict(PATH=os.environ["PATH"], HOME=folder, IMAGE="mock", ROCE_CHUNKED_KB=chunk,

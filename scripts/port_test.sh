@@ -9,8 +9,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 fails=0; n=0
 # PT_FORK=1 in a case's first script: port.sh with a fork's defaults on (PORT_SPILL_DEFAULT_GIB=64, PORT_SHARD_DEFAULT=1),
 # the configuration the degrade paths exist for
-fork_sh=$(mktemp "${TMPDIR:-/tmp}/port-fork.XXXXXX")
-trap 'rm -f -- "$fork_sh"' EXIT
+fork_dir=$(mktemp -d "${TMPDIR:-/tmp}/port-fork.XXXXXX")
+fork_sh="$fork_dir/port.sh"
+trap 'rm -rf -- "$fork_dir"' EXIT
+cp "$here/runtime.sh" "$fork_dir/runtime.sh"
 sed -e 's/^PORT_SPILL_DEFAULT_GIB=[0-9.]*/PORT_SPILL_DEFAULT_GIB=64/' -e 's/^PORT_SHARD_DEFAULT=[01]/PORT_SHARD_DEFAULT=1/' \
   "$here/port.sh" > "$fork_sh"
 
@@ -21,7 +23,7 @@ case_() {
   shift 2
   n=$((n + 1))
   out=$( (
-    TP=2 CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 HF_CACHE=/home/u/.cache/deepseek-1017 NFS_PATH=/home/u/.cache/deepseek-1017
+    TP=2 CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 HF_CACHE=/home/u/.cache/deepseek-1017
     die()  { echo "DIE: $*"; exit 1; }
     warn() { echo "WARN: $*"; }
     log()  { echo "LOG: $*"; }
@@ -482,7 +484,7 @@ check_() {
 check_ "spill ownership: only a canonical, marked folder of your own is handed back, by a minimal container" '
   PT_ROOT=$(cd "$here/.." && pwd)
   die() { echo "DIE: $*"; exit 1; }; warn() { :; }; log() { :; }
-  TP=2 CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 HF_CACHE=/x/hf NFS_PATH=/x/hf POOL=
+  TP=2 CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 HF_CACHE=/x/hf POOL=
   source "$here/port.sh"
   t=$(mktemp -d "${TMPDIR:-/tmp}/port-test.XXXXXX"); t=$(cd "$t" && pwd -P); trap "rm -rf -- \"$t\"" EXIT
   docker() { printf "%s\n" "$*" >> "$t/docker"; }
@@ -516,14 +518,14 @@ check_ "spill ownership: only a canonical, marked folder of your own is handed b
   spill_fix_owner "$t/none" img || exit 1; [[ ! -s "$t/docker" ]] || exit 1
   # the worker gets every function it calls (stop.sh and start.sh send them over ssh)
   grep -q "declare -f spill_fix_target spill_fix_owner spill_fix_container" "$PT_ROOT/stop.sh" || { echo "stop.sh does not send spill_fix_target"; exit 1; }
-  grep -q "declare -f spill_fix_target spill_fix_owner)" "$here/port.sh" || { echo "port_spill_fix_both does not send spill_fix_target"; exit 1; }'
+  grep -q "declare -f spill_fix_target spill_fix_owner" "$here/port.sh" || { echo "port_spill_fix_both does not send spill_fix_target"; exit 1; }'
 # start.sh: the POOL port_map derives reaches both ranks through 0008's one mapping (TF_DS_POOL, TF_DS_WINDOW, --pool)
 check_ "POOL: the derived sharding pool goes through start.sh's 0008 mapping, once" '
   src=$(cat "$here/../start.sh")
   eng=${src#*"ENGINE_ENV=("}; eng="ENGINE_ENV=(${eng%%"envs() {"*}"
   fol=$(grep "^FOLLOW=\"" "$here/../start.sh")
   die() { echo "DIE: $*"; exit 1; }; warn() { :; }; log() { :; }
-  TP=2 CONTEXT=1048576 PARALLEL=4 ROUND_ROWS=16 HF_CACHE=/x/hf NFS_PATH=/x/hf POOL= KV_SHARD=1 SPILL_GIB=0
+  TP=2 CONTEXT=1048576 PARALLEL=4 ROUND_ROWS=16 HF_CACHE=/x/hf POOL= KV_SHARD=1 SPILL_GIB=0
   REPLAY_FLOOR=0 HF_HUB_OFFLINE=1 PREFILL_INTERLEAVE_MS=0 RDMA_IDLE_S=2 RDMA_NAP_US=500 DRAFTS=1 GRAPHS=1 GRAPH_CAP=128 SIDE=0 PREFETCH=0 ENGRAM_AIO=0
   source "$here/port.sh"; port_validate >/dev/null; port_map
   eval "$eng"; eval "$fol"
@@ -536,18 +538,18 @@ check_ "POOL: the derived sharding pool goes through start.sh's 0008 mapping, on
 check_ "start.sh: a container left over, running or exited, is stopped by stop.sh (its log saved) before the launch" '
   t=$(mktemp -d "${TMPDIR:-/tmp}/port-test.XXXXXX"); trap "rm -rf -- \"$t\"" EXIT
   eval "$(grep -E "^exists_(here|worker)\(\) " "$here/../start.sh")"
-  CONTAINER_NAME=c
-  docker() { [[ "$*" == "inspect c" && -e "$t/here" ]]; }
+  CONTAINER_NAME=c; RT_WORDS=docker
+  ctr() { [[ "$*" == "inspect c" && -e "$t/here" ]]; }
   worker() { [[ "$1" == 1 && "${*:2}" == "docker inspect c" && -e "$t/there" ]]; }
   ! exists_here && ! exists_worker 1 || { echo "a container found where there is none"; exit 1; }
   : > "$t/here"; exists_here || { echo "an exited container here is not found"; exit 1; }
   rm "$t/here"; : > "$t/there"; exists_worker 1 || { echo "a container on the worker is not found"; exit 1; }
   launch=$(sed -n "/^if (( ! DRY )); then/,/^  memguard_start/p" "$here/../start.sh")
-  [[ "$launch" == *"if exists_here || exists_worker 1; then ./stop.sh; fi"*"docker rm -f"* ]] || { echo "start.sh removes a container stop.sh has not seen"; exit 1; }
-  grep -q "^if names=\$(docker ps -a --format" "$here/../stop.sh" || { echo "stop.sh does not count an exited container here"; exit 1; }
+  [[ "$launch" == *"if exists_here || exists_worker 1; then ./stop.sh; fi"*"ctr rm -f"* ]] || { echo "start.sh removes a container stop.sh has not seen"; exit 1; }
+  grep -q "^if names=\$(ctr ps -a --format" "$here/../stop.sh" || { echo "stop.sh does not count an exited container here"; exit 1; }
   for f in stop_here stop_worker; do
     body=$(sed -n "/^$f() {/,/^}/p" "$here/../stop.sh")
-    [[ "$body" == *save_log*"docker rm -f"* ]] || { echo "stop.sh $f: no log saved before docker rm"; exit 1; }
+    [[ "$body" == *save_log*"rm -f"* ]] || { echo "stop.sh $f: no log saved before rm"; exit 1; }
   done'
 check_ "port-patches: newreadme keeps the prose and is idempotent" '
   PORT_PATCHES_LIB=1; source "$here/port-patches.sh"

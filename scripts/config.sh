@@ -89,7 +89,10 @@ image_hash() {
 }
 TAG_BASE="dsv41-mul1-tp2"
 IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
-CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
+CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1214-exl3-tf}"
+# The container runtime: docker by default; CONTAINER_RT=podman runs everything through podman instead (the calls are
+# the same). CONTAINER_RT_SUDO=1 runs podman as root (rootful). scripts/runtime.sh has the details and the one command
+# word the scripts use (ctr).
 
 # ---------------------------------------------------------------- serving
 HOST="${HOST:-0.0.0.0}"
@@ -318,11 +321,6 @@ STALL_EXIT_S="${STALL_EXIT_S:-300}"
 
 # ---------------------------------------------------------------- files & directories
 HF_CACHE="${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"
-NFS_PATH="${NFS_PATH:-$HF_CACHE}"
-NFS_SERVER="${NFS_SERVER:-}"
-NFS_VOLUME="${NFS_VOLUME:-dsv41-1017-exl3-hf}"
-HEAD_NFS_SERVER="${HEAD_NFS_SERVER:-}"
-HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
 
 CACHE_ROOT="${CACHE_ROOT:-$HOME/.cache/dsv41-tensorfold}"
 HEAD_ENGRAM_DIR="${HEAD_ENGRAM_DIR:-$CACHE_ROOT/engram-${ENGRAM_REVISION:0:8}-r0}"
@@ -351,6 +349,9 @@ MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
 MEMGUARD_GIB="${MEMGUARD_GIB:-2.0}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+# Optional per-rank container memory cap in GiB (empty = no cap). start.sh adds --memory and --memory-swap with the
+# same value, so a capped rank cannot use host swap.
+RANK_MEMORY_GIB="${RANK_MEMORY_GIB:-}"
 
 # See serve_knobs.prefillRows. Validate before a restart can stop either rank.
 # Keep stop.sh usable even if a value in local.sh needs correcting.
@@ -858,6 +859,10 @@ write_prepared_marker() {
   state=$(prepared_state) || return 1
   printf '%s\n' "$state" > "$PREPARED_MARKER.new" && mv -f "$PREPARED_MARKER.new" "$PREPARED_MARKER"
 }
+
+# ---------------------------------------------------------------- the container runtime
+# docker (default) or podman, with the one command word the scripts use (ctr); see scripts/runtime.sh.
+source "$_cfg_root/scripts/runtime.sh"
 
 # ---------------------------------------------------------------- API key
 API_KEY="${API_KEY:-0}"

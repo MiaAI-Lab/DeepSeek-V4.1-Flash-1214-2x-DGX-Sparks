@@ -33,7 +33,7 @@ class SuperviseAdoptWaitTest(unittest.TestCase):
             root = Path(folder)
             (root / "scripts").mkdir()
             (root / "systemd").mkdir()
-            for rel in ("scripts/config.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
+            for rel in ("scripts/config.sh", "scripts/runtime.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
                 shutil.copy2(ROOT / rel, root / rel)
             (root / "scripts" / "local.sh").write_text("WORKER=user@192.0.2.2\nCONTAINER_NAME=tf-test-adopt\n")
             bin_dir = root / "bin"
@@ -79,7 +79,7 @@ class SuperviseAdoptWaitTest(unittest.TestCase):
             root = Path(folder)
             (root / "scripts").mkdir()
             (root / "systemd").mkdir()
-            for rel in ("scripts/config.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
+            for rel in ("scripts/config.sh", "scripts/runtime.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
                 shutil.copy2(ROOT / rel, root / rel)
             (root / "scripts" / "local.sh").write_text("WORKER=user@192.0.2.2\nCONTAINER_NAME=tf-test-adopt\n")
             bin_dir = root / "bin"

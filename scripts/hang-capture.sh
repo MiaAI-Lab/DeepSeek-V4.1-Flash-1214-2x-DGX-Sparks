@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Capture a self-contained hang/stall/crash diagnostic bundle across both DGX Sparks
 # (head rank 0 + worker rank 1 + vision sidecar). Ported from pico-dgx-ds4/scripts/hang-capture.sh
-# and adapted for the 2x DGX Spark TensorFold Docker stack.
+# and adapted for the 2x DGX Spark TensorFold container stack.
 #
 # Usage: ./scripts/hang-capture.sh [OUT_DIR]
 set -u
@@ -35,15 +35,15 @@ capture_host() {
     echo "== GPU =="; run_cmd 'nvidia-smi --query-gpu=name,utilization.gpu,power.draw,memory.used,temperature.gpu,clocks.current.graphics --format=csv,noheader' 2>&1; echo
     echo "== MEMORY =="; run_cmd 'grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):" /proc/meminfo' 2>&1; echo
     echo "== PSI MEMORY =="; run_cmd 'cat /proc/pressure/memory 2>/dev/null || echo unavailable'; echo
-    echo "== CONTAINERS =="; run_cmd "docker ps -a --filter name=$(printf '%q' "$CONTAINER_NAME") --filter name=$(printf '%q' "$VISION_CONTAINER") --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'" 2>&1; echo
-    echo "== DOCKER STATS =="; run_cmd "docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} pids={{.PIDs}}' $(printf '%q' "$CONTAINER_NAME") $(printf '%q' "$VISION_CONTAINER") 2>/dev/null || true"; echo
+    echo "== CONTAINERS =="; run_cmd "$RT_WORDS ps -a --filter name=$(printf '%q' "$CONTAINER_NAME") --filter name=$(printf '%q' "$VISION_CONTAINER") --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'" 2>&1; echo
+    echo "== CONTAINER STATS =="; run_cmd "$RT_WORDS stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}} pids={{.PIDs}}' $(printf '%q' "$CONTAINER_NAME") $(printf '%q' "$VISION_CONTAINER") 2>/dev/null || true"; echo
     echo "== RDMA LINKS =="; run_cmd 'for d in /sys/class/infiniband/*/ports/*; do [ -d "$d" ] || continue; echo "$d state=$(cat "$d/state" 2>/dev/null) rate=$(cat "$d/rate" 2>/dev/null)"; done' 2>&1; echo
   } > "$prefix-summary.txt" 2>&1
 
   # Spinning threads inside the engine container (2s CPU tick delta).
   run_cmd "
 export LC_ALL=C
-p=\$(docker inspect -f '{{.State.Pid}}' $(printf '%q' "$CONTAINER_NAME") 2>/dev/null || true)
+p=\$($RT_WORDS inspect -f '{{.State.Pid}}' $(printf '%q' "$CONTAINER_NAME") 2>/dev/null || true)
 [ -n \"\$p\" ] && [ \"\$p\" -gt 0 ] 2>/dev/null || { echo 'container not running'; exit 0; }
 snap() {
   for t in /proc/\"\$p\"/task/*; do
@@ -67,7 +67,7 @@ join -j1 <(sort -k1,1 \"\$tmpa\" | awk '{print \$1, \$2}') <(sort -k1,1 \"\$tmpb
 
   # Optional gdb backtrace (best-effort; only runs if passwordless sudo + gdb exist).
   run_cmd "
-p=\$(docker inspect -f '{{.State.Pid}}' $(printf '%q' "$CONTAINER_NAME") 2>/dev/null || true)
+p=\$($RT_WORDS inspect -f '{{.State.Pid}}' $(printf '%q' "$CONTAINER_NAME") 2>/dev/null || true)
 if [ -n \"\$p\" ] && [ \"\$p\" -gt 0 ] 2>/dev/null && command -v gdb >/dev/null 2>&1; then
   timeout 45 sudo -n gdb -p \"\$p\" -batch -ex 'set pagination off' -ex 'thread apply all bt 20' 2>&1 || true
 else
@@ -76,8 +76,8 @@ fi
 " > "$prefix-gdb.txt" 2>&1
 
   # Engine, vision, memguard, and kernel log tails.
-  run_cmd "docker logs --tail 200 $(printf '%q' "$CONTAINER_NAME") 2>&1 || true" > "$prefix-engine.log" 2>&1
-  run_cmd "docker logs --tail 100 $(printf '%q' "$VISION_CONTAINER") 2>&1 || true" > "$prefix-vision.log" 2>&1
+  run_cmd "$RT_WORDS logs --tail 200 $(printf '%q' "$CONTAINER_NAME") 2>&1 || true" > "$prefix-engine.log" 2>&1
+  run_cmd "$RT_WORDS logs --tail 100 $(printf '%q' "$VISION_CONTAINER") 2>&1 || true" > "$prefix-vision.log" 2>&1
   run_cmd "tail -n 100 $(printf '%q' "$LOG_DIR/memguard.log") 2>/dev/null || echo 'no memguard.log'" > "$prefix-memguard.log" 2>&1
   run_cmd "journalctl -k --no-pager -n 150 2>/dev/null | grep -iE 'NV_ERR_NO_MEMORY|Xid|CmpltTO|oom|Out of memory|mlx5|roce|rdma' | tail -n 60 || true" > "$prefix-kernel.log" 2>&1
 }

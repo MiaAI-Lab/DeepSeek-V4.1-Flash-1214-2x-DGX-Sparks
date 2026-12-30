@@ -2,7 +2,7 @@
 """Read-only 2-Spark fleet health & consistency doctor for DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.
 
 Ported from pico-dgx-ds4/scripts/fleet-doctor.py and adapted for the 2x DGX Spark
-TensorFold Docker stack.
+TensorFold container stack.
 
 Checks head (rank 0) and worker (rank 1) for:
   - Docker container status, image ID / tf.hash consistency, and normalized TF_DSV41_*/TF_TP_* env consistency
@@ -51,6 +51,7 @@ import glob, hashlib, json, os, platform, subprocess, sys, time
 container_name = sys.argv[1]
 vision_name = sys.argv[2]
 attic_sock = sys.argv[3]
+runtime_words = sys.argv[5].split()
 
 out = {
     "host": platform.node(),
@@ -83,7 +84,7 @@ except Exception:
 RANK_LOCAL = set(x for x in sys.argv[4].split(",") if x)
 eng = {"running": False}
 try:
-    r = subprocess.run(["docker", "inspect", container_name], capture_output=True, text=True, timeout=8)
+    r = subprocess.run(runtime_words + ["inspect", container_name], capture_output=True, text=True, timeout=8)
     if r.returncode == 0:
         info = json.loads(r.stdout)[0]
         state = info.get("State", {})
@@ -114,7 +115,7 @@ out["engine"] = eng
 
 vis = {"running": False}
 try:
-    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.Status}}", vision_name],
+    r = subprocess.run(runtime_words + ["inspect", "-f", "{{.State.Running}} {{.State.Status}}", vision_name],
                        capture_output=True, text=True, timeout=5)
     if r.returncode == 0 and r.stdout.strip():
         parts = r.stdout.strip().split(None, 1)
@@ -244,11 +245,18 @@ def parse_config(root: Path = ROOT) -> dict:
 
 
 def probe_node(target: str, cfg: dict) -> dict:
+    runtime = os.environ.get("CONTAINER_RT", "docker")
+    sudo = os.environ.get("CONTAINER_RT_SUDO", "0")
+    if runtime == "podman":
+        rt_words = "sudo -n podman" if sudo == "1" else "podman"
+    else:
+        rt_words = "docker"
     args = [
         cfg["CONTAINER_NAME"],
         cfg["VISION_CONTAINER"],
         cfg["SPARK_ATTIC_SOCKET"],
         ",".join(sorted(RANK_LOCAL_ENV_EXACT)),
+        rt_words,
     ]
     t0 = time.time()
     try:

@@ -15,7 +15,7 @@ class PrefillRows(unittest.TestCase):
         scripts = self.root / "scripts"
         scripts.mkdir()
         source = Path(__file__).resolve().parent
-        for name in ("config.sh", "nodes.sh", "memavail.sh", "prepare.sh", "generate_assets.sh"):
+        for name in ("config.sh", "runtime.sh", "nodes.sh", "memavail.sh", "prepare.sh", "generate_assets.sh"):
             shutil.copyfile(source / name, scripts / name)
         shutil.copyfile(source.parent / "start.sh", self.root / "start.sh")
 

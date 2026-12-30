@@ -50,7 +50,7 @@ class VisionMalloc(unittest.TestCase):
             (root / "tools" / "vision").mkdir(parents=True)
             (root / "tools" / "vision" / "vision_encoder.py").write_text("# stub\n")
             shutil.copyfile(ROOT / "start.sh", root / "start.sh")
-            for name in ("config.sh", "nodes.sh", "banner.sh", "memavail.sh"):
+            for name in ("config.sh", "runtime.sh", "nodes.sh", "banner.sh", "memavail.sh"):
                 shutil.copyfile(ROOT / "scripts" / name, scripts / name)
             with (scripts / "nodes.sh").open("a") as f:
                 f.write(STUBS)

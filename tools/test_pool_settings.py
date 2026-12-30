@@ -17,7 +17,7 @@ class PoolSettingsTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / "scripts").mkdir()
-        for f in ("start.sh", "scripts/config.sh", "scripts/nodes.sh", "scripts/banner.sh",
+        for f in ("start.sh", "scripts/config.sh", "scripts/runtime.sh", "scripts/nodes.sh", "scripts/banner.sh",
                   "scripts/memavail.sh", "scripts/port.sh"):
             shutil.copy2(ROOT / f, self.root / f)
         # No SSH, Docker daemon or RDMA hardware. Keep the real preflight,
