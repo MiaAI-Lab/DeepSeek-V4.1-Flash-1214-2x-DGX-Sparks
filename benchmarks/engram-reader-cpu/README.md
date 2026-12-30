@@ -2,6 +2,19 @@
 
 On December 28, 2026 UTC, moving two threads off the engine thread's CPU took **0.32 to 0.39 ms less a round** with one writer on two DGX Sparks: 68.2 to 69.0 tokens/s (+1.2%). All 50 replies were the same token for token, and each of the 50 was faster.
 
+## On `main`, with the patch
+
+Measured on December 30, 2026 UTC. Run `python3 -IB on_main.py` in this folder to recompute the table from `on-main.csv`. One writer, 96K tokens, 10 replies a start.
+
+| Start, in this order | Patch `0177` | tokens/s | ms a round |
+|---|---|---:|---:|
+| **B1** | **with** | **60.45** | **38.01** |
+| A1 | without | 59.33 | 38.72 |
+| A2 | without | 59.45 | 38.65 |
+| **B2** | **with** | **60.28** | **38.11** |
+
+All 10 replies had the same tokens and rounds in every start. The patch has no switch, so two images were compared: `main` with my ten open patches, all others switched off, against `main` with only `0182`, switched off. So the difference is not from `0177` alone beyond doubt, but the other patches do nothing while they are off. It is also larger than the 0.32 to 0.39 ms from moving the threads by hand.
+
 ## What was wrong
 
 With `TF_TP_PLAN_PIN=auto`, which `scripts/config.sh` always sets, the engine thread binds itself to one CPU when it sends or receives its first plan. The Engram gate's reader and the NVMe keepalive are started later by that thread, and a new thread inherits the binding. All three then shared CPU 19 on both Sparks.
