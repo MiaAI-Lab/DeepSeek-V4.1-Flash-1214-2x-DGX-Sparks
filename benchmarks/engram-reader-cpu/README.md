@@ -52,5 +52,5 @@ Two more starts, A1 and A2, had no short requests first. They lay 0.021 ms apart
 ## Limits
 
 - One start with the threads moved, one benchmark text, one writer, one pair of Sparks.
-- Measured by moving the threads by hand. Patch `0177` itself was not started on Sparks yet.
+- The table of this section was measured by moving the threads by hand. The patch itself was measured on `main`, see above.
 - A container that may use only one fast CPU was not measured. There the threads move to a slower CPU.
