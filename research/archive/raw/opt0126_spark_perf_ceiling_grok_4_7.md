@@ -1,0 +1,65 @@
+> **Archive note, not reviewed.** May be wrong or outdated, see [the archive's page](../README.md). Host names, addresses and local paths were replaced.
+
+<!-- Model: xai.grok-4.7 | Swarm: opt0126_spark_perf_ceiling | Date: 2026-12-20 -->
+
+The 22.14 ms `R=1` round is not at the 273 GB/s wall. Activated traffic is about 3.1–3.3 GB/Spark, which is an 11.8 ms roofline and only ~53% of LPDDR5X. The uncaptured time is a paced L2 prefetch, unlocked GB10 clocks, RoCE poll latency, and a multi-slot `R=13` remainder path. `0126` did not close any of those.
+
+## 1. Net-new opportunities
+
+**1. The L2 prefetcher is hard-capped at 150 GB/s and has never been swept.** `tf_dsv41_l2pace_v1` exists “so it stops starving the RoCE exchange beside it” (`/tmp/tf1214-src/zig/kernels/cuda/deepseek_v41/l2pace.cu:5-7`). Each piece `k` is issued at `t0 + k * ns_per_piece` (`l2pace.cu:42-58`). `ns = chunk / pace` with `chunk=32768` and `pace=150` (`block_prefetch.zig:207-208`, `block.zig:83-85`). Live boot: “paced at 150 GB/s on 2 CTAs, windows <= 16 rows” (`docs/research/profiles/2026-12-20_profile_0125_rank0.log:70`). Default is still 150 (`scripts/config.sh:153`).
+
+Activated bytes per rank at `R=1`, 2.92 bpw, expert width split 1152/1152 (`partition.zig:28-31`, `loop_adapter.zig:344`):
+
+- MoE: `3 × 5120 × 1152 × 2.92/8 = 6.46 MB/expert × (6+1) × 40 = 1.808 GB`
+- Attention half-shard (`weights_exl3.zig:84-100`): `wq_b+wo_a+wo_b+wq_a+wkv ≈ 24.8 MB/layer × 40 ≈ 0.99 GB`
+- Router (bf16, full read) + sharded LM head ≈ 0.28 GB
+
+Total ≈ **3.1–3.3 GB**. At 273 GB/s that is **11.8 ms**. Observed `22.14 ms` (`calib-0126-6d3c95f306f274dc.json:3`) is **145 GB/s, 53% of peak**. `22.14 ms × 273 GB/s = 6.04 GB` equivalent, so ~3 GB of “missing” traffic is latency and throttle, not weights. Site budgets are only 11–16 MiB (`rank0.log:70`), so the pacer does not move the whole expert set, but 40 layers × 16 MiB at 150 vs 273 GB/s is **2.0 ms** if the next site waits on the fill. A 150→220 sweep that does not grow RoCE wait is worth **1.5–2.5 ms/round (~4–7 tok/s on the ~65 tok/s C=1 path)**.
+
+**2. GB10 clocks are unlocked, and that is the `0126` vs `0125` noise floor.** No `-lgc`/`-lmc` in `.env` or `scripts/config.sh`. Calibration is one 22.4 s median of 5 reps (`calib-0126` meta `seconds: 22.429`). `R=1` `21.689→22.14` is `+0.45 ms` (`calib-0125:3`, `calib-0126:3`), but `R=3` is `+0.05 ms` (`29.434→29.484`), `R=12` is flat (`53.636→53.604`), `R=13` improved `1.19 ms`, and `R=64` improved `192.179→190.694`. A per-kernel `fence.acq_rel.gpu` (`0126` patch line 18) would be monotonic. A 2% boost-clock droop is not. Locking GPU and memory clocks is worth the **0.45 ms** already swinging between boots, and it is the only way the other tests are interpretable.
+
+**3. The `+12.8 ms` cliff is an uneven multi-slot remainder, not the single-slot table.** `dense3` single-pass epilogue is only `M=9..12`; otherwise it tiles at 8 (`exl3_block_dense.zig:316-318`). `twoTile` is only `M=17..32` (`exl3_block_lin2.zig:57-59`). `0126` `verify_multi` `S=4`: `R=12 = 64.031`, `R=13 = 77.387` (**+13.36 ms**), then `+0.15 ms` interpolations. `S=3` jumps `63.203→74.38` (**+11.18 ms**). Single-slot `R=12→13` is only `53.604→57.891` (**+4.29 ms**). `12` is divisible by 3 and 4 slots; `13` is not, so the window falls off the fused epilogue into a second program. Collapsing that to the single-slot marginal saves **~9 ms on those rounds**. The 250-round histogram only has `13+=8` (`rank0.log:154`), so the average is ~0.3 ms, but the cost table will also refuse a 13th row that would have paid if the cliff were ~4 ms. That is the C=4 acceptance leak, not another MoE microkernel.
+
+**4. Dual-rail CX7 is latency-bound, and the poller is not on the CPU the log pins.** 40 layers × 2 reductions × 5120 bf16 = 80 × 10,240 B = 800 KB. At 2×200 GbE (50 GB/s) that is **16 µs of wire**. Any multi-millisecond collective cost is poll and flag bounce. Inline cap is 924 B, MTU enum 5 (`rank0.log:44-45`), so every hidden reduction is a posted DMA, not an inline send. `ROCE_CPU=15` (`.env:31`) but “plan link rank 0 pinned to CPU 19” (`rank0.log:100`). No IRQ affinity is recorded. Cutting poll from ~30 µs to ~15 µs is **~1.2 ms/round**. `ROCE_BLOCKS` is launch shape only (`fabric/tp/config.zig:75`) and is unset.
+
+**5. Prefill and Engram are still at the unmeasured defaults, and `PHASES` still has no dump.** `PF_MOE_FP8`, `PF_MOE_BF16_Y`, `PF_ROUTER_TC`, `PF_WS_KEEP`, `PF_4K` are all 0 (`scripts/config.sh:167-181`). `0126` 8K prefill is `2600` vs stock `2696` (**−3.6%**, `opt0126` doc line 77), blamed on `SESSION_MARKS` without a phase split. `PF_4K` needs `PREFILL_ROWS=4096` and the 5.7 GiB rank-1 headroom (`opt0126` doc line 85) can take one trial. Engram is `O_DIRECT`, io_uring, 524288-record cache, 3072 FP8 columns (`rank0.log:102-106`); a miss is ~90 µs (`.env:8-10`) and is hidden only if `engram.wait` is off the critical path. `0126` fixed the SIGTERM flush, but `docs/research/profiles/` has no `PHASES`/`WIN_PROF` file. Until that exists, every “where are the milliseconds” claim is a residual.
+
+## 2. Disagreements
+
+**The `0126` `R=1` `+0.45 ms` is not the fence and not `stage_piece` `cp8`.** `cp8` only changes compressed KV when `v16==false` (`attn_split` path, `vs=584`). Calib context is a few hundred tokens: 4 KV-source layers × 256 × 584 / 2 ≈ 0.3 MB, **<0.01 ms** even at 150 GB/s. Neon’s own 9.9K point adds `<0.3 ms/round` (`review_neon.md:142`). A fence on every producer barrier cannot explain `R=3 +0.05 ms`, `R=13 −1.19 ms`, and `R=64 −1.49 ms` in the same boot. Treat `+0.45 ms` as unlocked-clock noise until a locked A/B says otherwise.
+
+**The `+12.8 ms` `R=12→13` cliff and the `33896` vs `31675` RoCE story are both mis-scoped.** Neon’s own single-slot table is `+5.44 ms` (`review_neon.md:108-109`); the `+12.775 ms` is `V[4,12]→V[4,13]` (`review_neon.md:119`). `0126` did not shrink that multi-slot jump (`64.031→77.387`). The HCA counters are a **shutdown** line: “rank 1 halted: HCA 0 QP ERR; posted 33896 … HCA 1 QP ERR; posted 31675” (`rank1.log:121`), after rank 0 closed the fate channel (`rank1.log:119-120`). Neon’s `<=4 KiB → HCA 0 only` explanation (`review_neon.md:131`) is the right reading of a halt counter, not evidence of a live dual-rail imbalance. The summary still quotes those numbers as live telemetry (`2026-12-20_0125_profile_reviews_and_caching_summary.md:26`).
+
+**`R=64` is not a stable `gu_pd=2` / `DENSE_PDL` regression.** Stock `188.239` → `0125` `192.179` (`+3.94 ms`) → `0126` `190.694` (`−1.49 ms`) with no `DENSE_PDL` change in `0126`. That is the same non-monotonic signature as `R=1`. The A/B in `adjudication_reviews_hydrogen.md:78-83` is still the right test; the causal claim is stronger than the two boots support. `slot` is `4.965 → 5.381 → 5.332` (`calib-stock.json:69`, `calib-0125.json:69`, `calib-0126.json:69`), not “5.33 vs 4.66 stock.”
+
+**“~90% of the round is LPDDR weight bandwidth” overstates the roofline.** 3.2 GB / 22.14 ms = 145 GB/s. The other ~10 ms is pace, poll, occupancy, and launch, not unread weights. `z0=30` (12%, `rank0.log:154`) is the cost picker doing what `depth.zig:216-217,265` tells it to do when extra rows do not pay. It is not, by itself, a 12% latency bug.
+
+## 3. Wildcards
+
+**sm_121 SMEM wall + cluster launch on the `M>12` remainder.** Startup refuses `gm_kernel` variants at `528+107520 … 129024 > 101376` (`rank0.log:33-39`). Live path is x3gm v3 (`rank0.log:101`, `kernels_replay_experts.zig:318`), so those refusals are dead fatbin entries, not a per-token fallback. The live constraint is the same 101,376 B ceiling: `dense3` stops the single-pass epilogue at `M=12` because `WK=8` × 12 × 128 × 4 = 48 KiB, and `M=13` is 53 KiB (`exl3_block_dense.zig:288-289,316-318`). `LIN2_CLUSTER` defaults to 0 (`scripts/config.sh:198`) even though `lanesc` is already resolved when the knob is on (`exl3_block_lin2.zig:68-81`). A 2-CTA cluster on 48 SMs (`kernels.zig:132` reads the real SM count; `kernels_ops.zig:1067` already sizes pfdense for 48) can overlap the `+1` remainder with the main tile without exceeding per-CTA SMEM. That is the GB10-shaped fix for the `V[4,13]` cliff, not another Hopper `K2=10` heuristic.
+
+**One LPDDR5X controller for weights, RoCE DMA, and Engram.** The pacer comment is the architecture: prefetch and the CX7 fight for the same 273 GB/s (`l2pace.cu:5`). Grace is in that fight too. `ROCE_CPU=15` vs plan-link CPU 19 (`rank0.log:100`), HTTP and io_uring unpinned, Engram `O_DIRECT` keepalive every 25 ms (`rank0.log:104`). A 10 KB allreduce is nothing in bandwidth and everything in memory-controller queueing if the poller and both CX7 IRQs share a busy core with the GPU’s weight stream. Isolate both ConnectX-7 IRQs and the RoCE poller on one Grace core, and keep Engram’s io_uring off that core. Do not raise the L2 pace until that isolation exists, or the 150 GB/s cap will just move the stall into the flag spin.
+
+## 4. Two cheapest falsification tests
+
+**Test A — clock-locked L2 pace, one boot, no rebuild.** On both Sparks, lock GPU and memory clocks (`nvidia-smi -lgc` / `-lmc`) and record `nvidia-smi -q -d CLOCK,POWER` during the run. Replay the existing `R=1` and `R=3` calib (or a 30-round greedy graph) at `TF_DSV41_L2PF_PACE_GBPS=150`, then `220`, then `400` (ns/piece falls from 218 ns to 82 ns; `block_prefetch.zig:207`). **Go:** locked `R=1` median drops **≥1.0 ms** vs 150 and a `PHASES=sync` RoCE/wait bucket rises **<0.3 ms**. **No-go:** `R=1` moves **<0.3 ms** (pace is not on the critical path; stop chasing it) or RoCE wait rises **≥0.5 ms** (the `l2pace.cu:5` comment is the real constraint; isolate IRQs before any further pace increase).
+
+**Test B — one `nsys` of a graphed `S=4,R=12` round vs `S=4,R=13`, clocks still locked.** `nsys profile --gpu-metrics-devices=all` around a single captured window, plus `TF_DSV41_PHASES=sync` now that `0126` flushes it. **Go:** ≥8 ms of the `+13.4 ms` (`calib-0126` `verify_multi` `S=4`) sits in one second `dense3`/`mhc` launch or a graph-node split, which is the `M=12` epilogue (`exl3_block_dense.zig:316-318`) and is worth a `lanesc` or `M=13` SMEM trial. **No-go:** the delta is ~0.3 ms × 40 layers of expert streaming (unique-expert tax, not the epilogue); then the fix is the depth picker, not a kernel. Do not start an `ncu` sweep until Test A says whether the bus is at 150 by policy or at 145 because the gathers cannot fill it.
+
+## Findings
+
+- `R=1` 22.14 ms moves ~3.2 GB/Spark ≈ 145 GB/s = 53% of 273 GB/s; roofline is 11.8 ms. `calib-0126-6d3c95f306f274dc.json:3`, `weights_exl3.zig:84-113`, `partition.zig:28-31`.
+- L2 prefetch is a deliberate 150 GB/s nanosleep, not a measured peak. `l2pace.cu:5-7,42-58`, `block_prefetch.zig:207-208`, `rank0.log:70`, `scripts/config.sh:153`.
+- `0126` vs `0125` is non-monotonic (`R=1 +0.45`, `R=3 +0.05`, `R=13 −1.19`, `R=64 −1.49`). Not the fence, not `cp8`. `calib-0125:3-15`, `calib-0126:3-15`, `calib-0126:66`.
+- Multi-slot cliff is `V[4,12]=64.031 → V[4,13]=77.387`. Single-slot is `+4.29 ms`. `calib-0126` `verify_multi`, `exl3_block_dense.zig:316-318`.
+- RoCE `33896`/`31675` is a QP-ERR halt, not a live imbalance. `rank1.log:119-121`. Wire time of 80×10 KB is 16 µs.
+- `slot` stock is `4.965`, not 4.66. `calib-stock.json:69`.
+- Clocks, IRQ affinity, `PHASES`, `PF_MOE_*`, `PF_4K`, `LIN2_CLUSTER` are unmeasured. `.env:31`, `rank0.log:100`, `scripts/config.sh:167-181,198`.
+
+## Files inspected
+
+`docs/research/2026-12-20_opt0126_adjudication_fixes_and_validation.md`, `docs/research/2026-12-20_opt0124_swarm_fixes_and_validation.md`, `docs/research/2026-12-20_0125_profile_reviews_and_caching_summary.md`, `docs/research/reviews/2026-12-20_0125_adjudication_reviews_hydrogen.md`, `docs/research/reviews/2026-12-20_0125_review_neon.md`, `docs/research/reviews/2026-12-20_0125_review_carbon.md`, `docs/research/caching/2026-12-20_0125_adjudication_caching_hydrogen.md`, `docs/research/profiles/calib-{stock,0125,0126}*.json`, `docs/research/profiles/2026-12-20_profile_0125_rank{0,1}.log`, `docs/research/profiles/2026-12-20_0126_metrics.txt`, `.env`, `scripts/config.sh`, `zig/patches-upstream/0126-*.patch`, `/tmp/tf1214-src/zig/src/families/deepseek_v41/{config,partition,block,block_prefetch,l2pf,weights path via metal/weights_exl3,kernels,kernels_ops,kernels_replay_experts,draft/depth}.zig`, `/tmp/tf1214-src/zig/src/cuda/{exl3_block_dense,exl3_block_x3gm,exl3_block_lin2,exl3_layout}.zig`, `/tmp/tf1214-src/zig/kernels/cuda/deepseek_v41/l2pace.cu`, `/tmp/tf1214-src/zig/src/families/deepseek_v41/fixtures/config.json`.
+
+**Confidence:** 0.76. Byte split and the non-monotonic `0126` reading are solid. How many of the 10 ms sit in the pacer versus RoCE poll versus occupancy is not measured; Test A is what makes that a number.
+
+**Next step:** Lock GB10 clocks and run Test A (`L2PF_PACE_GBPS` 150/220/400) before any further kernel patch. If it no-goes, run Test B on `V[4,13]` and only then touch `LIN2_CLUSTER` or the `M=12` epilogue.

@@ -1,0 +1,13 @@
+> **Archive note, not reviewed.** May be wrong or outdated, see [the archive's page](../../README.md). Host names, addresses and local paths were replaced.
+
+# Worker counter coverage, December 27
+
+At 15:34 UTC I compared the hardware profile with each rank's effective `NCCL_IB_HCA`, `TF_TP_ROCE_HCA` and `NCCL_SOCKET_IFNAME`. The head had both 200 Gb/s interfaces active on the first connector. The worker had them on the second connector. The model selected the correct devices throughout.
+
+I initially used a fixed list in the profile collector. It sampled both active interfaces on the head and two inactive interfaces on the worker. This affects the entire [previous campaign](../overnight/RESULTS.md) and starts A0, B0, A1 and B1 in this follow-up. The first profile during S1 startup also used the old list. The corrected collector discovers active devices from sysfs and enumerates the network interfaces on each one. It was running before the pre-timing sample on S1 and for all subsequent starts. No serving setting changed.
+
+The first corrected worker snapshot at 15:34:30 UTC showed 184 counters. Error and retry counters were zero. Each interface recorded three global pause frames received, total duration 138 in the driver units. Each active interface on the head already reported three transmitted pauses, total duration 138 in the same units, at the beginning of the older trials. The two nodes had booted on December 17. These observations help assess the risk of a problem but cannot substitute for the missing per-start deltas on the worker.
+
+* In this comparison, worker counter columns are marked unavailable where the saved ports differ from the model's active ports. See the hardware CSV and coverage check. The reverse-order B2 and A2 pair can be reviewed separately with both active sides monitored.
+* [#349](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/349) and [#351](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/351) now disclose this gap. Their updated tables retain the historical numbers with a new `active_ports_sampled` flag. In their worker rows the zero increases refer only to inactive ports. [Engram correction](https://github.com/volfco/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/commit/96e7b8ea8d6e13c59eeb3488273826b006dc38dd) · [Split merge correction](https://github.com/volfco/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/commit/63f37872841af25a2a6c2c0f3ec13d6151b8c03e).
+* The historical archive remains as originally packed. Use the updated tables as the source of network coverage for all earlier timing claims, especially the small split-merge result.

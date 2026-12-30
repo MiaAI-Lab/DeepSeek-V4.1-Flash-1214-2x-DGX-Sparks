@@ -1,0 +1,15 @@
+> **Archive note, not reviewed.** May be wrong or outdated, see [the archive's page](../../README.md). Host names, addresses and local paths were replaced.
+
+# Overnight Spark tests, December 26–27, 2026
+
+Times in the test logs are UTC. The head runs a queue under tmux with an independent restore watchdog. The end of the test window is 14:30 UTC, 06:30 Pacific. The service normally on these two GB10s is unavailable during GPU tests. The test endpoint listens only on loopback at port 18000. The host scripts redirect sessions, logs, runtime caches, state, and asset changes to the dedicated test directory. Checkpoints, packed Engram and prepared weights are mounted read-only. The original service runs a different image and precision configuration, so it is excluded from comparisons.
+
+## Controls
+
+The two benchmark image IDs and cubin hashes are in the preflight JSONs. The original eight-PR control is rc. The integrated image with all new optimizations off is base. Compare the two with identical six-slot settings, fixed pricing, FP8 dense prefill, full-precision routed MoE settings, 512 mixed rows, vision on the worker, and SESSION_REWIND=0 to match the revised #316. Reuse the historical exact-s1 request shapes and salt so the earlier drift can be investigated. Every leg gets an empty dedicated session store on both hosts and the same launch sequence. Gather raw server token hashes on all 39 exact.py cases. Check both the 23 sequential and the 16 solo/concurrent responses, plus internal replay, resume and concurrency invariants. Compare matched drafts on, drafts off, then on against off. Recheck mHC defer 0 vs 0 separately from 14 vs 14 if needed.
+
+## Screening and reporting
+
+Screening measures small kernels on each GPU and uses the assembled image for paired service checks. The primary metric is cold 100K input tokens/s for prefill and search, W1 milliseconds per round at one writer for narrow decode, and active four- or six-writer milliseconds per round for wider router and attention kernels. Check TTFT, tokens/round, throughput, draft acceptance, writer gaps and memory separately. A screen, an isolated kernel result and an unreplicated positive number cannot establish a PR result.
+
+Before proposing a patch, rerun it in isolation on the current target, with two independent A and B starts in A/B/B/A order. Require the primary effect to exceed the largest within-arm median difference on either arm and the 95% bootstrap interval to exclude zero. Review raw samples, hardware, NVMe and network counters on both ranks, warmup, salts, cache status, foreign requests, memory floor and collateral workloads. Exclude failed or confounded tests. Use controls with the same settings for each contrast. No promotion across an unresolved output difference. Recheck both drafting modes, validate.py, toolcheck.py, needle.py and memory with four 1M slots, launch syntax, dry run and AOT coverage. Reference the real standalone commit and measured configuration, with attribution and rollback. Do not duplicate #318.

@@ -19,6 +19,9 @@ Update the notes in the same branch as the work, or in a pull request of their o
 | A result for a new idea | Add a row to `FINDINGS.md` |
 | An idea without a test | Add it to `IDEAS.md` with the cheapest test that decides it and the value that rules it out |
 | Data that contradicts a note | Correct the note where it stands. Add a row to "Corrected" in `FINDINGS.md`: what it said, what is true, why |
+| A fact about the machine: layout, speed, delay, a way it fails | Add it to `hardware/README.md` with V, M or P, and your driver and firmware if they differ |
+| Something from `archive/` that you checked | Move the fact to `hardware/README.md` or `FINDINGS.md`. If it was wrong, add it to "Known to be wrong" in `archive/README.md` |
+| A rough note worth keeping, without proof | Put it into `archive/`, list it in its README, and say it is not reviewed |
 | A new trap in measuring | Add it to `TESTING.md` |
 | Raw numbers | Put a small CSV into `data/`, with a line in `data/README.md`, and the script that makes your table |
 | A longer study | A folder in `reports/`, linked from `decode-speed/README.md` |
@@ -33,6 +36,8 @@ Dated result pages (`RESULTS*.md`) and `reports/` record what was known at the t
 - **Test:** writers, context length, number of fresh starts for each side, their order.
 - **Effect and spread:** ms a round or percent, and how far equal starts lay apart. If the effect is smaller than that, write "not shown".
 - **Output:** how many replies were equal to the control, in tokens and rounds. If they differ, say so first.
+
+**The archive is not evidence.** Its notes were never checked as a whole. Do not cite a number from there as measured unless you found the measurement.
 
 "Not shown" does not mean "useless", and one start is a hint, not proof. Gains do not add up: test a set as a whole.
 
