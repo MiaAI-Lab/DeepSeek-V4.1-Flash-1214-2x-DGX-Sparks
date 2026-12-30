@@ -598,7 +598,6 @@ dsv41_engine_env() {
   [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
   [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
   [[ -z "${DRAFT_TOPK:-${TF_DSV41_DRAFT_TOPK:-}}" ]] || _out+=("TF_DSV41_DRAFT_TOPK=${DRAFT_TOPK:-$TF_DSV41_DRAFT_TOPK}")
-  [[ -z "${CHOOSE:-${TF_DSV41_CHOOSE:-}}" ]] || _out+=("TF_DSV41_CHOOSE=${CHOOSE:-$TF_DSV41_CHOOSE}")
   [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
   [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
@@ -678,7 +677,6 @@ engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(
 
 check_sampling_knobs() {
   [[ "${DRAFT_TOPK:-${TF_DSV41_DRAFT_TOPK:-0}}" =~ ^[01]$ ]] || die "DRAFT_TOPK must be 0 or 1, not ${DRAFT_TOPK:-$TF_DSV41_DRAFT_TOPK}"
-  [[ "${CHOOSE:-${TF_DSV41_CHOOSE:-0}}" =~ ^(0|par)$ ]] || die "CHOOSE must be 0 or par, not ${CHOOSE:-$TF_DSV41_CHOOSE}"
 }
 
 check_prepared_knobs() {

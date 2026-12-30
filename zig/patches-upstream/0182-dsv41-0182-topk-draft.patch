@@ -1,30 +1,20 @@
-Subject: [PATCH] dsv41: 0182 sampled top_k drafts from the ranks' best top_k alone, the GPU token choice's FP64 work shared (off)
+Subject: [PATCH] dsv41: 0182 sampled top_k drafts from the ranks' best top_k alone (TF_DSV41_DRAFT_TOPK, off)
 
-Two steps of a sampled decode round did more work than their result needs.
+A sampled draft pass did more work than its result needs.
 
-- TF_DSV41_DRAFT_TOPK=1: a draft pass whose slots all have a top_k of 1 to 64 (temperature above 0, no min_p) selects each
-  rank's best top_k scores, merges the two lists and cuts and draws over those alone. The FP64 sum and the draw over the whole
-  vocabulary are left out. The drafts and margins are the old ones, bit for bit. A pass with NaN or infinite scores leaves the
-  margin -4, which no draw has; rank 0 then sends the pass again with a flag and both ranks run the old draws.
-- TF_DSV41_CHOOSE=par: the GPU token choice that starts the next draft pass (vs_choose) sorts as before and shares the
-  exponentials and draws among its block's 256 threads instead of one. It picks the same tokens.
+TF_DSV41_DRAFT_TOPK=1: a draft pass whose slots all have a top_k of 1 to 64 (temperature above 0, no min_p) selects each
+rank's best top_k scores, merges the two lists and cuts and draws over those alone. The FP64 sum and the draw over the whole
+vocabulary are left out. The drafts and margins are the old ones, bit for bit. A pass with NaN or infinite scores leaves the
+margin -4, which no draw has; rank 0 then sends the pass again with a flag and both ranks run the old draws.
 
-Both are off by default. Unset, the launches, messages and boot frame are the ones of before. Both ranks must set the same:
-two bits of the boot frame, 0 when off; a pair set differently refuses to start.
+Off by default. Unset, the launches, messages and boot frame are the ones of before. Both ranks must set the same: one bit of
+the boot frame, 0 when off; a pair set differently refuses to start.
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 97d6966d..b1ca3370 100644
+index 97d6966d..81359ba7 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
-@@ -370,6 +370,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
- | `TF_DSV41_CALIB_SHAPE` | tool, test | other |
- | `TF_DSV41_CALIB_STAT` | tool, test | other |
- | `TF_DSV41_CALIB_WARM` | tool, test | other |
-+| `TF_DSV41_CHOOSE` | tool, test | other |
- | `TF_DSV41_CODE_ACCEPT` | tool, test | other |
- | `TF_DSV41_COEF_LATE` | tool, test | other |
- | `TF_DSV41_CONTEXT` | tool, test | other |
-@@ -397,6 +398,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+@@ -397,6 +397,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
  | `TF_DSV41_DRAFT_TEMP_ADAPT` | tool, test | other |
  | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
  | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
@@ -33,15 +23,14 @@ index 97d6966d..b1ca3370 100644
  | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
  | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8..b419f15e 100644
+index 1a5e3aa8..97a0044a 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -679,6 +679,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+@@ -679,6 +679,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_SAMPLED_CAL` | 0, 1, on, off, true or false (any case) |
  | `TF_DSV41_DRAFT_TEMP_SCALE` | a finite draft temperature scale of at least 0 (1 = unchanged, 0 = greedy draft) |
  | `TF_DSV41_DRAFT_TEMP_ADAPT` | 0, 1, on, off, true or false (any case) |
 +| `TF_DSV41_DRAFT_TOPK` | 0 or 1 (default 0, same on both ranks). 1: draft passes on the GPU whose slots all have a `top_k` of 1 to 64 draw from the ranks' best `top_k` scores alone, without the sum and the draw over the whole vocabulary. The same drafts and margins; a pass with NaN or infinite scores runs again the old way |
-+| `TF_DSV41_CHOOSE` | 0 or off (default) or par (same on both ranks). `par`: the verifier's token choice on the GPU, which starts the next draft pass, shares its FP64 work among 256 threads instead of one. The same tokens |
  | `TF_DSV41_HYBRID_SPARK` | 0, 1, on, off, true or false (any case) |
  | `TF_DSV41_HYBRID_MAX_ROWS` | a whole count 16..64 (default 32 when enabled, 16 when off) |
  | `TF_DSV41_C1_CONCAVE_COPY` | 0, 1, on, off, true or false (any case) |
@@ -59,132 +48,22 @@ index 780b63b5..014252fb 100644
      }
 diff --git a/zig/build/fast_sampling_host.zig b/zig/build/fast_sampling_host.zig
 new file mode 100644
-index 00000000..f64d5dcd
+index 00000000..ba743bea
 --- /dev/null
 +++ b/zig/build/fast_sampling_host.zig
-@@ -0,0 +1,24 @@
-+//! TF_DSV41_DRAFT_TOPK's and _CHOOSE's kernels on the host against the ones they stand in for, both compiled from the .cu files.
+@@ -0,0 +1,13 @@
++//! TF_DSV41_DRAFT_TOPK's kernels on the host against the ones they stand in for, both compiled from the .cu file.
 +const std = @import("std");
-+
-+/// The part of `text` from `from` up to `to`, each there once.
-+fn cut(text: []const u8, from: []const u8, to: []const u8) []const u8 {
-+    std.debug.assert(std.mem.count(u8, text, from) == 1 and std.mem.count(u8, text, to) == 1);
-+    return text[std.mem.indexOf(u8, text, from).?..std.mem.indexOf(u8, text, to).?];
-+}
 +
 +pub fn host(b: *std.Build, all: *std.Build.Step) void {
 +    const machine = b.graph.host.result; // the switch between a block's threads is ELF code of these two
 +    if (machine.os.tag != .linux or (machine.cpu.arch != .x86_64 and machine.cpu.arch != .aarch64)) return;
 +    const m = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/fast_sampling_host.zig"), .target = b.graph.host, .optimize = .ReleaseSafe, .link_libcpp = true });
-+    @setEvalBranchQuota(1_000_000);
-+    const glue = @embedFile("../kernels/cuda/deepseek_v41/glue.cu");
-+    const files = b.addWriteFiles();
-+    _ = files.add("glue_choose_old.cuh", cut(glue, "__device__ __forceinline__ unsigned long long vs_mix(", "// Short-context exact visible-prefix selection"));
-+    m.addIncludePath(files.getDirectory());
 +    m.addIncludePath(b.path("zig/kernels/cuda"));
 +    m.addCSourceFile(.{ .file = b.path("zig/tests/cuda/fast_sampling_host.cpp"), .flags = &.{ "-std=c++17", "-O2", "-ffp-contract=off", "-fno-strict-aliasing", "-fno-sanitize=all", "-Wno-everything", "-x", "c++" } });
 +    const run = b.addRunArtifact(b.addTest(.{ .root_module = m }));
-+    b.step("test-dsv41-fast-sampling-host", "TF_DSV41_DRAFT_TOPK and _CHOOSE: the' kernels leave the old kernels' bits").dependOn(&run.step);
++    b.step("test-dsv41-fast-sampling-host", "TF_DSV41_DRAFT_TOPK: the kernels leave the old kernels' bits").dependOn(&run.step);
 +    all.dependOn(&run.step);
-+}
-diff --git a/zig/kernels/cuda/deepseek_v41/choose_par.cuh b/zig/kernels/cuda/deepseek_v41/choose_par.cuh
-new file mode 100644
-index 00000000..0270a7d9
---- /dev/null
-+++ b/zig/kernels/cuda/deepseek_v41/choose_par.cuh
-@@ -0,0 +1,93 @@
-+// TF_DSV41_CHOOSE=par: vs_choose_kernel with its FP64 work shared among the block's 256 threads.
-+
-+// The same arguments, keys, pairwise total, running sum and first-wins pick.
-+#pragma once
-+
-+extern "C" __global__ void __launch_bounds__(256)
-+dsv41_vs_choose_par(const float* __restrict__ g, int W, int n, int k, int count, unsigned long long seed, long long pos0,
-+                    int top_k, double temp, double top_p, double min_p, long long* __restrict__ out) {
-+    using namespace dsv41_glue;
-+    __shared__ unsigned long long keys[VS_MAX];
-+    __shared__ double work[1024];
-+    __shared__ int s_keep;
-+    const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, C = W * k;
-+    if (C > VS_MAX) { if (t == 0) out[r] = -1; return; }
-+    for (int i = t; i < C; i += VS_NT) {
-+        const int w = i / k, j = i - w * k;
-+        const float* row = g + ((long long)w * n + r) * 2 * k;
-+        const unsigned int bits = __float_as_uint(row[j] + 0.0f);
-+        const unsigned int mono = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-+        keys[i] = ((unsigned long long)mono << 32) | (0xFFFFFFFFull - __float_as_uint(row[k + j]));
-+    }
-+    int m = 1;
-+    while (m < C) m <<= 1;
-+    for (int i = C + t; i < m; i += VS_NT) keys[i] = 0;
-+    __syncthreads();
-+    for (int size = 2; size <= m; size <<= 1)
-+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-+            for (int i = t; i < m; i += VS_NT) {
-+                const int j = i ^ stride;
-+                if (j > i) {
-+                    const unsigned long long a = keys[i], b = keys[j];
-+                    if ((i & size) == 0 ? a < b : a > b) { keys[i] = b; keys[j] = a; }
-+                }
-+            }
-+            __syncthreads();
-+        }
-+    const bool cut = top_p > 0.0 && top_p < 1.0;
-+    if (!(temp > 0.0) || (top_k == 0 && cut)) {                // greedy: the first; a nucleus row: the host's statistics
-+        if (t == 0) out[r] = temp > 0.0 ? -1 : (long long)(0xFFFFFFFFull - (keys[0] & 0xFFFFFFFFull));
-+        return;
-+    }
-+    const int width = (count > 0 && count < C) ? count : C;
-+    const int kk = min(max(top_k != 0 ? min(top_k, width) : width, 1), 1024);
-+    const double tt = temp > 1e-6 ? temp : 1e-6;
-+    const double s0 = (double)vs_value(keys[0]) / tt;
-+    const double floor_ = s0 + (min_p > 0.0 ? log(min_p) : -INFINITY);
-+
-+    // every thread its own candidates: weights, one running sum, scores, then the best of all, the first of a tie
-+    if (cut) {
-+        for (int j = t; j < kk; j += VS_NT) work[j] = exp((double)vs_value(keys[j]) / tt - s0);
-+        __syncthreads();
-+    }
-+    if (t == 0) {
-+        int keep = kk;
-+        if (cut) {
-+            const double total = vs_pairwise<3>(work, kk);
-+            double cum = 0.0;
-+            int below = 0;
-+            for (int j = 0; j < kk; j++) {
-+                cum += work[j] / total;
-+                if (cum < top_p) below++;
-+            }
-+            keep = below + 1;
-+        }
-+        s_keep = keep < kk ? keep : kk;
-+    }
-+    __syncthreads();
-+    const int lim = s_keep;
-+    double score = -INFINITY;
-+    int best = 0;                                              // no score above -inf: the first, as the walk leaves it
-+    bool nan0 = false;
-+    for (int j = t; j < lim; j += VS_NT) {
-+        double x = (double)vs_value(keys[j]) / tt;
-+        if (min_p > 0.0 && x < floor_) continue;
-+        x -= log(-log(vs_uniform(seed, (unsigned long long)(pos0 + r), 0xFFFFFFFFull - (keys[j] & 0xFFFFFFFFull))));
-+        if (j == 0) nan0 = !(x == x);                          // nothing beats a first score that is NaN
-+        if (x > score) { score = x; best = j; }
-+    }
-+    for (int o = 16; o > 0; o >>= 1) {
-+        const double x = __shfl_xor_sync(0xFFFFFFFFu, score, o);
-+        const int b = __shfl_xor_sync(0xFFFFFFFFu, best, o);
-+        if (x > score || (x == score && b < best)) { score = x; best = b; }
-+    }
-+    if (lane == 0) { work[t >> 5] = score; keys[1024 + (t >> 5)] = (unsigned long long)best; }
-+    __syncthreads();
-+    if (t != 0) return;
-+    for (int w = 1; w < VS_NT / 32; ++w) {
-+        const int b = (int)keys[1024 + w];
-+        if (work[w] > score || (work[w] == score && b < best)) { score = work[w]; best = b; }
-+    }
-+    if (nan0 || !(score > -INFINITY)) best = 0;
-+    out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
 +}
 diff --git a/zig/kernels/cuda/deepseek_v41/draft_topk.cuh b/zig/kernels/cuda/deepseek_v41/draft_topk.cuh
 new file mode 100644
@@ -518,16 +397,6 @@ index 00000000..06c78d29
 +    const double m = r0_sc - r1_sc;
 +    out_margin[at] = !r1_h ? 20.f : (m > 20.0) ? 20.f : ((m < 0.0) ? 0.f : (float)m);
 +}
-diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
-index 0cde01a5..012f9347 100644
---- a/zig/kernels/cuda/deepseek_v41/glue.cu
-+++ b/zig/kernels/cuda/deepseek_v41/glue.cu
-@@ -1382,3 +1382,5 @@ dsv41_engram_fuse_dec(uint16_t* __restrict__ X, long long x_stride,
-     }
- }
- }  // namespace dsv41_glue
-+
-+#include "choose_par.cuh"
 diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
 index 79527fa8..49649964 100644
 --- a/zig/kernels/cuda/deepseek_v41/sampling.cu
@@ -539,32 +408,22 @@ index 79527fa8..49649964 100644
 +
 +#include "draft_topk.cuh"
 diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
-index 8543d47a..a827f1f6 100644
+index 8543d47a..ad4e1ed3 100644
 --- a/zig/src/core/contract/dsv41_1214_records.zig
 +++ b/zig/src/core/contract/dsv41_1214_records.zig
-@@ -73,6 +73,9 @@ const entries = [_]Entry{
+@@ -73,6 +73,8 @@ const entries = [_]Entry{
      entry("dsv41_sampling", "dsv41_ds_nuc64_chunk", 256, 0, 1, false, 74, 1516, 256),
      entry("dsv41_sampling", "dsv41_ds_nuc64_fin", 512, 0, 1, false, 40, 16384, 512),
      entry("dsv41_sampling", "dsv41_ds_nuc64_merge_v2", 128, 0, 1, false, 51, 2296, 128),
 +    entry("dsv41_sampling", "dsv41_ds_topk_local", 256, 0, 1, false, 48, 17544, 256),
 +    entry("dsv41_sampling", "dsv41_ds_topk_merge", 32, 0, 1, false, 52, 512, 32),
-+    entry("dsv41_glue", "dsv41_vs_choose_par", 256, 0, 1, false, 62, 24580, 256),
      entry("dsv41_sampling", "dsv41_sampling_nuc_top_part", 256, 0, 1, false, 36, 1052, 256),
      entry("dsv41_sampling", "dsv41_sampling_nuc_top_merge", 512, 0, 1, false, 22, 8192, 512),
      entry("dsv41_sampling", "dsv41_sampling_stats_sum_fast", 256, 0, 1, false, 31, 64, 256),
 diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
-index 14e5d9e8..99d2ed0c 100644
+index 14e5d9e8..2f7a5dde 100644
 --- a/zig/src/families/deepseek_v41/catalog_geometry.zig
 +++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
-@@ -46,7 +46,7 @@ pub fn operators(f: dk.ops.Functions) void {
-     for (f.glue) |fun| note(fun, 256, 0, 1);
-     for (f.pfglue, 0..) |fun, i| note(fun, if (i == 0) 1024 else 256, 0, 1);
-     if (f.ds_cands) |fun| note(fun, 1024, 0, 1);
--    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose" }) |name| if (@field(f, name)) |fun| {
-+    inline for (.{ "pick_pack", "ds_stage", "ds_stage_rows", "vs_choose", "vs_choose_par" }) |name| if (@field(f, name)) |fun| {
-         note(fun, 256, 0, 1);
-     };
-     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
 @@ -161,6 +161,10 @@ pub fn sampling(f: dk.sampling.Functions) void {
          note(g.nuc_fin, 512, 0, 1);
          note(g.nuc_merge, 128, 0, 1);
@@ -577,10 +436,10 @@ index 14e5d9e8..99d2ed0c 100644
          note(g.top_part, 256, 0, 1);
          note(g.top_merge, 512, 0, 1);
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 67c0399d..84580c01 100644
+index 67c0399d..c95be882 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -227,10 +227,15 @@ pub const Model = struct {
+@@ -227,10 +227,14 @@ pub const Model = struct {
          try protocol.preflight(&m.session.plan);
          // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
          const vision = try @import("image_opts.zig").fromEnv();
@@ -588,13 +447,12 @@ index 67c0399d..84580c01 100644
 -            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
 +        const fast = dk.sampling.fast;
 +        fast.set = try fast.read();
-+        const wire = protocol.withSetting(protocol.imageWire(vision.images, vision.bias), protocol.sampling_bit, @as(u2, @bitCast(fast.set)));
++        const wire = protocol.withSetting(protocol.imageWire(vision.images, vision.bias), protocol.sampling_bit, @intFromBool(fast.set.topk));
 +        protocol.agree(&m.session.plan, wire) catch |err| {
-+            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL, TF_DSV41_DRAFT_TOPK and TF_DSV41_CHOOSE must be the same on both ranks", .{@errorName(err)});
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_DRAFT_TOPK must be the same on both ranks", .{@errorName(err)});
              return err;
          };
-+        if (fast.set.any()) std.log.scoped(.dsv41).info("sampling: TF_DSV41_DRAFT_TOPK={d}, TF_DSV41_CHOOSE={s}", .{ @intFromBool(fast.set.topk), if (fast.set.par) "par" else "off" });
-+        if (fast.set.par and m.kernels.ops.vs_choose_par == null) return error.NoChoosePar;
++        if (fast.set.topk) std.log.scoped(.dsv41).info("sampling: TF_DSV41_DRAFT_TOPK=1", .{});
          if (vision.images and !cuda_stage.isStaged(o))
              try @import("image_opts.zig").admitPrefill(o.own_prefill);
          var so = try sg.optionsFromEnv();
@@ -835,7 +693,7 @@ index 8ccca80c..8ffb4979 100644
          r.rows = @intCast(S * J);
          return;
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e..932fe90b 100644
+index 4182666e..0e60e03f 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
@@ -843,54 +701,12 @@ index 4182666e..932fe90b 100644
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 133, 75, 45, 56 }, counts);
++    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
-diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
-index 9fab7e9e..63877394 100644
---- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
-+++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
-@@ -3,6 +3,7 @@
- const std = @import("std");
- const cuda = @import("cuda");
- const ops = @import("kernels_ops.zig");
-+const fast = @import("sampling_fast.zig");
- 
- const Ops = ops.Ops;
- const glue = ops.glue;
-@@ -387,7 +388,7 @@ pub fn dsStageRows(o: Ops, acc: u64, mem: u64, g: usize, s64: u64, s32: u64, n:
- 
- /// vsample.choose over gathered candidates `g` for `n` rows: tokens into `out` int64 [n] (-1: a nucleus row).
- pub fn vsChoose(o: Ops, g: u64, W: usize, n: usize, k: usize, count: usize, seed: u64, pos0: u64, top_k: u32, temp: f64, top_p: f64, min_p: f64, out: u64) !void {
--    const f = o.f.vs_choose orelse return error.Unsupported;
-+    const f = (if (fast.set.par) o.f.vs_choose_par else o.f.vs_choose) orelse return error.Unsupported;
-     if (W * k > glue.vs_max or n == 0) return error.Shape;
-     var a: cuda.Args = .{};
-     a.add(g);
-diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
-index 131e88a2..651eb981 100644
---- a/zig/src/families/deepseek_v41/kernels_ops.zig
-+++ b/zig/src/families/deepseek_v41/kernels_ops.zig
-@@ -87,6 +87,8 @@ pub const Functions = struct {
-     ds_stage_rows: ?cuda.Function = null,
-     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
-     vs_choose: ?cuda.Function = null,
-+    /// the same choice, its FP64 work shared among the block's threads (TF_DSV41_CHOOSE=par); optional
-+    vs_choose_par: ?cuda.Function = null,
-     /// glue.cu's short-context exact visible-prefix selection (0050: TF_DSV41_SHORT_IDX_SKIP); optional
-     iota_vis: ?cuda.Function = null,
-     /// glue.cu's native sm_121 Engram _fuse_dec epilogue (0114b: TF_DSV41_CUDA_FUSE_DEC); optional
-@@ -192,6 +194,7 @@ pub const Functions = struct {
-         f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
-         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
-         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
-+        f.vs_choose_par = m_glue.function("dsv41_vs_choose_par") catch null;
-         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
-         f.engram_fp8 = null;
-         return f;
 diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
-index d4c345e6..0dd636c7 100644
+index d4c345e6..d4459ad3 100644
 --- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
 +++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
 @@ -112,5 +112,5 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
@@ -898,37 +714,27 @@ index d4c345e6..0dd636c7 100644
          }
      }
 -    try t.expectEqual(@as(usize, 70), checked);
-+    try t.expectEqual(@as(usize, 73), checked);
++    try t.expectEqual(@as(usize, 72), checked);
  }
 diff --git a/zig/src/families/deepseek_v41/sampling_fast.zig b/zig/src/families/deepseek_v41/sampling_fast.zig
 new file mode 100644
-index 00000000..c2ee3afb
+index 00000000..f66c5b22
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/sampling_fast.zig
-@@ -0,0 +1,38 @@
-+//! TF_DSV41_DRAFT_TOPK and TF_DSV41_CHOOSE: two sampled steps in a faster form, the same bits. Off: the launches of before.
+@@ -0,0 +1,26 @@
++//! TF_DSV41_DRAFT_TOPK: sampled drafts from the ranks' best top_k alone, the same bits. Off: the launches of before.
 +const std = @import("std");
 +
-+pub const Set = packed struct(u2) {
++pub const Set = struct {
 +    /// slots with top_k 1..64 draft from the ranks' best top_k alone (draft_topk.cuh)
 +    topk: bool = false,
-+    /// vs_choose's FP64 work shared among 256 threads (choose_par.cuh)
-+    par: bool = false,
-+
-+    pub fn any(s: Set) bool {
-+        return s.topk or s.par;
-+    }
 +};
 +
 +/// What this process runs with; the start reads it before the ranks compare it (cuda_model.zig).
 +pub var set: Set = .{};
 +
 +pub fn read() !Set {
-+    const env = @import("sys").environment;
-+    return .{
-+        .topk = try env.read(bool, "TF_DSV41_DRAFT_TOPK", false),
-+        .par = try env.read(u2, "TF_DSV41_CHOOSE", 0) == 1,
-+    };
++    return .{ .topk = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_TOPK", false) };
 +}
 +
 +/// The margin a bounded draw leaves when the scores hold what only the old draws treat: the pass runs again on them.
@@ -936,21 +742,19 @@ index 00000000..c2ee3afb
 +/// Bit of a propose_full message's fourth word: the old draws, whatever the setting says.
 +pub const old_flag: i64 = 1 << 18;
 +
-+test "fast sampling: the settings read their words and refuse others" {
++test "fast sampling: the setting reads 0 and 1 and refuses others" {
 +    const t = std.testing;
 +    const env = @import("sys").environment;
-+    try t.expect(!(Set{}).any() and (Set{ .topk = true }).any() and (Set{ .par = true }).any());
-+    for ([_]struct { []const u8, u64 }{ .{ "0", 0 }, .{ "off", 0 }, .{ "Par", 1 } }) |x| try t.expectEqual(x[1], try env.value(u64, "TF_DSV41_CHOOSE", x[0], 0));
-+    for ([_]struct { [:0]const u8, []const u8 }{ .{ "TF_DSV41_CHOOSE", "merge" }, .{ "TF_DSV41_CHOOSE", "1" }, .{ "TF_DSV41_DRAFT_TOPK", "2" } }) |bad|
-+        try t.expectError(error.InvalidEnvironment, env.value(u64, bad[0], bad[1], 0));
++    for ([_]struct { []const u8, u64 }{ .{ "0", 0 }, .{ "1", 1 } }) |x| try t.expectEqual(x[1], try env.value(u64, "TF_DSV41_DRAFT_TOPK", x[0], 0));
++    for ([_][]const u8{ "2", "on" }) |bad| try t.expectError(error.InvalidEnvironment, env.value(u64, "TF_DSV41_DRAFT_TOPK", bad, 0));
 +}
 diff --git a/zig/src/families/deepseek_v41/sampling_fast_test.zig b/zig/src/families/deepseek_v41/sampling_fast_test.zig
 new file mode 100644
-index 00000000..8a854f04
+index 00000000..4057f6be
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/sampling_fast_test.zig
-@@ -0,0 +1,414 @@
-+//! TF_DSV41_DRAFT_TOPK and _CHOOSE without devices: off the launches of before; on their own, alike on two ranks.
+@@ -0,0 +1,393 @@
++//! TF_DSV41_DRAFT_TOPK without devices: off the launches of before; on, alike on two ranks.
 +const std = @import("std");
 +const t = std.testing;
 +const cuda = @import("cuda");
@@ -983,8 +787,6 @@ index 00000000..8a854f04
 +        .{ "dsv41_ds_nuc64_merge_v2", "piiiippdpp" },
 +        .{ "dsv41_ds_topk_local", "piipppp" },
 +        .{ "dsv41_ds_topk_merge", "piiiipppp" },
-+        .{ "vs_choose", "piiiiulidddp" },
-+        .{ "vs_choose_par", "piiiiulidddp" },
 +    };
 +    var names: [160][]const u8 = undefined;
 +    var name_n: usize = 0;
@@ -1263,7 +1065,7 @@ index 00000000..8a854f04
 +    var arena = std.heap.ArenaAllocator.init(t.allocator);
 +    defer arena.deinit();
 +    const a = arena.allocator();
-+    for ([_]fast.Set{ .{}, .{ .par = true }, .{ .topk = true } }) |set| {
++    for ([_]fast.Set{ .{}, .{ .topk = true } }) |set| {
 +        const p = try Pair.create(set);
 +        defer p.destroy();
 +        for ([_]u32{ 3, 5 }) |width| for ([_]usize{ 1, 2, 3 }) |k| for ([_]u32{ 20, 0 }) |last| {
@@ -1345,25 +1147,6 @@ index 00000000..8a854f04
 +    };
 +    try t.expectEqualSlices(u32, x0.dev.?.cache.entries.keys(), x1.dev.?.cache.entries.keys());
 +}
-+
-+test "fast sampling: TF_DSV41_CHOOSE=par launches the other kernel with the same arguments, and nothing without it" {
-+    defer fast.set = .{};
-+    var d = mock.init();
-+    d.api.cuLaunchKernel = Log.launch;
-+    var f: dk.ops.Functions = undefined;
-+    f.vs_choose = Log.kernel(&d, "vs_choose");
-+    f.vs_choose_par = Log.kernel(&d, "vs_choose_par");
-+    const ops: dk.ops.Ops = .{ .f = &f, .s = .{ .d = &d, .handle = null } };
-+    const args = "6x1x1/256 100 2 6 48 28 7 -3 20 0.7 0.9 0.05 200\n";
-+    for ([_]bool{ false, true }) |par| {
-+        fast.set = .{ .par = par };
-+        Log.clear();
-+        try ops.vsChoose(0x100, 2, 6, 48, 28, 7, @as(u64, 0) -% 3, 20, 0.7, 0.9, 0.05, 0x200);
-+        try t.expectEqualStrings(if (par) "vs_choose_par " ++ args else "vs_choose " ++ args, Log.out.buffered());
-+    }
-+    f.vs_choose_par = null;
-+    try t.expectError(error.Unsupported, ops.vsChoose(0x100, 2, 6, 48, 28, 7, 0, 20, 0.7, 0.9, 0.05, 0x200));
-+}
 diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
 index af2266d8..181203dd 100644
 --- a/zig/src/families/deepseek_v41/sampling_kernels.zig
@@ -1434,7 +1217,7 @@ index af2266d8..181203dd 100644
          const fc = f.full_chain orelse return error.NoFullChain;
          const ej: usize = if (emit_j > 0 and emit_j <= width) emit_j else width;
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb..da3a5a75 100644
+index 5307accb..4017549c 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
 @@ -328,6 +328,9 @@ pub const Served = struct {
@@ -1443,12 +1226,12 @@ index 5307accb..da3a5a75 100644
          }
 +        const fast = @import("dsv41_kernels").sampling.fast;
 +        const s = fast.read() catch fast.set; // a malformed setting has refused the start
-+        if (s.any()) h.update(&.{ 'S', 'A', 'M', 'P', 'L', 'E', '=', '0' + @as(u8, @as(u2, @bitCast(s))), 0 });
++        if (s.topk) h.update("DRAFT_TOPK=1\x00");
          var digest: [32]u8 = undefined;
          h.final(&digest);
          const id = std.mem.readInt(u64, digest[0..8], .little);
 diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
-index cb8fb7d1..eb81c28b 100644
+index cb8fb7d1..a30cc77c 100644
 --- a/zig/src/families/deepseek_v41/session_protocol.zig
 +++ b/zig/src/families/deepseek_v41/session_protocol.zig
 @@ -10,6 +10,13 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
@@ -1461,7 +1244,7 @@ index cb8fb7d1..eb81c28b 100644
 +    return .{ wire[0], wire[1] | @as(i64, value) << at };
 +}
 +/// Who has which bits of the frame's second word: 0 and 1 the image settings, and these.
-+pub const sampling_bit: u6 = 61; // 2 bits: TF_DSV41_DRAFT_TOPK, TF_DSV41_CHOOSE=par
++pub const sampling_bit: u6 = 61; // TF_DSV41_DRAFT_TOPK
  const timeout_ns = 5 * std.time.ns_per_s;
  
  pub fn preflight(plan: *tp.planlink.PlanLink) !void {
@@ -1470,10 +1253,10 @@ index cb8fb7d1..eb81c28b 100644
      }
  }
 +
-+test "session protocol: TF_DSV41_DRAFT_TOPK or _CHOOSE set differently on the ranks refuses on both; off they change no byte" {
++test "session protocol: TF_DSV41_DRAFT_TOPK set differently on the ranks refuses on both; off it changes no byte" {
 +    const t = std.testing;
 +    for ([_]bool{ false, true }) |x| for ([_]bool{ false, true }) |y| try t.expectEqual(imageWire(x, y), withSetting(imageWire(x, y), sampling_bit, 0));
-+    for (0..4) |a| for (0..4) |b| {
++    for (0..2) |a| for (0..2) |b| {
 +        var fds: [2]std.c.fd_t = undefined;
 +        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
 +        var root_fds: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
@@ -1493,33 +1276,26 @@ index cb8fb7d1..eb81c28b 100644
 +    };
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb642..68d6fe1d 100644
+index cc6cb642..e4dda3f1 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -81,6 +81,8 @@ pub const rules = [_]Rule{
+@@ -81,6 +81,7 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_PREFILL_PIECES", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
      .{ .name = "TF_DSV41_GREEDY_GPU", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_DRAFT_TIMED", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 +    .{ .name = "TF_DSV41_DRAFT_TOPK", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
-+    .{ .name = "TF_DSV41_CHOOSE", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "par" }, .word_values = &.{ 0, 0, 1 }, .fold = true, .trim = " \t", .forms = "0 or off, or par" },
      .{ .name = "TF_DSV41_LANE_ALLOC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_SYNC_EACH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_ENGRAM_POLL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 diff --git a/zig/tests/cuda/fast_sampling_host.cpp b/zig/tests/cuda/fast_sampling_host.cpp
 new file mode 100644
-index 00000000..98fbc1fa
+index 00000000..845ddd72
 --- /dev/null
 +++ b/zig/tests/cuda/fast_sampling_host.cpp
-@@ -0,0 +1,126 @@
-+// TF_DSV41_DRAFT_TOPK's and _CHOOSE's kernels on the host beside the ones they stand in for: every output bit equal.
+@@ -0,0 +1,92 @@
++// TF_DSV41_DRAFT_TOPK's kernels on the host beside the ones they stand in for: every output bit equal.
 +#include "kernel_warps_host.h"
 +#include "deepseek_v41/sampling.cu"
-+
-+// glue.cu's old kernel, cut out by the build
-+namespace dsv41_glue {
-+#include "glue_choose_old.cuh"
-+}  // namespace dsv41_glue
-+#include "deepseek_v41/choose_par.cuh"
 +
 +namespace {
 +using namespace dsv41_sampling_gpu;
@@ -1609,46 +1385,17 @@ index 00000000..98fbc1fa
 +    }
 +    return 0;
 +}
-+
-+// 0: every row's token is vs_choose_kernel's; the rows it leaves to the host are counted in `host_rows`.
-+extern "C" int tf_choose_host(uint64_t seed, int k, int kind, int sorted, int* host_rows) {
-+    using namespace dsv41_glue;
-+    Rng r{seed * 0x9e3779b97f4a7c15ull | 1};
-+    const int n = 1 + r.below(7), W = r.below(6) ? 2 : 1;
-+    std::vector<float> g(static_cast<size_t>(W) * n * 2 * k);
-+    for (int w = 0; w < W; ++w) for (int i = 0; i < n; ++i) {
-+        std::vector<std::pair<float, int>> c(k);
-+        int id = w * 64640;
-+        for (auto& e : c) e = {kind == PLUS_INF && r.below(3) ? INFINITY : score(r, kind), id += 1 + r.below(50)};   // ties
-+        if (sorted) std::sort(c.begin(), c.end(), [](auto& a, auto& b) { return gb_logit_key(a.first, a.second) > gb_logit_key(b.first, b.second); });
-+        float* row = &g[(static_cast<size_t>(w) * n + i) * 2 * k];
-+        for (int j = 0; j < k; ++j) { row[j] = c[j].first; row[k + j] = __int_as_float(c[j].second); }
-+    }
-+    const uint64_t key = (uint64_t(r.next()) << 32) | r.next();
-+    const long long pos0 = r.below(100000) - 5;                 // a segment's rows may start the gather below 0
-+    const double temp = r.below(8) ? 0.2 + 1.2 * r.unit() : r.below(2) ? 0.0 : 1e-9;
-+    const int top_k = r.below(4) ? 1 + r.below(k + 3) : 0, count = r.below(3) ? top_k : 0;
-+    const double top_p = r.below(3) ? 0.2 + 0.79 * r.unit() : r.below(2) ? 1.0 : 0.0;
-+    const double min_p = r.below(3) ? 0.0 : 0.3 * r.unit();
-+    std::vector<long long> want(n, -7), got(n, -7);
-+    warps::stuck = false;
-+    warps::launch(n, 1, 256, 0, [&] { vs_choose_kernel(g.data(), W, n, k, count, key, pos0, top_k, temp, top_p, min_p, want.data()); });
-+    warps::launch(n, 1, 256, 0, [&] { dsv41_vs_choose_par(g.data(), W, n, k, count, key, pos0, top_k, temp, top_p, min_p, got.data()); });
-+    for (long long v : want) *host_rows += v == -1;
-+    return warps::stuck ? 2 : want != got ? 3 : 0;
-+}
 diff --git a/zig/tests/cuda/fast_sampling_host.zig b/zig/tests/cuda/fast_sampling_host.zig
 new file mode 100644
-index 00000000..4d427f7a
+index 00000000..042df2a1
 --- /dev/null
 +++ b/zig/tests/cuda/fast_sampling_host.zig
-@@ -0,0 +1,39 @@
-+//! TF_DSV41_DRAFT_TOPK's and _CHOOSE's device code on the host beside the kernels they stand in for: fast_sampling_host.cpp.
+@@ -0,0 +1,25 @@
++//! TF_DSV41_DRAFT_TOPK's device code on the host beside the kernels they stand in for: fast_sampling_host.cpp.
 +const std = @import("std");
 +const t = std.testing;
 +
 +extern fn tf_draft_topk_host(seed: u64, V: c_int, S: c_int, kind: c_int, top_k: c_int, replays: *c_int) c_int;
-+extern fn tf_choose_host(seed: u64, k: c_int, kind: c_int, sorted: c_int, host_rows: *c_int) c_int;
 +
 +const kinds = 8; // smooth, skewed, coarse, all tied, signed zeros, NaNs, +inf, -inf
 +const finite_kinds = 5;
@@ -1668,19 +1415,6 @@ index 00000000..4d427f7a
 +            if (kind == 6 and c[0] > 60_000) try t.expect(replays > 0);
 +        }
 +    };
-+}
-+
-+test "TF_DSV41_CHOOSE=par: every row's token is vs_choose_kernel's" {
-+    var host_rows: c_int = 0;
-+    var seed: u64 = 1;
-+    for (0..kinds) |kind| for ([_]c_int{ 1, 5, 20, 64, 65, 300, 1000 }) |k| for (0..2) |sorted| for (0..if (k > 100) 4 else 16) |_| {
-+        seed += 1;
-+        t.expectEqual(@as(c_int, 0), tf_choose_host(seed, k, @intCast(kind), @intCast(sorted), &host_rows)) catch |e| {
-+            std.debug.print("seed {d} k {d} kind {d} sorted {d}\n", .{ seed, k, kind, sorted });
-+            return e;
-+        };
-+    };
-+    try t.expect(host_rows > 50); // rows the device leaves to the host came up
 +}
 diff --git a/zig/tests/cuda/kernel_warps_host.h b/zig/tests/cuda/kernel_warps_host.h
 new file mode 100644

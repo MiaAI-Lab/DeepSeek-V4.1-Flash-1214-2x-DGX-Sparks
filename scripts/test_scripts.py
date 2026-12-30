@@ -746,13 +746,12 @@ class PreparedState(ScriptTest):
 
 
 class SamplingKnobs(StartRestart):
-    """DRAFT_TOPK and CHOOSE forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+    """DRAFT_TOPK forwards TF_DSV41_DRAFT_TOPK to both containers when set; unset sends nothing; a wrong value stops the start."""
 
     def test_unset_set_wrong_and_both_containers(self):
         run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
         for name, on, bad_values, message in [
             ("DRAFT_TOPK", "1", ("2", "-1", "on", "1 "), "DRAFT_TOPK must be 0 or 1"),
-            ("CHOOSE", "par", ("1", "merge", "PAR", "par "), "CHOOSE must be 0 or par"),
         ]:
             engine = f"TF_DSV41_{name}"
             for extra, want in [

@@ -34,7 +34,6 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # PROGRAMS_MAX=64                # max host programs per cache (0 keeps every program)
 # DRAFT_GRAPHS_MAX=              # optional cap on DSpark draft graphs (unset: engine default 64; 0 disables)
 # DRAFT_TOPK=1                   # 0182 requests with top_k 1 to 64 draft from the best top_k scores alone (unset: off; same replies)
-# CHOOSE=par                     # 0182 the GPU token choice of sampled requests shares its work among 256 threads (unset: off; same replies)
 # POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
 # Engine memory reclaim defaults (all 1/pack by default; set 0 to opt out):

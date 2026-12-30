@@ -1,5 +1,7 @@
 # Sampled drafts from the best `top_k` alone (`DRAFT_TOPK=1 CHOOSE=par`)
 
+**`CHOOSE=par` is no longer in the patch:** it showed no gain by itself. The starts below were measured while it was, with both settings on.
+
 On December 29, 2026 UTC, the two settings together took **0.61 ms less a round** with one writer on two DGX Sparks: 58.6 to 59.5 tokens/s (+1.6%). All 11 replies of every start had the same tokens and the same number of rounds.
 
 Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `replies.csv`.
@@ -36,7 +38,6 @@ One image: `main` (`1035d44`) with patch `0182`, the image of the starts above. 
 
 ## Limits
 
-- The two settings were only measured together.
 - One benchmark text, one pair of Sparks.
 - Only requests with a temperature above 0 can gain. `DRAFT_TOPK=1` also needs a `top_k` of 1 to 64 and no `min_p`.
 - `main` throws away the drafts that the GPU starts for a request with `top_k` and drafts again; #334 changes that. The gain together with #334 was not measured.
