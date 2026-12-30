@@ -1,8 +1,23 @@
-# BUS_PIECES, BUS_PREFETCH and L2PF_O_PACE_GBPS: about 0.3 ms less a round
+# BUS_PIECES: 0.68 ms less a round on `main`
+
+## Alone on `main`
+
+Measured on December 30, 2026 UTC. Run `python3 -IB on_main_alone.py` in this folder to recompute the table from `on-main-alone.csv`.
+
+| | Starts | tokens/s | ms a round, each start | Average |
+|---|---:|---:|---|---:|
+| off | 4 | 60.27 | 38.16, 38.15, 38.12, 38.05 | 38.12 |
+| **`BUS_PIECES=4 BUS_LEAD_US=18`** | 2 | **61.37** | 37.47, 37.41 | **37.44** |
+
+All 10 replies had the same tokens and rounds in every start. `main` with my ten open patches in one image, everything off except this setting. One writer, a 96K prompt, 10 replies of 192 tokens a start. The starts with and without it took turns.
+
+**On top of better `L2PF` values it gains less.** With `L2PF_PACE_GBPS=200 L2PF_F_MB=10.75 L2PF_O_MB=6` (a separate pull request) it took only about 0.1 ms less, against about 0.4 ms without them. That is an estimate from 24 starts with 14 settings mixed, 6 for each combination.
+
+`BUS_PREFETCH=mhc` and `L2PF_O_PACE_GBPS=135` were part of this patch and are taken out: together they made a round 0.52 ms slower in 24 starts on `main` (standard error 0.13).
+
+## Before, on our own build
 
 On December 28 and 29, 2026 UTC, `BUS_PIECES=4 BUS_LEAD_US=18` alone took **0.29 ms less a round** with one writer on two DGX Sparks. A set of all the settings took 0.35 ms less. All 10 replies of every start had the same tokens and the same number of rounds.
-
-**This was measured on our own build, not on `main`.** The form in this repository has not been started on Sparks yet.
 
 Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `replies.csv`.
 

@@ -1,4 +1,4 @@
-Subject: [PATCH] dsv41: 0185 decode L2 prefetches that leave the memory bus free for the work beside them (off)
+Subject: [PATCH] dsv41: 0185 decode L2 prefetches with few pieces on their way (TF_DSV41_BUS_PIECES, off)
 
 While a decode step runs, TF_DSV41_L2PF reads the next weights into L2 on a side stream. Beside an exchange between the
 ranks, or beside another GEMM, those reads could fill the memory queue, and every other access waited behind them.
@@ -6,48 +6,35 @@ ranks, or beside another GEMM, those reads could fill the memory queue, and ever
 - TF_DSV41_BUS_PIECES=1..64: a prefetch has at most that many pieces of 32 KB on their way. Each block of the new kernel
   dsv41_bus_fill asks for its next piece only once the last word of its piece before is in.
 - TF_DSV41_BUS_LEAD_US=0..63 (default 12): a prefetch beside an exchange also keeps to TF_DSV41_L2PF_PACE_GBPS for that long.
-- TF_DSV41_BUS_PREFETCH=mhc: the lists beside an exchange begin with the mixing matrix that the launch behind it reads.
-- TF_DSV41_L2PF_O_PACE_GBPS: the backbone prefetch of wo_a and wo_b runs at a clock pace of its own instead of all at once.
 
-All are off by default. Unset, the launches, arguments, tables and the boot frame are the ones of before. Set, only prefetch
+Off by default. Unset, the launches, arguments, tables and the boot frame are the ones of before. Set, only prefetch
 launches change; they read weights and write nothing, so the output bits stay. Prompts keep their prefetches. The settings
 need TF_DSV41_L2PF=1, and both ranks must set the same: a second boot frame carries them, and a difference stops the start.
 New kernel in dsv41_glue: rebuild that image.
 
 diff --git a/docs/environment-names.md b/docs/environment-names.md
-index 97d6966d..f850b111 100644
+index 97d6966d..ea58152b 100644
 --- a/docs/environment-names.md
 +++ b/docs/environment-names.md
-@@ -358,6 +358,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
+@@ -358,6 +358,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
  | `TF_DSV41_BRANCHES` | tool, test | other |
  | `TF_DSV41_BRANCHES_PRIO` | tool, test | other |
  | `TF_DSV41_BRANCHES_ROWS` | tool, test | other |
 +| `TF_DSV41_BUS_LEAD_US` | tool, test | other |
 +| `TF_DSV41_BUS_PIECES` | tool, test | other |
-+| `TF_DSV41_BUS_PREFETCH` | tool, test | other |
  | `TF_DSV41_C1_CONCAVE_COPY` | tool, test | other |
  | `TF_DSV41_CALIB` | tool, test | writes |
  | `TF_DSV41_CALIB_BUDGET_MS` | tool, test | other |
-@@ -466,6 +469,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
- | `TF_DSV41_L2PF_CHUNK_KB` | tool, test | other |
- | `TF_DSV41_L2PF_DELAY_US` | tool, test | other |
- | `TF_DSV41_L2PF_MB` | tool, test | other |
-+| `TF_DSV41_L2PF_O_PACE_GBPS` | tool, test | other |
- | `TF_DSV41_L2PF_PACE_CTAS` | tool, test | other |
- | `TF_DSV41_L2PF_PACE_GBPS` | tool, test | other |
- | `TF_DSV41_L2PF_PACE_SITES` | tool, test | other |
 diff --git a/docs/environment.md b/docs/environment.md
-index 1a5e3aa8..abbd15bc 100644
+index 1a5e3aa8..c14c66da 100644
 --- a/docs/environment.md
 +++ b/docs/environment.md
-@@ -619,6 +619,10 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+@@ -619,6 +619,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
  | `TF_DSV41_L2PF_PACE_GBPS` | any finite number (default emitter value) |
  | `TF_DSV41_L2PF_PACE_CTAS` | any finite number (default emitter value) |
  | `TF_DSV41_L2PF_DELAY_US` | any finite number (default emitter value) |
 +| `TF_DSV41_BUS_PIECES` | 0 (off, default) or 1 to 64: how many pieces of 32 KB a decode L2 prefetch may have on their way (`dsv41_bus_fill`), so that other reads do not wait behind a full queue. Needs `TF_DSV41_L2PF=1`. Same on both ranks |
 +| `TF_DSV41_BUS_LEAD_US` | 0 to 63 microseconds (default 12), only with `TF_DSV41_BUS_PIECES`: how long a prefetch beside an exchange also keeps to `TF_DSV41_L2PF_PACE_GBPS`, plus 0.41 us for each further row of the window. Same on both ranks |
-+| `TF_DSV41_BUS_PREFETCH` | 0 (off, default) or mhc (case-insensitive): decode's prefetches beside an exchange start with the mixing matrix that the launch behind the exchange reads. Needs `TF_DSV41_L2PF=1`. Same on both ranks |
-+| `TF_DSV41_L2PF_O_PACE_GBPS` | 0 (off, default) to 10000 GB/s: the backbone's prefetch of the attention output projections (site `.o`) at a clock pace of its own, whatever `TF_DSV41_BUS_PIECES` is. Needs `TF_DSV41_L2PF=1`. Same on both ranks |
  | `TF_DSV41_L2PF_SITES` | comma-separated x, o or f, three entries (case-insensitive) |
  | `TF_DSV41_L2PF_PACE_SITES` | comma-separated x or f, two entries (case-insensitive) |
  | `TF_DSV41_L2PF_AT` | one comma-separated before entry (any case) (case-insensitive) |
@@ -189,7 +176,7 @@ index 23ac2f5b..e6f037a7 100644
      if (indexer) try e.swaStore(L, kv, kvn);
      e.join(); // the attention core reads both streams' values
 diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
-index 92127092..2f179939 100644
+index 92127092..52d816fe 100644
 --- a/zig/src/families/deepseek_v41/block_prefetch.zig
 +++ b/zig/src/families/deepseek_v41/block_prefetch.zig
 @@ -3,6 +3,7 @@
@@ -200,24 +187,16 @@ index 92127092..2f179939 100644
  const config = @import("config.zig");
  const Emitter = block.Emitter;
  const L2Src = block.Emitter.L2Src;
-@@ -144,6 +145,7 @@ pub fn addShortTables(p: *buffers.Plan, a: std.mem.Allocator, cfg: *const config
-         } else {
-             g.value_ptr.* = @max(g.value_ptr.*, bytes);
-         }
-+        try bus.addShortTable(p, &e, L);
-     }
- }
- 
-@@ -215,6 +217,20 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
+@@ -215,6 +216,20 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
      try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
  }
  
-+/// Sites "o" and "f" for decode, as bus.zig launches them when one of its settings is on; prompts keep the two above.
++/// Sites "o" and "f" for decode, as bus.zig launches them with TF_DSV41_BUS_PIECES; prompts keep the two above.
 +pub fn prefetchODecode(e: *Emitter, L: u32) !void {
-+    if (bus.set.pieces == 0 and bus.set.o_pace_gbps <= 0.0) return prefetchO(e, L);
++    if (!bus.set.any()) return prefetchO(e, L);
 +    if (e.o.format == .release_fp8 or (e.o.l2pf_site_mask & 1) == 0) return;
 +    if (e.o.l2pf_o_no_ix and (e.cfg.mode(L) == .full or e.cfg.mode(L) == .reindex)) return;
-+    try bus.o(e, L, true);
++    try bus.o(e, L);
 +}
 +
 +pub fn prefetchFDecode(e: *Emitter, L: u32) !void {
@@ -229,7 +208,7 @@ index 92127092..2f179939 100644
  /// Site "x" for prefill: always includes ix_wq_b because prefill attention still executes the indexer projection.
  pub fn prefetchX(e: *Emitter, nxt: u32) !void {
      if (e.o.format == .release_fp8) return;
-@@ -226,6 +242,7 @@ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+@@ -226,6 +241,7 @@ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
  pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
      if (e.o.format == .release_fp8) return;
      if ((e.o.l2pf_site_mask & 4) == 0) return;
@@ -237,18 +216,18 @@ index 92127092..2f179939 100644
      if (skipIxEnabled() and skipIndexFor(e, nxt)) {
          try e.paced(try e.fmt("s.L{d}.pf.x.noix", .{nxt}), e.takeBudget(try e.srcSizes(try l2pfSourcesNoIx(e, nxt)), e.o.siteBudget(.x)));
          return;
-@@ -237,22 +254,26 @@ pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
+@@ -237,22 +253,26 @@ pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
  pub fn prefetchHead(e: *Emitter) !void {
      if (e.o.format == .release_fp8) return;
      if (e.o.l2pf_budget_head < 16) return;
-+    if (bus.set.pieces > 0) return bus.head(e);
++    if (bus.set.any()) return bus.head(e);
      try e.paced("s.head.pf", e.takeBudget(try e.srcSizes(try e.headSources()), e.o.l2pf_budget_head));
  }
  
  /// DSpark-specific paced L2PF sites gated independently by `e.o.ds_l2pf_mask` (1=O, 2=F, 4=X, 8=HEAD).
  pub fn dsPrefetchO(e: *Emitter, L: u32) !void {
      if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 1) == 0) return;
-+    if (bus.set.pieces > 0) return bus.o(e, L, false);
++    if (bus.set.any()) return bus.o(e, L);
      try e.paced(try e.fmt("s.L{d}.pf.o", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .o)), e.o.siteBudget(.o)));
  }
  
@@ -266,15 +245,14 @@ index 92127092..2f179939 100644
  
 diff --git a/zig/src/families/deepseek_v41/bus.zig b/zig/src/families/deepseek_v41/bus.zig
 new file mode 100644
-index 00000000..a1a291b4
+index 00000000..174d356c
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/bus.zig
-@@ -0,0 +1,192 @@
-+//! TF_DSV41_BUS_*, TF_DSV41_L2PF_O_PACE_GBPS: how a decode window's L2 prefetches (l2pf.zig) share the memory bus.
+@@ -0,0 +1,132 @@
++//! TF_DSV41_BUS_PIECES, TF_DSV41_BUS_LEAD_US: how a decode window's L2 prefetches (l2pf.zig) share the memory bus.
 +
 +const std = @import("std");
 +const block = @import("block.zig");
-+const buffers = @import("buffers.zig");
 +const environment = @import("sys").environment;
 +const Emitter = block.Emitter;
 +const L2Src = Emitter.L2Src;
@@ -286,26 +264,16 @@ index 00000000..a1a291b4
 +    pieces: u7 = 0,
 +    /// TF_DSV41_BUS_LEAD_US: how long a prefetch beside a one-row exchange keeps to TF_DSV41_L2PF_PACE_GBPS
 +    lead_us: u6 = lead_default,
-+    /// TF_DSV41_L2PF_O_PACE_GBPS: a clock pace of its own for the backbone's site .o; 0: none
-+    o_pace_gbps: f64 = 0.0,
-+    /// TF_DSV41_BUS_PREFETCH=mhc: decode's .x and .f lists begin with the mixing matrix (tables of their own, .bus.)
-+    mhc: bool = false,
 +
 +    pub const lead_default = 12;
 +
-+    /// The whole settings in 14 bits; 0 when all are off. The lead counts only with BUS_PIECES.
-+    pub fn packedBits(s: Settings) u14 {
-+        const lead: u14 = if (s.pieces > 0) s.lead_us else 0;
-+        return @as(u14, s.pieces) | (lead << 7) | (@as(u14, @intFromBool(s.mhc)) << 13);
-+    }
-+
-+    /// The exact bits of o_pace_gbps; 0 when off.
-+    pub fn oPaceBits(s: Settings) i64 {
-+        return if (s.o_pace_gbps > 0.0) @bitCast(s.o_pace_gbps) else 0;
++    /// Both settings in 13 bits; 0 when off. The lead counts only with BUS_PIECES.
++    pub fn packedBits(s: Settings) u13 {
++        return if (s.any()) @as(u13, s.pieces) | (@as(u13, s.lead_us) << 7) else 0;
 +    }
 +
 +    pub fn any(s: Settings) bool {
-+        return s.packedBits() != 0 or s.o_pace_gbps > 0.0;
++        return s.pieces > 0;
 +    }
 +};
 +
@@ -316,64 +284,39 @@ index 00000000..a1a291b4
 +    return .{
 +        .pieces = @intCast(try environment.read(u32, "TF_DSV41_BUS_PIECES", 0)),
 +        .lead_us = @intCast(try environment.read(u32, "TF_DSV41_BUS_LEAD_US", Settings.lead_default)),
-+        .o_pace_gbps = try environment.read(f64, "TF_DSV41_L2PF_O_PACE_GBPS", 0.0),
-+        .mhc = try environment.read(u32, "TF_DSV41_BUS_PREFETCH", 0) == 1,
 +    };
 +}
 +
-+/// Before the forward's plan: without TF_DSV41_L2PF there is nothing to steer, and no table is planned.
++/// Before the forward's plan: without TF_DSV41_L2PF there is nothing to steer.
 +pub fn configure(l2pf_on: bool) void {
 +    if (!set.any()) return;
 +    if (!l2pf_on) {
-+        log.warn("bus: prefetch switches do nothing here: they need TF_DSV41_L2PF=1", .{});
++        log.warn("bus: TF_DSV41_BUS_PIECES does nothing here: it needs TF_DSV41_L2PF=1", .{});
 +        set = .{};
 +        return;
 +    }
-+    if (set.pieces > 0) log.info("bus: {d} pieces on their way, lead {d} us", .{ set.pieces, set.lead_us });
-+    if (set.o_pace_gbps > 0.0) log.info("bus: site .o clock-paced at {d:.1} GB/s", .{set.o_pace_gbps});
-+    if (set.mhc) log.info("bus: the lists beside an exchange begin with a mixing matrix", .{});
++    log.info("bus: {d} pieces on their way, lead {d} us", .{ set.pieces, set.lead_us });
 +}
 +
 +/// After l2pf.install: its tables could not be filled, so no launch may name them.
 +pub fn afterL2pf(running: bool) void {
 +    if (running or !set.any()) return;
-+    log.warn("bus: prefetch switches disabled after l2pf.install fell back to off", .{});
++    log.warn("bus: TF_DSV41_BUS_PIECES disabled after l2pf.install fell back to off", .{});
 +    set = .{};
 +}
 +
 +/// A table of spans: a layer's X (with or without the search's query matrix), O or F list, or the head's.
 +pub const List = enum { x, x_noix, o, f, head };
 +
-+/// Whether decode's list begins with a mixing matrix and so has a table of its own beside l2pf's.
-+pub fn needsOwnTable(list: List) bool {
-+    return set.mhc and (list == .x or list == .x_noix or list == .f);
-+}
-+
-+/// The list's table; a list of decode's own is a .bus. table, so the .pf. tables prefill reads stay as they are.
++/// The list's table (l2pf.zig fills it).
 +pub fn role(e: *Emitter, L: u32, list: List) ![]const u8 {
-+    const kind: []const u8 = if (needsOwnTable(list)) "bus" else "pf";
 +    return switch (list) {
-+        .x => e.fmt("s.L{d}.{s}.x", .{ L, kind }),
-+        .x_noix => e.fmt("s.L{d}.{s}.x.noix", .{ L, kind }),
-+        .o => e.fmt("s.L{d}.{s}.o", .{ L, kind }),
-+        .f => e.fmt("s.L{d}.{s}.f", .{ L, kind }),
++        .x => e.fmt("s.L{d}.pf.x", .{L}),
++        .x_noix => e.fmt("s.L{d}.pf.x.noix", .{L}),
++        .o => e.fmt("s.L{d}.pf.o", .{L}),
++        .f => e.fmt("s.L{d}.pf.f", .{L}),
 +        .head => "s.head.pf",
 +    };
-+}
-+
-+/// The mixing matrix in front of a list (its role): what the mHC launch behind that list's exchange reads.
-+pub fn matrix(e: *Emitter, L: u32, list: List) !?[]const u8 {
-+    if (!set.mhc) return null;
-+    return switch (list) {
-+        .x, .x_noix => try e.fmt("s.L{d}.hc_attn.fn16", .{L}),
-+        .f => try e.fmt("s.L{d}.hc_ffn.fn16", .{L}),
-+        .o, .head => null,
-+    };
-+}
-+
-+/// The matrix's bytes: 6 * hc_mult rows of 4 * hidden bf16 values (block_moe.zig's fn16).
-+pub fn matrixBytes(e: *const Emitter) u64 {
-+    return 2 * 6 * 4 * @as(u64, e.cfg.hc_mult) * @as(u64, @intCast(e.cfg.hidden));
 +}
 +
 +/// l2pf's sources of a list, in l2pf's order.
@@ -397,19 +340,17 @@ index 00000000..a1a291b4
 +}
 +
 +pub fn rowsOf(e: *Emitter, L: u32, list: List) !i64 {
-+    const rows = e.takeBudget(try e.srcSizes(try sources(e, L, list)), budget(e, list));
-+    return rows + @intFromBool(rows > 0 and try matrix(e, L, list) != null);
++    return e.takeBudget(try e.srcSizes(try sources(e, L, list)), budget(e, list));
 +}
 +
 +/// What a launch starts beside: an exchange, whose few accesses would each wait behind a full queue, or other work.
 +const Beside = enum { exchange, work };
 +
-+/// A list, by the queue or, without BUS_PIECES, by the clock.
++/// A list, at most `set.pieces` pieces on their way.
 +fn launch(e: *Emitter, L: u32, list: List, beside: Beside) !void {
 +    const rows = try rowsOf(e, L, list);
 +    if (rows <= 0) return;
 +    const name = try role(e, L, list);
-+    if (set.pieces == 0) return e.paced(name, rows);
 +    // a further row makes the exchange's message 10,240 bytes longer: 410 ns on a 200 Gb/s cable
 +    const lead: i64 = if (beside == .exchange) @as(i64, set.lead_us) * 1000 + 410 * (e.n - 1) else 0;
 +    try e.ext("tf_dsv41_l2pf_v1.fill", &.{
@@ -417,13 +358,8 @@ index 00000000..a1a291b4
 +        .{ .i = set.pieces },
 +        .{ .i = e.o.l2pf_chunk },
 +        .{ .i = lead },
-+        .{ .i = pieceNs(e, e.o.l2pf_pace_gbps) },
++        .{ .i = @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / e.o.l2pf_pace_gbps)))) },
 +    });
-+}
-+
-+/// The time between two pieces at `gbps`.
-+fn pieceNs(e: *const Emitter, gbps: f64) i64 {
-+    return @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / gbps))));
 +}
 +
 +/// Behind a layer's expert launches (an Engram layer: behind its projection): what the next attention reads first.
@@ -431,18 +367,9 @@ index 00000000..a1a291b4
 +    try launch(e, nxt, if (short) .x_noix else .x, .exchange);
 +}
 +
-+/// Behind wq_b's launch: wo_a, then wo_b; in the backbone at the clock pace of its own, if set.
-+pub fn o(e: *Emitter, L: u32, backbone: bool) !void {
-+    if (!backbone or set.o_pace_gbps <= 0.0) return launch(e, L, .o, .work);
-+    const rows = try rowsOf(e, L, .o);
-+    if (rows <= 0) return;
-+    try e.ext("tf_dsv41_l2pace_v1.paced", &.{
-+        .{ .opaque_table = (try e.buf("s.L{d}.pf.o", .{L}, .i64, &.{ rows, 2 })).t },
-+        .{ .i = e.o.l2pf_pace_ctas },
-+        .{ .i = e.o.l2pf_chunk },
-+        .{ .i = pieceNs(e, set.o_pace_gbps) },
-+        .{ .i = 0 },
-+    });
++/// Behind wq_b's launch: wo_a, then wo_b.
++pub fn o(e: *Emitter, L: u32) !void {
++    try launch(e, L, .o, .work);
 +}
 +
 +/// Behind wo_b's launch: the router's matrix, then the shared expert.
@@ -454,21 +381,13 @@ index 00000000..a1a291b4
 +pub fn head(e: *Emitter) !void {
 +    try launch(e, 0, .head, .exchange);
 +}
-+
-+/// block_prefetch.addShortTables' part for the tables here: a short context's programs bind them later.
-+pub fn addShortTable(p: *buffers.Plan, e: *Emitter, L: u32) !void {
-+    if (!needsOwnTable(.x_noix)) return;
-+    const g = try p.sizes.getOrPut(p.a, try std.fmt.allocPrint(p.a, "s.L{d}.bus.x.noix", .{L}));
-+    const bytes: u64 = @intCast(16 * try rowsOf(e, L, .x_noix));
-+    g.value_ptr.* = @max(if (g.found_existing) g.value_ptr.* else 0, bytes);
-+}
 diff --git a/zig/src/families/deepseek_v41/bus_test.zig b/zig/src/families/deepseek_v41/bus_test.zig
 new file mode 100644
-index 00000000..a32937fb
+index 00000000..c7bc418f
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/bus_test.zig
-@@ -0,0 +1,437 @@
-+//! TF_DSV41_BUS_*, TF_DSV41_L2PF_O_PACE_GBPS: off is main's program; on, only prefetch launches change, no row is lost.
+@@ -0,0 +1,331 @@
++//! TF_DSV41_BUS_PIECES, TF_DSV41_BUS_LEAD_US: off is main's program; on, only prefetch launches change, no row is lost.
 +
 +const std = @import("std");
 +const t = std.testing;
@@ -524,8 +443,8 @@ index 00000000..a32937fb
 +    };
 +}
 +
-+/// TF_DSV41_BUS_PREFETCH=mhc, _BUS_LEAD_US=18, _BUS_PIECES=4, _L2PF_O_PACE_GBPS=135.
-+const together: bus.Settings = .{ .pieces = 4, .lead_us = 18, .o_pace_gbps = 135, .mhc = true };
++/// TF_DSV41_BUS_PIECES=4, _BUS_LEAD_US=18.
++const measured: bus.Settings = .{ .pieces = 4, .lead_us = 18 };
 +
 +fn widths(a: std.mem.Allocator) !block.Widths {
 +    var w: block.Widths = .{};
@@ -575,11 +494,7 @@ index 00000000..a32937fb
 +const choices = [_]bus.Settings{
 +    .{ .pieces = 8 },
 +    .{ .pieces = 64, .lead_us = 63 },
-+    .{ .o_pace_gbps = 200 },
-+    .{ .pieces = 8, .o_pace_gbps = 180 },
-+    .{ .mhc = true },
-+    .{ .pieces = 8, .mhc = true },
-+    together,
++    measured,
 +};
 +
 +test "bus: with every setting off each program is main's, launch for launch and argument for argument" {
@@ -621,94 +536,28 @@ index 00000000..a32937fb
 +    };
 +}
 +
-+test "bus: the settings together: O at its own pace, the other lists in four pieces, each with its lead" {
++test "bus: every list goes through the queue, beside an exchange with its lead" {
 +    for (windows) |w| {
 +        var arena = std.heap.ArenaAllocator.init(t.allocator);
 +        defer arena.deinit();
 +        const rows: i64 = if (w[0] == 0) (Config{}).dspark_block else w[0];
-+        for (try emit(arena.allocator(), together, w[0], w[1])) |c| if (prefetches(c)) {
++        for (try emit(arena.allocator(), measured, w[0], w[1])) |c| if (prefetches(c)) {
 +            const o = std.mem.endsWith(u8, table(c).role.buf, ".pf.o");
 +            const got = [4]i64{ c.args[1].arg.i, c.args[2].arg.i, c.args[3].arg.i, c.args[4].arg.i };
-+            if (o and w[0] > 0) {
-+                try t.expectEqualStrings("tf_dsv41_l2pace_v1.paced", c.name);
-+                try t.expectEqual([4]i64{ 2, 32768, 243, 0 }, got);
-+                continue;
-+            }
 +            try t.expectEqualStrings("tf_dsv41_l2pf_v1.fill", c.name);
 +            try t.expectEqual([4]i64{ 4, 32768, if (o) 0 else 18_000 + 410 * (rows - 1), 164 }, got);
 +        };
 +    }
 +}
 +
-+test "bus: BUS_PIECES or BUS_PREFETCH alone: every list through the queue, or main's kernels" {
-+    for (windows) |w| {
-+        var arena = std.heap.ArenaAllocator.init(t.allocator);
-+        defer arena.deinit();
-+        const a = arena.allocator();
-+        for (try emit(a, .{ .pieces = 9 }, w[0], w[1])) |c| if (prefetches(c)) {
-+            try t.expectEqualStrings("tf_dsv41_l2pf_v1.fill", c.name);
-+            try t.expectEqual(@as(i64, 9), c.args[1].arg.i);
-+        };
-+        for (try emit(a, .{ .mhc = true }, w[0], w[1])) |c| if (prefetches(c)) {
-+            const burst = w[0] > 0 and std.mem.endsWith(u8, table(c).role.buf, ".pf.o");
-+            try t.expectEqualStrings(if (burst) "tf_dsv41_l2pf_v1.segments" else "tf_dsv41_l2pace_v1.paced", c.name);
-+        };
-+    }
-+}
-+
-+test "bus: the launches ask for main's rows once each, behind the mixing matrix where the list begins with it" {
++test "bus: the launches ask for main's tables, row for row" {
 +    for (choices) |s| for (windows) |w| {
 +        var arena = std.heap.ArenaAllocator.init(t.allocator);
 +        defer arena.deinit();
 +        const a = arena.allocator();
-+        for (try emit(a, .{}, w[0], w[1]), try emit(a, s, w[0], w[1])) |b, c| if (prefetches(b)) {
-+            const was = table(b);
-+            const is = table(c);
-+            const own = s.mhc and !std.mem.endsWith(u8, was.role.buf, ".pf.o") and !std.mem.eql(u8, was.role.buf, "s.head.pf");
-+            const name = if (own) try std.mem.replaceOwned(u8, a, was.role.buf, ".pf.", ".bus.") else was.role.buf;
-+            try t.expectEqualStrings(name, is.role.buf);
-+            try t.expectEqual(was.shape[0] + @intFromBool(own), is.shape[0]);
-+            try t.expectEqual(was.offset, is.offset);
-+        };
++        for (try emit(a, .{}, w[0], w[1]), try emit(a, s, w[0], w[1])) |b, c| if (prefetches(b))
++            try t.expectEqualStrings(try text(a, table(b)), try text(a, table(c)));
 +    };
-+}
-+
-+/// Whether any argument of a call is buffer `name`.
-+fn uses(c: calls.Call, name: []const u8) bool {
-+    for (c.args) |x| switch (x.arg) {
-+        .t => |v| if (v.role == .buf and std.mem.eql(u8, v.role.buf, name)) return true,
-+        else => {},
-+    };
-+    return false;
-+}
-+
-+test "bus: the matrix in front of a list is the one the next mHC launch reads, before any other use of that list" {
-+    var arena = std.heap.ArenaAllocator.init(t.allocator);
-+    defer arena.deinit();
-+    const a = arena.allocator();
-+    for ([_]i64{ 0, 1, 3 }) |n| {
-+        const cs = try emit(a, together, n, long);
-+        bus.set = together;
-+        defer bus.set = .{};
-+        const cfg: Config = .{};
-+        const w = try widths(a);
-+        var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = served(0), .n = 1, .start = long };
-+        try t.expectEqual(@as(u64, 983_040), bus.matrixBytes(&e));
-+        var seen: usize = 0;
-+        for (cs, 0..) |c, i| {
-+            if (!prefetches(c) or std.mem.indexOf(u8, table(c).role.buf, ".bus.") == null) continue;
-+            var it = std.mem.splitScalar(u8, table(c).role.buf["s.L".len..], '.');
-+            const L = try std.fmt.parseInt(u32, it.first(), 10);
-+            const list: bus.List = if (std.mem.endsWith(u8, table(c).role.buf, ".f")) .f else .x;
-+            const role = (try bus.matrix(&e, L, list)).?;
-+            for (cs[i + 1 ..]) |later| {
-+                if (uses(later, role)) break;
-+                try t.expect(!prefetches(later) and std.mem.indexOf(u8, later.name, "linear") == null);
-+            } else return error.TestUnexpectedResult;
-+            seen += 1;
-+        }
-+        try t.expectEqual(@as(usize, if (n == 0) 3 + 2 else 40 + 39), seen);
-+    }
 +}
 +
 +test "bus: row mode hands the launches on as they are, including at 16 and 64 rows" {
@@ -717,7 +566,7 @@ index 00000000..a32937fb
 +        var arena = std.heap.ArenaAllocator.init(t.allocator);
 +        defer arena.deinit();
 +        const a = arena.allocator();
-+        const cs = try emit(a, together, nrows, long);
++        const cs = try emit(a, measured, nrows, long);
 +        const rows = try rowmode.transform(a, cs, @intCast(nrows), row_mode);
 +        var n: usize = 0;
 +        var i: usize = 0;
@@ -732,14 +581,14 @@ index 00000000..a32937fb
 +    }
 +}
 +
-+test "bus: prompts keep main's tables and launches with every setting on" {
++test "bus: prompts keep main's tables and launches with the settings on" {
 +    var arena = std.heap.ArenaAllocator.init(t.allocator);
 +    defer arena.deinit();
 +    const a = arena.allocator();
 +    const cfg: Config = .{};
 +    const w = try widths(a);
 +    var seen: [2][]const u8 = undefined;
-+    for (&seen, [_]bus.Settings{ .{}, together }) |*got, s| {
++    for (&seen, [_]bus.Settings{ .{}, measured }) |*got, s| {
 +        bus.set = s;
 +        defer bus.set = .{};
 +        var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = served(0), .n = 16, .start = long };
@@ -751,46 +600,12 @@ index 00000000..a32937fb
 +    try t.expectEqualStrings(seen[0], seen[1]);
 +}
 +
-+test "bus: short context lists are in the plan with mhc, main's .pf. tables unchanged" {
-+    var arena = std.heap.ArenaAllocator.init(t.allocator);
-+    defer arena.deinit();
-+    const a = arena.allocator();
-+    var backbone: [40]u32 = undefined;
-+    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
-+    const cfg: Config = .{};
-+    const w = try widths(a);
-+    var p_off: buffers.Plan = .{ .a = a };
-+    var p_mhc: buffers.Plan = .{ .a = a };
-+    for ([_]*buffers.Plan{ &p_off, &p_mhc }, [_]bus.Settings{ .{}, .{ .mhc = true } }) |p, s| {
-+        bus.set = s;
-+        defer bus.set = .{};
-+        try @import("block_prefetch.zig").addShortTables(p, a, &cfg, &w, served(0), &backbone);
-+    }
-+    try t.expect(p_off.sizes.count() > 0);
-+    try t.expectEqual(2 * p_off.sizes.count(), p_mhc.sizes.count());
-+    for (p_off.sizes.keys(), p_off.sizes.values()) |name, bytes| {
-+        try t.expectEqual(bytes, p_mhc.sizes.get(name).?);
-+        const own = try std.mem.replaceOwned(u8, a, name, ".pf.", ".bus.");
-+        try t.expectEqual(bytes + 16, p_mhc.sizes.get(own).?);
-+    }
-+    var seen: usize = 0;
-+    for (try emit(a, .{ .mhc = true }, 1, 0)) |c| {
-+        if (!prefetches(c) or !std.mem.endsWith(u8, table(c).role.buf, ".bus.x.noix")) continue;
-+        try t.expectEqual(p_mhc.sizes.get(table(c).role.buf).?, buffers.extent(table(c)));
-+        seen += 1;
-+    }
-+    try t.expect(seen > 0);
-+}
-+
 +test "bus: the settings' accepted values; any other text is refused" {
-+    try t.expectEqual(@as(u32, 1), try env.value(u32, "TF_DSV41_BUS_PREFETCH", "MHC", 0));
-+    try t.expectEqual(@as(u32, 0), try env.value(u32, "TF_DSV41_BUS_PREFETCH", "0", 0));
-+    try t.expectEqual(@as(f64, 200.5), try env.value(f64, "TF_DSV41_L2PF_O_PACE_GBPS", "200.5", 0));
++    try t.expectEqual(@as(u32, 64), try env.value(u32, "TF_DSV41_BUS_PIECES", "64", 0));
++    try t.expectEqual(@as(u32, 0), try env.value(u32, "TF_DSV41_BUS_LEAD_US", "0", 12));
 +    for ([_][2][:0]const u8{
-+        .{ "TF_DSV41_BUS_PREFETCH", "1" },         .{ "TF_DSV41_BUS_PREFETCH", "mhc,entry" },
-+        .{ "TF_DSV41_BUS_PIECES", "65" },          .{ "TF_DSV41_BUS_LEAD_US", "64" },
-+        .{ "TF_DSV41_L2PF_O_PACE_GBPS", "10001" }, .{ "TF_DSV41_L2PF_O_PACE_GBPS", "-1" },
-+        .{ "TF_DSV41_L2PF_O_PACE_GBPS", "nan" },
++        .{ "TF_DSV41_BUS_PIECES", "65" },  .{ "TF_DSV41_BUS_PIECES", "-1" },
++        .{ "TF_DSV41_BUS_LEAD_US", "64" }, .{ "TF_DSV41_BUS_LEAD_US", "1.5" },
 +    }) |bad| try t.expectError(error.InvalidEnvironment, env.check(bad[0], bad[1]));
 +}
 +
@@ -802,14 +617,12 @@ index 00000000..a32937fb
 +    try t.expect(!std.mem.eql(i64, &base, &on));
 +    try t.expectEqual(base[1], on[1] & ~(@as(i64, 1) << protocol.bus_present_bit));
 +    const samples = [_]bus.Settings{
-+        .{ .pieces = 8 },              .{ .pieces = 8, .lead_us = 20 }, .{ .pieces = 4, .lead_us = 20 },
-+        .{ .o_pace_gbps = 150.1 },     .{ .o_pace_gbps = 150.4 },       .{ .mhc = true },
-+        .{ .pieces = 8, .mhc = true }, together,
++        .{ .pieces = 8 }, .{ .pieces = 8, .lead_us = 20 }, .{ .pieces = 4, .lead_us = 20 }, measured,
 +    };
 +    for (samples, 0..) |s, i| {
 +        try t.expect(s.any());
-+        const mine = protocol.busWire(s.packedBits(), s.oPaceBits());
-+        for (samples[0..i]) |o| try t.expect(!std.mem.eql(i64, &mine, &protocol.busWire(o.packedBits(), o.oPaceBits())));
++        const mine = protocol.busWire(s.packedBits());
++        for (samples[0..i]) |o| try t.expect(!std.mem.eql(i64, &mine, &protocol.busWire(o.packedBits())));
 +    }
 +}
 +
@@ -819,7 +632,7 @@ index 00000000..a32937fb
 +        out.* = err;
 +        return;
 +    };
-+    if (s.any()) protocol.agree(plan, protocol.busWire(s.packedBits(), s.oPaceBits())) catch |err| {
++    if (s.any()) protocol.agree(plan, protocol.busWire(s.packedBits())) catch |err| {
 +        out.* = err;
 +    };
 +}
@@ -827,11 +640,11 @@ index 00000000..a32937fb
 +test "bus: ranks with the same settings agree over real sockets; any difference refuses the start on both" {
 +    const cases = [_]struct { r0: bus.Settings, r1: bus.Settings, ok: bool }{
 +        .{ .r0 = .{}, .r1 = .{}, .ok = true },
-+        .{ .r0 = together, .r1 = together, .ok = true },
-+        .{ .r0 = together, .r1 = .{}, .ok = false },
-+        .{ .r0 = .{}, .r1 = .{ .mhc = true }, .ok = false },
++        .{ .r0 = measured, .r1 = measured, .ok = true },
++        .{ .r0 = measured, .r1 = .{}, .ok = false },
++        .{ .r0 = .{}, .r1 = .{ .pieces = 4 }, .ok = false },
++        .{ .r0 = .{ .pieces = 4 }, .r1 = .{ .pieces = 8 }, .ok = false },
 +        .{ .r0 = .{ .pieces = 4, .lead_us = 18 }, .r1 = .{ .pieces = 4 }, .ok = false },
-+        .{ .r0 = .{ .o_pace_gbps = 150.1 }, .r1 = .{ .o_pace_gbps = 150.4 }, .ok = false },
 +    };
 +    for (cases) |c| {
 +        const listener = try tp.bootstrap.testListener();
@@ -858,14 +671,14 @@ index 00000000..a32937fb
 +
 +test "bus: without the prefetch the settings turn off, and the program is main's again" {
 +    defer bus.set = .{};
-+    bus.set = together;
++    bus.set = measured;
 +    bus.configure(true);
 +    try t.expect(bus.set.any());
 +    bus.afterL2pf(true);
 +    try t.expect(bus.set.any());
 +    bus.afterL2pf(false);
 +    try t.expect(!bus.set.any());
-+    bus.set = together;
++    bus.set = measured;
 +    bus.configure(false);
 +    try t.expect(!bus.set.any());
 +}
@@ -918,7 +731,7 @@ index 14e5d9e8..88972a74 100644
      note(f.topk_keys_wide, 1024, 0, 1);
      inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 67c0399d..18be6702 100644
+index 67c0399d..7c1e85f5 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -227,8 +227,15 @@ pub const Model = struct {
@@ -931,11 +744,11 @@ index 67c0399d..18be6702 100644
 +        bus.set = try bus.read();
 +        const wire = protocol.withBusPresent(protocol.imageWire(vision.images, vision.bias), bus.set.any());
 +        protocol.agree(&m.session.plan, wire) catch |err| {
-+            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL, TF_DSV41_BUS_PIECES, TF_DSV41_BUS_PREFETCH and TF_DSV41_L2PF_O_PACE_GBPS must be the same on both ranks", .{@errorName(err)});
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_BUS_PIECES must be the same on both ranks", .{@errorName(err)});
 +            return err;
 +        };
-+        if (bus.set.any()) protocol.agree(&m.session.plan, protocol.busWire(bus.set.packedBits(), bus.set.oPaceBits())) catch |err| {
-+            std.log.err("session preflight failed ({s}): TF_DSV41_BUS_PIECES, TF_DSV41_BUS_LEAD_US, TF_DSV41_BUS_PREFETCH and TF_DSV41_L2PF_O_PACE_GBPS must be the same on both ranks", .{@errorName(err)});
++        if (bus.set.any()) protocol.agree(&m.session.plan, protocol.busWire(bus.set.packedBits())) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_BUS_PIECES and TF_DSV41_BUS_LEAD_US must be the same on both ranks", .{@errorName(err)});
              return err;
          };
          if (vision.images and !cuda_stage.isStaged(o))
@@ -970,7 +783,7 @@ index dc329b10..79c99627 100644
      inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
  }
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 4182666e..1d5c8bb9 100644
+index 4182666e..34032405 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
@@ -978,7 +791,7 @@ index 4182666e..1d5c8bb9 100644
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 132, 77, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 132, 77, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -1057,109 +870,6 @@ index 6dc2cdd6..abc0430e 100644
  pub fn segments(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
      const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "table", "grid", "threads", "chunk", "bulk" } };
      const t = try c.tensor(0);
-diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
-index 2b9a2760..3a2e82a5 100644
---- a/zig/src/families/deepseek_v41/l2pf.zig
-+++ b/zig/src/families/deepseek_v41/l2pf.zig
-@@ -229,11 +229,77 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
-         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
-         p.tables += 1;
-     };
-+    p.tables += try busTables(r, weights, &e, try f.backbone(a), @import("dspark_emit.zig").blocks(f.cfg, &ds_bs));
-     r.l2pf = &p.side;
-     log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, ds_mask={d}, ds_tables={d}, f2={}, o_no_ix={}, skip_ix={} ({d} tables), engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.ds_l2pf_mask, ds_tables, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, @import("block_prefetch.zig").skipIxEnabled(), noix_tables, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
-     return p;
- }
- 
-+/// TF_DSV41_BUS_PREFETCH=mhc: decode's own .bus. tables, filled beside the .pf. tables; how many it filled.
-+fn busTables(r: *run.Runner, w: *const load.Weights, e: *block.Emitter, backbone: []const u32, ds: []const u32) !usize {
-+    const bus = @import("bus.zig");
-+    if (!bus.set.mhc) return 0;
-+    var n: usize = 0;
-+    const lists = [_]bus.List{ .x, .x_noix, .f };
-+    for ([_][]const u32{ backbone, ds }, [_]bool{ false, true }) |layers, drafter| for (layers) |L| for (lists) |list| {
-+        const role = try bus.role(e, L, list);
-+        const table = r.addressOf(role) orelse continue;
-+        const words = try e.a.alloc([2]i64, @intCast(try bus.rowsOf(e, L, list)));
-+        busTable(r, w, e, L, list, words) catch |err| {
-+            if (!drafter) {
-+                log.err("bus: {s} is not the emitter's table of {d} rows ({t})", .{ role, words.len, err });
-+                return err;
-+            }
-+            // as the drafter's lists above: left out; rows of no bytes fetch nothing
-+            log.warn("bus: DSpark {s} skipped ({t})", .{ role, err });
-+            @memset(words, .{ 0, 0 });
-+        };
-+        const to: cuda.DeviceBuffer = .{ .d = r.d, .ptr = table, .len = 16 * words.len };
-+        try to.upload(0, std.mem.sliceAsBytes(words));
-+        n += 1;
-+    };
-+    return n;
-+}
-+
-+fn busTable(
-+    r: *run.Runner,
-+    w: *const load.Weights,
-+    e: *block.Emitter,
-+    L: u32,
-+    list: @import("bus.zig").List,
-+    words: [][2]i64,
-+) !void {
-+    const bus = @import("bus.zig");
-+    const mix: ?Span = if (try bus.matrix(e, L, list)) |mr|
-+        .{ .addr = r.addressOf(mr) orelse return error.L2pfTable, .bytes = bus.matrixBytes(e) }
-+    else
-+        null;
-+    const srcs = try bus.sources(e, L, list);
-+    const at = try e.a.alloc(?Located, srcs.len);
-+    for (srcs, at) |x, *y| y.* = try locate(r, w, x);
-+    try busWords(e.a, words, mix, srcs, at, bus.budget(e, list));
-+}
-+
-+/// A .bus. table: the mixing matrix's row first, then take's rows; an error if the emitter counted other rows.
-+fn busWords(
-+    a: std.mem.Allocator,
-+    words: [][2]i64,
-+    mix: ?Span,
-+    srcs: []const block.Emitter.L2Src,
-+    at: []const ?Located,
-+    budget: u64,
-+) !void {
-+    var spans: std.ArrayList(Span) = .empty;
-+    defer spans.deinit(a);
-+    if (mix) |m| {
-+        if (m.addr % 16 != 0) return error.L2pfTable;
-+        try spans.append(a, m);
-+    }
-+    try take(&spans, a, srcs, at, budget);
-+    if (spans.items.len != words.len) return error.L2pfTable;
-+    for (spans.items, words) |sp, *word| word.* = .{ @intCast(sp.addr), @intCast(sp.bytes) };
-+}
-+
- fn mib(b: u64) f64 {
-     return @as(f64, @floatFromInt(b)) / (1 << 20);
- }
-@@ -307,3 +373,20 @@ test "l2pf.take: l2pf.py's spans (aligned starts, whole sources, the last one's
-     try take(&out, a, &srcs, &all, 1 << 20);
-     try std.testing.expectEqual(rowsOf(&srcs, 1 << 20), out.items.len);
- }
-+
-+test "l2pf.busWords: the mixing matrix's row first, then take's rows; other counts or a misaligned matrix refused" {
-+    const a = std.testing.allocator;
-+    const srcs = [_]block.Emitter.L2Src{
-+        .{ .kind = .weight, .name = "a", .bytes = 64 },
-+        .{ .kind = .weight, .name = "b", .bytes = 4096 },
-+    };
-+    const at = [_]?Located{ .{ .addr = 0x1000, .end = 0x1040 }, .{ .addr = 0x4000, .end = 0x9000 } };
-+    const mix: Span = .{ .addr = 0x20000, .bytes = 983_040 };
-+    var words: [3][2]i64 = undefined;
-+    try busWords(a, &words, mix, &srcs, &at, 256);
-+    try std.testing.expectEqual([3][2]i64{ .{ 0x20000, 983_040 }, .{ 0x1000, 64 }, .{ 0x4000, 192 } }, words);
-+    const gone = [_]?Located{ null, at[1] };
-+    try std.testing.expectError(error.L2pfTable, busWords(a, &words, mix, &srcs, &gone, 256));
-+    const odd: Span = .{ .addr = 0x20008, .bytes = 983_040 };
-+    try std.testing.expectError(error.L2pfTable, busWords(a, &words, odd, &srcs, &at, 256));
-+}
 diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
 index d4c345e6..19bacd2f 100644
 --- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
@@ -1172,10 +882,10 @@ index d4c345e6..19bacd2f 100644
 +    try t.expectEqual(@as(usize, 71), checked);
  }
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb..a86df294 100644
+index 5307accb..0a71bfb4 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
-@@ -328,6 +328,13 @@ pub const Served = struct {
+@@ -328,6 +328,12 @@ pub const Served = struct {
              if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
              h.update("\x00");
          }
@@ -1183,14 +893,13 @@ index 5307accb..a86df294 100644
 +        if (bus.any()) {
 +            h.update("BUS");
 +            h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, bus.packedBits())));
-+            h.update(std.mem.asBytes(&std.mem.nativeToLittle(i64, bus.oPaceBits())));
 +            h.update("\x00");
 +        }
          var digest: [32]u8 = undefined;
          h.final(&digest);
          const id = std.mem.readInt(u64, digest[0..8], .little);
 diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
-index cb8fb7d1..26c86a14 100644
+index cb8fb7d1..7e272876 100644
 --- a/zig/src/families/deepseek_v41/session_protocol.zig
 +++ b/zig/src/families/deepseek_v41/session_protocol.zig
 @@ -10,6 +10,19 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
@@ -1206,25 +915,23 @@ index cb8fb7d1..26c86a14 100644
 +    return .{ wire[0], wire[1] | (@as(i64, 1) << bus_present_bit) };
 +}
 +
-+/// The bus settings (bus.zig) as a second boot frame ("DSV4", then their bits; the pace's exact bits).
-+pub fn busWire(packed_bits: u14, o_pace_bits: i64) [2]i64 {
-+    return .{ (@as(i64, 0x44535634) << 32) | @as(i64, packed_bits), o_pace_bits };
++/// The bus settings (bus.zig) as a second boot frame ("DSV4", then their bits).
++pub fn busWire(packed_bits: u13) [2]i64 {
++    return .{ (@as(i64, 0x44535634) << 32) | @as(i64, packed_bits), 0 };
 +}
  const timeout_ns = 5 * std.time.ns_per_s;
  
  pub fn preflight(plan: *tp.planlink.PlanLink) !void {
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cc6cb642..352ca5a2 100644
+index cc6cb642..7b2c2f56 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -33,6 +33,10 @@ pub const rules = [_]Rule{
+@@ -33,6 +33,8 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
      .{ .name = "TF_DSV41_L2PF_SKIP_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (omit ix_wq_b from site .x L2PF when short-context indexer skip is active; default 1)" },
      .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
 +    .{ .name = "TF_DSV41_BUS_PIECES", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0 (off) or 1 to 64" },
 +    .{ .name = "TF_DSV41_BUS_LEAD_US", .scope = .dsv41, .kind = .u32, .max = 63, .forms = "0 to 63 (default 12)" },
-+    .{ .name = "TF_DSV41_BUS_PREFETCH", .scope = .dsv41, .kind = .word, .words = &.{ "0", "mhc" }, .ignore_case = true, .forms = "0 (off) or mhc" },
-+    .{ .name = "TF_DSV41_L2PF_O_PACE_GBPS", .scope = .dsv41, .kind = .real, .max = 10000, .forms = "a finite GB/s rate from 0 (no pace of its own) to 10000 for the L2 prefetch of backbone site .o" },
      .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .o (0 = TF_DSV41_L2PF_MB)" },
      .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .f (0 = TF_DSV41_L2PF_MB)" },
      .{ .name = "TF_DSV41_L2PF_X_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .x (0 = TF_DSV41_L2PF_MB)" },

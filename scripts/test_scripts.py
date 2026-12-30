@@ -746,15 +746,13 @@ class PreparedState(ScriptTest):
 
 
 class BusKnobs(StartRestart):
-    """BUS_* and L2PF_O_PACE_GBPS forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+    """BUS_PIECES and BUS_LEAD_US forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
 
     def test_unset_set_wrong_and_both_containers(self):
         run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
         for name, on, bad_values in [
             ("BUS_PIECES", "4", ("65", "-1", "on", "4 ")),
             ("BUS_LEAD_US", "18", ("64", "-1", "1.5")),
-            ("BUS_PREFETCH", "mhc", ("1", "entry", "mhc,entry")),
-            ("L2PF_O_PACE_GBPS", "135", ("-1", "10001", "nan", "fast")),
         ]:
             engine = f"TF_DSV41_{name}"
             for extra, want in [
