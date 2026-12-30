@@ -1,4 +1,20 @@
-# Sampled drafts from the best `top_k` alone (`DRAFT_TOPK=1 CHOOSE=par`)
+# Sampled drafts from the best `top_k` alone (`DRAFT_TOPK=1`)
+
+## `DRAFT_TOPK=1` alone, on `main`
+
+Measured on December 30, 2026 UTC. Run `python3 -IB on_main_alone.py` in this folder to recompute the table from `on-main-alone.csv`.
+
+| Writers | Starts, off and on | Off, tokens/s each | On, tokens/s each | Change | ms a round |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 4 and 2 | 60.27 | **61.10** | **+1.4%** | **-0.52** |
+| 2 | 2 and 2 | 44.69 | **45.51** | **+1.8%** | -1.19 |
+| 4 | 2 and 2 | 30.60 | 31.10 | +1.6% | -1.15 |
+
+With one and two writers, both starts with it were faster than every start without it. With four writers that is not certain: one of the two starts without it was as fast (31.14 tokens/s, the other 30.06). With one writer all 10 replies had the same tokens and rounds in every start.
+
+One image: `main` with ten open patches, everything off except this setting. The starts with and without it took turns.
+
+## Before, with `CHOOSE=par`
 
 **`CHOOSE=par` is no longer in the patch:** it showed no gain by itself. The starts below were measured while it was, with both settings on.
 
