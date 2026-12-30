@@ -2,7 +2,22 @@
 
 On December 29, 2026 UTC, `PF_SEARCH_SPLIT=all PF_ROUTER_SPLIT=1` read a cold prompt of 96K tokens **6.9% faster** on two DGX Sparks: 3,093 to 3,306 tokens/s. The replies were the same.
 
-**This was measured on our own build, not on `main`.** The form in this repository has not been started on Sparks yet.
+## On `main`
+
+Measured on December 29 and 30, 2026 UTC. Run `python3 -IB on_main.py` in this folder to recompute the numbers from `starts-on-main.csv`; it prints all 14 settings.
+
+| On `main`, 96K prompt | Without it, tokens/s | With it, tokens/s | Change |
+|---|---:|---:|---:|
+| **`PF_SEARCH_SPLIT=all`** | 2,902.6 | **3,064.1** | **+5.56%** |
+| **`PF_ROUTER_SPLIT=1`** | 2,953.0 | **3,013.7** | **+2.06%** |
+
+12 starts with it and 12 without. The standard error is 0.07 percentage points. All 10 sampled replies had the same tokens and rounds in all 24 starts.
+
+The engine was `main` with my ten open patches (`0174`, `0175`, `0177` to `0180`, `0182` to `0185`) in one image. Each of the 14 settings was on in 12 of the 24 starts and off in 12, and any two were on together in 6, so the others cancel out. This patch was not started alone.
+
+One cold prompt of 95,855 tokens and 10 replies a start, a fixed table of draft costs, otherwise the setup below.
+
+## On our own build
 
 Run `python3 -IB reproduce.py` in this folder to recompute the numbers from `starts.csv`.
 
@@ -33,4 +48,3 @@ The slowest start with `PF_SEARCH_SPLIT=all` was faster than the fastest start w
 ## Limits
 
 - One benchmark text, one prompt length, one pair of Sparks. `PF_SEARCH_SPLIT=stream` was not measured.
-- `main` reads prompts more slowly than the measured build, so the gain there can differ.
