@@ -1,0 +1,2686 @@
+Subject: [PATCH] dsv41: 0720 gap: overlap host work, shared keeps, warms and head graph beside DSpark (TF_DSV41_GAP, off)
+
+TF_DSV41_GAP moves post-verify host work beside the in-flight GPU DSpark pass and counts what that gave.
+Off by default: unset, no clock is read and every launch, message, boot frame and copy goes out as before. Both ranks must
+set the same (5 bits packed into the existing boot frame). Words: `count`, `collect`, `head`, `shared_keep`, `spec_warm`;
+`1` turns on all of them.
+
+- collect: a lone writer's wait for its running draft pass moves into the next round (flushed in Engine.settle before any
+  prompt, join, cancel, detach or save), with whole-window keep (when `matchesIngest` holds) and exact pending-row Engram
+  warm issued beside the pass; shared rounds whose begun pass already ingested every window also issue pending-row warms
+  before waiting.
+- head: both ranks launch a row window's split head graph (TF_DSV41_ROUND_GRAPH=split,gate) right after staging the row
+  table, hiding Engram arm, carry backups, bookkeeping and fingerprint behind layer 0 whenever the head reads none of them
+  and writes no taps.
+- shared_keep: shared rounds (S >= 2) issue `keep` before `draft` when the running pass already ingested every window.
+- spec_warm: alternative speculative pending-row Engram warm issued right after `sp.run` in Lanes.speculate (1 and N
+  writers), reconciled before `settle` with hit/mismatch/ended counters and slot cleanup on prefill/begin/retire.
+
+Expected: 0.07 to 0.12 ms a round on W1 (+0.13 to +0.22 tok/s at 63.1, computed from Dec 20 Spark timers and guesses;
+unmeasured on GPU).
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 04b760e3..761ad3c9 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -430,6 +430,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_FRONT_ONCE` | tool, test | other |
+ | `TF_DSV41_FRONT_STAGE` | tool, test | other |
+ | `TF_DSV41_FRONT_TIMING` | tool, test | logs |
++| `TF_DSV41_GAP` | tool, test | logs |
+ | `TF_DSV41_GEN_STREAMS` | tool, test | other |
+ | `TF_DSV41_GM_AHEAD` | release, tool, test | other |
+ | `TF_DSV41_GM_GU2` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4a6b6bf0..8f8b3abd 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -630,6 +630,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PREPARED_VERIFY` | 0 or 1 |
+ | `TF_DSV41_ROUND_GRAPH` | 0, 1 or split and gate separated by comma or space |
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | a whole count 1..4294967295 (default existing head) |
++| `TF_DSV41_GAP` | 0, 1 (all) or count, collect, head, shared_keep and spec_warm separated by comma or space (default 0), the same on every rank |
+ | `TF_DSV41_SAMP_STATS` | split (statistics over every SM) or row (one CTA a row); unset or blank: split |
+ | `TF_DSV41_PIECES_FLOOR` | 0 or 1 |
+ | `TF_DSV41_SESSION_DISK_MIN` | a whole count 0..18446744073709551615 (default existing minimum) |
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 7fbfb782..453c298c 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -73,6 +73,7 @@ pub const DraftRequest = struct {
+     lanes: ?*const Shape = null, // a tree of drafts to hold, each lane its parent's rank-r head token (depth unused)
+     plan: ?*const @import("proposal_head.zig").Plan = null,
+     ranks: bool = false, // also keep each chained level's best tokens (alternatives(), for grafts)
++    early_flush: bool = false, // held draft flushed by Engine.settle or shared_round.open before its next lone round
+     pub fn heldDepth(r: DraftRequest, b: Backend) u32 {
+         return if (b.proposals()) r.stream.proposal_depth orelse r.depth else r.depth;
+     }
+@@ -146,6 +147,10 @@ pub const Backend = struct {
+         keep: *const fn (ptr: *anyopaque, windows: []const Window, paths: []const []const u32) anyerror!void,
+         /// Absorb kept rows and hold drafts for the next round (one batch for a shared round).
+         draft: *const fn (ptr: *anyopaque, requests: []const DraftRequest) anyerror!void,
++        /// True when a lone stream's pass for `r` runs already: `draft` may then wait for the next round or other work.
++        draft_begun: ?*const fn (ptr: *anyopaque, r: DraftRequest, timed: bool) anyerror!bool = null,
++        /// Optional predicate: whether a shared round's keep may overlap before draft (null: keep after draft).
++        keep_before_draft: ?*const fn (ptr: *anyopaque, windows: []const Window, paths: []const []const u32) bool = null,
+         draft_capacity: ?*const fn (*anyopaque, *Stream) u32 = null, // current per-stream proposal capacity
+         proposal_draft: ?*const fn (*anyopaque, []const DraftRequest) anyerror!void = null,
+         clear_proposals: ?*const fn (*anyopaque, *Stream) void = null,
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 5c8fac3f..7c44987a 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -424,7 +424,10 @@ pub const Engine = struct {
+         var w = win.who(s);
+         const d: u32 = @intCast(try e.rule.headDepth(&w, budget, win.probe(e)));
+         const request: be.DraftRequest = .{ .stream = s, .follow = follow, .rows = path, .start = start, .position = s.cache_len + 1, .depth = d };
+-        if (!e.late.put(e.backend.defer_lone_draft and e.alone, request)) try e.askDrafts(&.{request});
++        if (e.late.put(e.backend.defer_lone_draft and e.alone, request)) return;
++        // its pass runs: the next round waits for it, and the host's work until then runs beside it
++        if (e.alone and e.late.fits(request)) if (e.backend.vtable.draft_begun) |begun| if (try begun(e.backend.ptr, request, e.cfg.timed)) return e.late.hold(request);
++        try e.askDrafts(&.{request});
+     }
+ 
+     pub const testing = if (@import("builtin").is_test) struct {
+@@ -572,6 +575,7 @@ pub const Engine = struct {
+ 
+     /// Every pipelined round in flight concluded, oldest first: before prompt work, cancels and releases.
+     pub fn settle(e: *Engine) !void {
++        if (e.late.begun) try e.late.flushEarly(e, Engine.askDrafts); // a held draft comes first, as if never held
+         return stage_rounds.drain(e, Engine.askDrafts);
+     }
+ 
+diff --git a/zig/src/core/lanes/late_draft.zig b/zig/src/core/lanes/late_draft.zig
+index d2f3043f..f3390cce 100644
+--- a/zig/src/core/lanes/late_draft.zig
++++ b/zig/src/core/lanes/late_draft.zig
+@@ -5,35 +5,60 @@ const Stream = @import("stream.zig").Stream;
+ 
+ pub const State = struct {
+     request: ?be.DraftRequest = null,
++    begun: bool = false, // the request's pass runs already (`hold`): Engine.settle drafts it before any other work
+     follow: [128]u32 = undefined,
+     rows: [128]u32 = undefined,
+ 
+     pub fn put(l: *State, enabled: bool, r: be.DraftRequest) bool {
+         if (!enabled or r.stream.sampling != null or r.stream.grammar != null or r.stream.logprobs != null or
+-            r.early or r.first != null or r.lanes != null or r.plan != null or r.ranks) return false;
++            r.early or r.first != null or r.lanes != null or r.plan != null or r.ranks or !l.fits(r)) return false;
++        std.debug.assert(l.request == null);
++        if (!r.stream.finished) l.own(r);
++        return true;
++    }
++
++    pub fn fits(l: *const State, r: be.DraftRequest) bool {
+         const rows = r.rows orelse return false;
+-        if (rows.len == 0 or rows.len > l.rows.len or rows.len != r.follow.len) return false;
++        return rows.len > 0 and rows.len <= l.rows.len and rows.len == r.follow.len;
++    }
++
++    /// Keeps `r`, which `fits` and whose pass runs (Backend.draft_begun), until the next round or other work.
++    pub fn hold(l: *State, r: be.DraftRequest) void {
+         std.debug.assert(l.request == null);
+-        if (r.stream.finished) return true;
+-        @memcpy(l.rows[0..rows.len], rows);
+-        @memcpy(l.follow[0..rows.len], r.follow);
++        l.own(r);
++        l.begun = true;
++    }
++
++    fn own(l: *State, r: be.DraftRequest) void {
++        @memcpy(l.rows[0..r.rows.?.len], r.rows.?);
++        @memcpy(l.follow[0..r.follow.len], r.follow);
+         l.request = r;
+-        return true;
+     }
+ 
+     pub fn cancel(l: *State, s: *const Stream) void {
+         if (l.request) |r| if (r.stream == s) {
+             l.request = null;
++            l.begun = false;
+         };
+     }
+ 
+     pub fn flush(l: *State, e: anytype, ask: anytype) !void {
++        return l.flushAt(e, ask, false);
++    }
++
++    pub fn flushEarly(l: *State, e: anytype, ask: anytype) !void {
++        return l.flushAt(e, ask, true);
++    }
++
++    fn flushAt(l: *State, e: anytype, ask: anytype, early: bool) !void {
+         var r = l.request orelse return;
+         l.request = null;
++        l.begun = false;
+         // Release/detach cancels ownership; also reject a request no longer in the live list before dereferencing it.
+         if (std.mem.indexOfScalar(*Stream, e.live.items, r.stream) == null or r.stream.finished) return;
+         r.follow = l.follow[0..r.follow.len];
+         r.rows = l.rows[0..r.rows.?.len];
++        r.early_flush = early;
+         try ask(e, &.{r});
+     }
+ };
+diff --git a/zig/src/core/lanes/late_draft_test.zig b/zig/src/core/lanes/late_draft_test.zig
+index 95dbd0e1..e2efd9d7 100644
+--- a/zig/src/core/lanes/late_draft_test.zig
++++ b/zig/src/core/lanes/late_draft_test.zig
+@@ -80,6 +80,74 @@ test "late draft: default and sampled paths keep their immediate scheduling" {
+     }
+ }
+ 
++test "late draft: a draft whose pass runs waits for the next round; other work, a detach or a cancel drafts it first" {
++    const be = @import("backend.zig");
++    const Hook = struct {
++        var yes: bool = true;
++        var asked: usize = 0;
++        fn begun(_: *anyopaque, r: be.DraftRequest, _: bool) anyerror!bool {
++            try std.testing.expect(r.rows != null);
++            asked += 1;
++            return yes;
++        }
++        fn refuse(_: *anyopaque, _: []const be.DraftRequest) anyerror!void {
++            return error.InjectedDraftFailure;
++        }
++    };
++    var cfg = try config();
++    defer cfg.deinit(a);
++    var target: fake.Fake = .{ .gpa = a };
++    defer target.deinit();
++    var backend = target.backend();
++    var vtable = backend.vtable.*;
++    vtable.draft_begun = Hook.begun;
++    backend.vtable = &vtable;
++    var clock: fake.FixedClock = .{};
++    var e = Engine.init(a, &cfg, backend, clock.clock());
++    defer e.deinit();
++    var s = try Stream.init(a, .{ .id = "held", .prompt = &.{ 3, 1, 4 }, .max_new = 400, .sampling = .{ .seed = 9, .temperature = 1, .top_k = 0, .top_p = 1 } });
++    defer s.deinit(a);
++    try e.addStream(&s);
++    var calls = target.drafts_calls;
++    try e.step();
++    try std.testing.expect(e.late.begun and target.drafts_calls == calls);
++    try e.settle();
++    calls += 1;
++    try std.testing.expect(!e.late.begun and e.late.request == null and target.drafts_calls == calls);
++    try e.step();
++    try e.step(); // drafts the first of the two
++    calls += 1;
++    try std.testing.expect(e.late.begun and target.drafts_calls == calls);
++    try std.testing.expect(e.detach(&s));
++    calls += 1;
++    try std.testing.expect(e.late.request == null and !e.late.begun and target.drafts_calls == calls);
++    try e.adopt(&s);
++    Hook.yes = false;
++    defer Hook.yes = true;
++    try e.step();
++    calls += 1;
++    try std.testing.expect(e.late.request == null and target.drafts_calls == calls);
++    Hook.yes = true;
++    try e.step();
++    // a held draft that fails where no error returns fails the next step, as one in its own round would
++    vtable.draft = Hook.refuse;
++    e.settleOrKeep();
++    try std.testing.expect(e.late.request == null and !e.late.begun);
++    try std.testing.expectError(error.InjectedDraftFailure, e.step());
++    vtable.draft = target.backend().vtable.draft;
++    // two live streams whose rounds take turns: neither is alone, so each drafts in its own round
++    cfg.family_streams = false;
++    var other = try Stream.init(a, .{ .id = "other", .prompt = &.{ 2, 7 }, .max_new = 40 });
++    defer other.deinit(a);
++    try e.addStream(&other);
++    const asked = Hook.asked;
++    try e.step();
++    try std.testing.expect(e.late.request == null and Hook.asked == asked);
++    e.discard(&other);
++    e.discard(&s);
++    try std.testing.expect(e.late.request == null);
++}
++
+ test "late draft: retained rows own their bytes and an ask failure clears the request" {
+     const State = @import("late_draft.zig").State;
+     const be = @import("backend.zig");
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 704e0740..0be1872c 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -58,7 +58,7 @@ pub fn open(e: *Engine, entries: []*Stream, comptime independent: bool, comptime
+     const ctx_before = ctx.ofStreams(entries);
+     const measured = independent and e.rule.sharedPriceAt(entries.len, ctx_before, sampled_before) != null;
+     if (!measured) e.clock.start();
+-    try e.late.flush(e, ask);
++    try e.late.flushEarly(e, ask);
+     // An unmeasured plain price retains the original clock boundary.
+     if (measured) e.clock.start();
+     const a = e.arena.allocator();
+@@ -116,6 +116,8 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
+     const ids = try a.alloc(ev.Value, heads.items.len);
+     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
+     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
++    const early_keep = if (e.backend.vtable.keep_before_draft) |kb| kb(e.backend.ptr, windows, paths) else false;
++    if (early_keep) try e.backend.keep(windows, paths);
+     if (heads.items.len > 0 and e.cfg.draft_streams) {
+         // every stream's head in one batch (the backend drafts a depth for all of them at once)
+         const requests = try a.alloc(be.DraftRequest, heads.items.len);
+@@ -132,7 +134,7 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
+             d.* = 0;
+         };
+     };
+-    try e.backend.keep(windows, paths);
++    if (!early_keep) try e.backend.keep(windows, paths);
+     if (timed and e.cfg.timed) {
+         // the drafts budgets priced past each stream's first are no part of the round's overhead
+         var steps: i64 = 0;
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..e5cbe4c4 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -24,6 +24,7 @@ const batch_engram = @import("batch_engram.zig");
+ const batch_graph = @import("batch_graph.zig");
+ const batch_target = @import("batch_target.zig");
+ const batch_prof = @import("batch_prof.zig");
++const gap = @import("draft/gap.zig");
+ 
+ pub const Error = error{ BadWindow, NotAChain, RowsCap, BadPlan, TreeWindow, Sampling, Slots };
+ 
+@@ -79,6 +80,7 @@ pub const Batch = struct {
+         launch_ns: u64 = 0, // the graph's launch or the eager window
+         keep_ns: u64 = 0,
+     } = .{},
++    gaps: ?gap.Launches = null, // TF_DSV41_GAP: the head-first launch and this rank's counters; null: off
+     prof: ?*WinProf = null, // TF_DSV41_WIN_PROF=1: host ns per runRows step, logged at deinit; null: no clock reads
+     /// the session store (model.zig): each slot's kept rows are its committed ids
+     sess: ?*sessions_gpu.Sessions = null,
+@@ -98,6 +100,8 @@ pub const Batch = struct {
+         errdefer if (!assembled) gpa.free(pend);
+         b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
+         assembled = true;
++        const moved = try gap.Settings.fromEnv();
++        if (moved.bits() != 0) b.gaps = .{ .set = moved };
+         if (try WinProf.fromEnv()) b.prof = try gpa.create(WinProf);
+         if (b.prof) |p| p.* = .{};
+         @memset(b.pend, null);
+@@ -155,6 +159,7 @@ pub const Batch = struct {
+             p.log(b.f.comm.rank());
+             b.gpa.destroy(p);
+         }
++        if (b.gaps) |*x| x.log(b.f.comm.rank());
+         if (b.g) |*g| g.deinit();
+         for (b.stash.items) |*x| x.buf.free();
+         b.stash.deinit(b.gpa);
+@@ -214,6 +219,7 @@ pub const Batch = struct {
+         var tp = ph.nowNs();
+         var pt = WinProf.start(b.prof);
+         defer pt.end();
++        if (b.gaps) |*x| x.call(tp);
+         try rowtab.check(mix, b.ss.n, @intCast(f.opts.limit));
+         const n = rowtab.totalRows(mix);
+         if (ids.len != n) return error.BadWindow;
+@@ -241,6 +247,12 @@ pub const Batch = struct {
+         b.lap(&tp, &b.stats.prep_ns);
+         try b.tab.stage(r.stream, mix, ids, R, b.ss.n);
+         pt.mark(.rowtab);
++        if (b.gaps) |*x| if (x.set.head) b.lap(&tp, &b.stats.stage_ns);
++        const early = try b.headFirst(key, prog, n, R);
++        if (early) {
++            pt.mark(.launch_head);
++            b.lap(&tp, &b.stats.launch_ns);
++        }
+         try b.stageEngram(mix, ids, R);
+         b.lap(&tp, &b.stats.stage_ns);
+         defer b.lap(&tp, &b.stats.launch_ns);
+@@ -292,36 +304,24 @@ pub const Batch = struct {
+             const fp = b.fingerprint();
+             pt.mark(.fingerprint);
+             // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
+-            const at = if (b.rg.split) round_graph.splitAt(cs, b.rg.head) else null;
++            const at = prog.split;
+             const parts: [2][2]usize = if (at) |i| .{ .{ 0, i }, .{ i, cs.len } } else .{ .{ 0, cs.len }, .{ cs.len, cs.len } };
+             for (parts, 0..) |sp, pi| {
+-                if (sp[0] == sp[1]) continue;
+-                b.span = sp;
+-                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1) };
+-                const t0 = ph.nowNs();
+-                const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
++                if (sp[0] == sp[1] or (early and pi == 0)) continue; // `early`: the head runs already
++                try batch_graph.launch(b, g, .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1) }, sp, fp);
+                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
+-                switch (out) {
+-                    .captured => {
+-                        const ns = ph.nowNs() - t0;
+-                        b.stats.captures += 1;
+-                        b.stats.capture_ns += ns;
+-                        if ((try graphLog())) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}) in {d:.1} ms", .{ g.cache.stats.captured, pk.rows, pk.ctx, pk.part, @as(f64, @floatFromInt(ns)) / 1e6 });
+-                    },
+-                    .eager => b.stats.eager += 1,
+-                    .replayed => {},
+-                }
+-                if (outcomeLog(out, g)) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}), {d} replayed", .{ g.cache.stats.captured, pk.rows, pk.ctx, pk.part, g.cache.stats.replayed });
+             }
+             if (at != null) b.stats.split += 1;
+-            return f.gatedEnd();
++            try f.gatedEnd();
++            if (b.gaps) |*x| x.done();
++            return;
+         }
+         try r.timedWindow(cs);
+         try f.gatedEnd();
+     }
+ 
+-    const body = batch_graph.body;
+     const program = batch_graph.program;
++    const headFirst = batch_graph.headFirst;
+ 
+     /// Commits slot's pending window: its first row + `accepted` drafts (Forward.keep, by row).
+     pub fn keep(b: *Batch, slot: u32, accepted: u32) !void {
+@@ -523,8 +523,6 @@ pub const Table = batch_graph.Table;
+ 
+ const Stash = struct { layer: u32, buf: cuda.DeviceBuffer };
+ 
+-const graphLog = batch_graph.graphLog;
+-const outcomeLog = batch_graph.outcomeLog;
+ const Graphs = batch_graph.Graphs;
+ pub const warmLookback = batch_engram.warmLookback;
+ pub const WinProf = batch_prof.WinProf;
+diff --git a/zig/src/families/deepseek_v41/batch_gap_rig.zig b/zig/src/families/deepseek_v41/batch_gap_rig.zig
+new file mode 100644
+index 00000000..96f536de
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/batch_gap_rig.zig
+@@ -0,0 +1,416 @@
++//! Row windows of both ranks with no device: production Batches whose driver, exchange and graph calls become text.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const kv = @import("kv");
++const tp = @import("tp");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const ft = @import("forward_types.zig");
++const fwd = @import("forward.zig");
++const graphs = @import("graphs.zig");
++const hooks = @import("forward_hooks.zig");
++const rowtab = @import("rowtab.zig");
++const run = @import("run.zig");
++const slots = @import("slots.zig");
++const Batch = @import("batch.zig").Batch;
++const Config = @import("config.zig").Config;
++
++const abi = cuda.abi;
++const gpa = std.testing.allocator;
++const Params = ?[*]?*anyopaque;
++
++const Span = struct { at: u64, len: u64, name: []const u8 = "" };
++
++/// The rank whose calls run: the driver's callbacks carry no context.
++pub var now: *Rank = undefined;
++
++fn say(comptime fmt: []const u8, args: anytype) void {
++    const r = now;
++    if (r.link.sent != r.sent) r.tape.appendSlice(gpa, "send\n") catch @panic("OOM");
++    r.sent = r.link.sent;
++    r.tape.print(gpa, fmt ++ "\n", args) catch @panic("OOM");
++}
++
++/// A device address by the buffer it lies in.
++const At = struct {
++    a: u64,
++
++    pub fn format(x: At, w: *std.Io.Writer) std.Io.Writer.Error!void {
++        for (now.spans.items, 0..) |s, i| {
++            if (x.a < s.at or x.a >= s.at + s.len) continue;
++            if (s.name.len > 0) try w.writeAll(s.name) else try w.print("buffer {d}", .{i});
++            return if (x.a > s.at) w.print("+{d}", .{x.a - s.at});
++        }
++        return w.writeAll("nowhere");
++    }
++};
++
++fn at(a: u64) At {
++    return .{ .a = a };
++}
++
++/// The driver, no device behind it: every call that orders or feeds GPU work is a line.
++const Api = struct {
++    fn install(d: *cuda.Driver) void {
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemsetD8Async = fill8;
++        d.api.cuMemsetD32Async = fill32;
++        d.api.cuMemcpyHtoDAsync_v2 = up;
++        d.api.cuMemcpyDtoHAsync_v2 = down;
++        d.api.cuMemcpyDtoDAsync_v2 = copy;
++        d.api.cuLaunchKernel = launch;
++        d.api.cuStreamCreate = stream;
++        d.api.cuStreamDestroy_v2 = ended;
++        d.api.cuStreamSynchronize = sync;
++        d.api.cuStreamIsCapturing = capturing;
++        d.api.cuEventCreate = event;
++        d.api.cuEventRecord = mark;
++        d.api.cuEventRecordWithFlags = markInside;
++        d.api.cuEventSynchronize = await_;
++    }
++
++    fn alloc(out: *abi.DevicePtr, n: usize) callconv(.c) abi.Result {
++        out.* = now.next;
++        now.spans.append(gpa, .{ .at = now.next, .len = n }) catch @panic("OOM");
++        now.next += std.mem.alignForward(u64, n, 256);
++        return 0;
++    }
++    fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
++        return 0;
++    }
++    fn fill8(_: abi.DevicePtr, _: u8, _: usize, _: abi.Stream) callconv(.c) abi.Result {
++        return 0;
++    }
++    fn fill32(dst: abi.DevicePtr, v: c_uint, n: usize, _: abi.Stream) callconv(.c) abi.Result {
++        say("fill {f}: {d} words of {d}", .{ at(dst), n, v });
++        return 0;
++    }
++    fn up(dst: abi.DevicePtr, src: ?*const anyopaque, n: usize, _: abi.Stream) callconv(.c) abi.Result {
++        say("up {f}: {d} bytes {x}", .{ at(dst), n, std.hash.Wyhash.hash(0, @as([*]const u8, @ptrCast(src.?))[0..n]) });
++        return 0;
++    }
++    /// Every rank voted yes: the votes are the only words read back.
++    fn down(dst: ?*anyopaque, src: abi.DevicePtr, n: usize, _: abi.Stream) callconv(.c) abi.Result {
++        say("down {f}: {d} bytes", .{ at(src), n });
++        @memset(@as([*]align(1) i32, @ptrCast(dst.?))[0 .. n / 4], 1);
++        return 0;
++    }
++    fn copy(dst: abi.DevicePtr, src: abi.DevicePtr, n: usize, _: abi.Stream) callconv(.c) abi.Result {
++        say("copy {f} to {f}: {d} bytes", .{ at(src), at(dst), n });
++        return 0;
++    }
++    fn launch(f: abi.Function, x: c_uint, y: c_uint, z: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, p: Params, _: Params) callconv(.c) abi.Result {
++        const Carry = struct { src: u64, ld: i64, picks: u64, row: c_int, cols: c_int, out: u64 };
++        const Gather = struct { recv: u64, world: c_int, rows: c_int, cols: c_int, out: u64 };
++        const kind: dk.ops.glue.Kind = @fromBackingInt(@intCast(@intFromPtr(f) - 1));
++        switch (kind) {
++            .carry => {
++                const c = argsOf(Carry, p.?);
++                say("launch carry {d}x{d}x{d}: {f} row {d} of {d} columns to {f}", .{ x, y, z, at(c.src), c.row, c.cols, at(c.out) });
++            },
++            .gather_cols => {
++                const c = argsOf(Gather, p.?);
++                say("launch gather_cols {d}x{d}x{d}: {f}, {d} ranks, {d} rows, {d} columns to {f}", .{ x, y, z, at(c.recv), c.world, c.rows, c.cols, at(c.out) });
++            },
++            else => unreachable,
++        }
++        return 0;
++    }
++    fn argsOf(comptime T: type, p: [*]?*anyopaque) T {
++        var out: T = undefined;
++        inline for (comptime std.meta.fieldNames(T), 0..) |f, i| @field(out, f) = @as(*align(1) const @FieldType(T, f), @ptrCast(p[i].?)).*;
++        return out;
++    }
++    fn stream(out: *abi.Stream, _: c_uint) callconv(.c) abi.Result {
++        out.* = null;
++        return 0;
++    }
++    fn ended(_: abi.Stream) callconv(.c) abi.Result {
++        return 0;
++    }
++    fn sync(_: abi.Stream) callconv(.c) abi.Result {
++        say("wait for the stream", .{});
++        return 0;
++    }
++    fn capturing(_: abi.Stream, out: *abi.CaptureStatus) callconv(.c) abi.Result {
++        out.* = if (now.capturing) .active else .none;
++        return 0;
++    }
++    fn event(out: *abi.Event, _: c_uint) callconv(.c) abi.Result {
++        now.events += 1;
++        out.* = @ptrFromInt(now.events);
++        return 0;
++    }
++    fn mark(e: abi.Event, _: abi.Stream) callconv(.c) abi.Result {
++        say("mark {d}", .{@intFromPtr(e)});
++        return 0;
++    }
++    fn markInside(e: abi.Event, _: abi.Stream, _: c_uint) callconv(.c) abi.Result {
++        return mark(e, null);
++    }
++    fn await_(e: abi.Event) callconv(.c) abi.Result {
++        say("wait for mark {d}", .{@intFromPtr(e)});
++        return 0;
++    }
++};
++
++/// The exchange between the ranks: each gather is a line, none moves a byte.
++const Wire = struct {
++    const vtable: tp.collective.Collective.VTable = .{ .kind = .host, .rank = rankOf, .world = world, .all_reduce = undefined, .all_gather = gather, .exchange = undefined, .send = undefined, .recv = undefined, .barrier = undefined, .check = fine, .abort = undefined };
++
++    fn rankOf(ptr: *anyopaque) u32 {
++        return @as(*const Rank, @ptrCast(@alignCast(ptr))).id;
++    }
++    fn world(_: *anyopaque) u32 {
++        return 2;
++    }
++    fn gather(_: *anyopaque, src: abi.DevicePtr, dst: abi.DevicePtr, n: usize, t: tp.collective.DType, _: abi.Stream) tp.collective.Error!void {
++        say("gather {f} to {f}: {d} {t}", .{ at(src), at(dst), n, t });
++    }
++    fn fine(_: *anyopaque) tp.collective.Error!void {}
++};
++
++/// TF_DSV41_ENGRAM_GATE's part: the arm's wait is the production one (engram_gate_fwd.zig), its worker is a line.
++const Gate = struct {
++    const table: hooks.Gate = .{ .open = open, .source = source, .eligible = eligible, .arm = arm, .check = fine, .copy = copy, .warm = warm, .close = close };
++    const round: hooks.RoundGraph = .{ .current = current, .splitAt = @import("round_graph.zig").splitAt };
++
++    fn current() anyerror!ft.RoundGraph {
++        return .{ .split = true, .gate = true };
++    }
++    fn open(_: *fwd.Forward, _: *const @import("engram_host.zig").Host) anyerror!void {}
++    fn source(_: *anyopaque) @import("engram_host.zig").Source {
++        return undefined;
++    }
++    fn eligible(_: *anyopaque, _: usize) bool {
++        return true;
++    }
++    fn arm(_: *anyopaque, items: []const ft.Item, fill: u32) anyerror!void {
++        if (now.gate_fails) return error.EngramReadFailed;
++        try @import("engram_gate_fwd.zig").syncGatedEnd(&now.f);
++        for (items) |x| say("arm {any} after {any}, {d} rows", .{ x.ids, x.tail, fill });
++    }
++    fn fine(_: *anyopaque) anyerror!void {}
++    fn copy(_: *fwd.Forward, _: *run.Runner, L: u32, dst: u64, n: usize) anyerror!void {
++        say("launch the gate of layer {d}: {d} rows to {f}", .{ L, n, at(dst) });
++    }
++    fn warm(_: *anyopaque, _: []const ft.Item) void {}
++    fn close(_: *anyopaque) void {}
++};
++
++/// The graph cache's engine: a capture issues its body as lines, a launch is one line.
++const Graphs = struct {
++    fn engine() graphs.gc.Engine {
++        return .{ .ctx = now, .capture = capture, .launch = launch, .free = free };
++    }
++    fn capture(_: *anyopaque, s: cuda.Stream, body: graphs.gc.Body) anyerror!*anyopaque {
++        now.captures += 1;
++        const id = now.captures;
++        say("capture {d}", .{id});
++        now.capturing = true;
++        defer now.capturing = false;
++        try body.run(body.ctx, s);
++        return @ptrFromInt(id);
++    }
++    fn launch(_: *anyopaque, exec: *anyopaque, _: cuda.Stream) anyerror!void {
++        say("graph {d}", .{@intFromPtr(exec)});
++    }
++    fn free(_: *anyopaque, _: *anyopaque) void {}
++    fn vote(_: *anyopaque, ok: bool) anyerror!bool {
++        say("vote", .{});
++        return ok;
++    }
++};
++
++/// Three layers' steps that need no kernel image: layer 1 reads Engram's rows, layer 2 writes its carry, then the taps.
++fn threeLayers(a: std.mem.Allocator, R: u32) ![]const calls.Call {
++    const shape = try a.dupe(i64, &.{R});
++    const cs = try a.alloc(calls.Call, 5);
++    const steps = [_]struct { calls.Begin, []const u8, []const u8 }{
++        .{ .window, "glue.positions", "w.lo" },
++        .{ .none, "glue.positions", "s.L0.swa.s" },
++        .{ .layer, "glue.engram_rows", "w.L1.engram" },
++        .{ .layer, "glue.positions", "s.L2.carry" },
++        .{ .none, "glue.positions", "w.taps" },
++    };
++    for (cs, steps) |*c, s| {
++        const t: calls.Named = .{ .arg = .{ .t = .{ .role = .{ .buf = s[2] }, .dt = .i32, .shape = shape, .stride = &.{1} } } };
++        const args = try a.dupe(calls.Named, if (s[0] == .layer and s[2][1] == '.' and s[2][3] == '1') &.{ t, .{ .arg = .{ .i = 1 } } } else &.{ .{ .arg = .none }, .{ .arg = .none }, t });
++        c.* = .{ .triton = false, .glue = true, .begin = s[0], .name = s[1], .args = args };
++    }
++    return cs;
++}
++
++/// One rank: the production Batch over two slots, whose driver, exchange, gate and graph calls go to `tape`.
++pub const Rank = struct {
++    id: u32,
++    link: tp.planlink.PlanLink,
++    sent: u64 = 0, // plans sent when the tape's last line was written
++    tape: std.ArrayList(u8) = .empty,
++    spans: std.ArrayList(Span) = .empty,
++    next: u64 = 1 << 20,
++    events: usize = 0,
++    captures: usize = 0,
++    capturing: bool = false,
++    gate_fails: bool = false,
++    d: cuda.Driver = undefined,
++    kernels: dk.Kernels = undefined,
++    triton: cuda.aot.Set = undefined,
++    cfg: Config = .{ .layers = 3 },
++    widths: block.Widths = .{},
++    runner: run.Runner = undefined,
++    f: fwd.Forward = undefined,
++    pool: kv.sessions.Pool = undefined,
++    two: [2]*kv.sessions.Slot = undefined,
++    k: @import("cuda_kv.zig").Kv = undefined,
++    host: @import("engram_host.zig").Host = .{ .layer_ids = &.{1}, .max_ngram = 3, .heads = 2, .token_map = &.{}, .pad_id = 0 },
++    ss: *slots.SlotSet = undefined,
++    b: *Batch = undefined,
++
++    const families = [_]kv.sessions.Family{.{ .name = "comp", .ratio = 1, .row_bytes = 4 }};
++
++    fn open(r: *Rank, word: u64, head: u32) !void {
++        now = r;
++        r.d = @import("load_mock.zig").init();
++        Api.install(&r.d);
++        r.triton.variants = &.{};
++        r.kernels.pfd_fp8_scratch = null;
++        r.kernels.plain_blas = null;
++        for (&r.kernels.ops.glue, 1..) |*g, i| g.* = .{ .d = &r.d, .handle = @ptrFromInt(i) };
++        r.runner = .{ .gpa = gpa, .d = &r.d, .stream = .{ .d = &r.d, .handle = null }, .kernels = &r.kernels, .triton = &r.triton, .weights = undefined };
++        r.f = fwd.Forward.init(gpa, &r.cfg, &r.widths, .{ .taps = true }, &r.runner, .{ .ptr = r, .vtable = &Wire.vtable });
++        try @import("forward_prefill.zig").attach(&r.f);
++        r.f.link = &r.link;
++        r.f.engram = &r.host;
++        r.f.engram_opened = true;
++        r.f.gate = r;
++        r.pool = try kv.sessions.Pool.init(gpa, .{ .families = &families }, 8192, 1, 0);
++        for (&r.two) |*s| s.* = try r.pool.newSlot(4096);
++        r.k.slots = &r.two;
++        r.k.slot = r.two[0];
++        r.k.dev = try kv.DevicePool.init(gpa, &r.d, undefined, &r.pool, r.runner.stream, 2, r.two[0].max_pages, null);
++        r.k.dev.skip_clean_sync = true;
++        r.f.kv = &r.k;
++        r.ss = try slots.SlotSet.init(gpa, &r.f, 2);
++        for ([_][]const u8{ "w.lo", "s.L0.swa.s", "w.L1.engram", "s.L2.carry", "w.L2.comp", "w.taps" }) |role| {
++            const buf = try cuda.DeviceBuffer.alloc(&r.d, 1 << 16);
++            r.spans.items[r.spans.items.len - 1].name = role;
++            try r.runner.external(role, buf.ptr);
++        }
++        try r.ss.roles.put(gpa, "s.L2.carry", .{ .base = r.runner.addressOf("s.L2.carry").?, .bytes = 8 * @as(u64, r.cfg.head_dim) });
++        r.runner.taps_mark = .{ .ev = try cuda.Event.init(&r.d, false) };
++        r.b = try Batch.init(gpa, &r.f, r.ss, 16);
++        r.b.rg = .{ .split = true, .gate = true, .head = head };
++        r.b.g = .{ .engine = .{ .d = &r.d }, .agreement = try graphs.Agreement.init(&r.d, r.f.comm, r.runner.stream), .cache = graphs.Cache.init(gpa, Graphs.engine(), .{}) };
++        r.b.g.?.cache.agree = .{ .ctx = r, .all = Graphs.vote };
++        if (word != 0) r.b.gaps = .{ .set = .of(word) };
++        for ([_]u32{ 2, 3, 4 }) |R| {
++            var arena = std.heap.ArenaAllocator.init(gpa);
++            const cs = try threeLayers(arena.allocator(), R);
++            try r.b.programs.put(gpa, .{ .rows = R, .ctx = 1 }, arena, .of(cs, r.b.rg));
++        }
++        for ([_]u64{ 1000, 600 }, r.ss.states) |pos, *st| st.* = .{ .pos = pos, .tail = .{ 7, 8 } ++ @as([st.tail.len - 2]u32, @splat(0)), .tail_len = 2 };
++        r.name(r.b.tab.dev, "table");
++        r.name(r.b.stages.items[0].dev, "engram");
++        r.name(r.f.gathered.?, "gathered");
++        r.tape.clearRetainingCapacity();
++    }
++
++    fn name(r: *Rank, b: cuda.DeviceBuffer, text: []const u8) void {
++        for (r.spans.items) |*s| if (s.at == b.ptr) {
++            s.name = text;
++        };
++    }
++
++    fn close(r: *Rank) void {
++        now = r;
++        r.b.deinit();
++        r.ss.deinit();
++        r.f.deinitAfterDrain();
++        r.k.dev.deinit();
++        r.pool.deinit();
++        r.runner.taps_mark.?.ev.deinit();
++        r.runner.deinit();
++        r.spans.deinit(gpa);
++        r.tape.deinit(gpa);
++    }
++
++    /// What a window leaves behind on the host, as lines.
++    pub fn state(r: *Rank) void {
++        now = r;
++        for (r.ss.states, r.ss.transactions, r.b.pend, 0..) |s, x, p, i| say("slot {d} at {d} after {any}, {any} pending, {any} backed up at {d}, rows {any}", .{ i, s.pos, s.tail[0..s.tail_len], if (s.pending) |y| y.n else 0, x.state.pending, x.state.position, if (p) |y| y.n else 0 });
++        say("current {d} calls, forward at {d}, {any} pending", .{ r.b.current.len, r.f.slot.pos, r.f.slot.pending != null });
++    }
++};
++
++/// Both ranks: rank 0's Batch sends its plans over a socket, rank 1's follows them.
++pub const Pair = struct {
++    r: [2]Rank,
++    before: hooks.Hooks,
++
++    /// `word`: TF_DSV41_GAP's bits; `head`: TF_DSV41_ROUND_GRAPH_HEAD.
++    pub fn open(p: *Pair, word: u64, head: u32) !void {
++        var fds: [2]std.c.fd_t = undefined;
++        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
++        p.before = hooks.set;
++        hooks.set.gate = &Gate.table;
++        hooks.set.round_graph = &Gate.round;
++        hooks.set.prefill = &@import("forward_prefill.zig").hooks_table;
++        for (&p.r, 0..) |*r, i| {
++            var ends: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
++            ends[1 - i] = fds[i];
++            r.* = .{ .id = @intCast(i), .link = .init(@intCast(i), 2, ends) };
++            try r.open(word, head);
++        }
++    }
++
++    pub fn close(p: *Pair) void {
++        for (&p.r, 0..) |*r, i| {
++            _ = std.c.close(r.link.fds[1 - i]);
++            r.close();
++        }
++        hooks.set = p.before;
++    }
++
++    pub fn follow(p: *Pair) !void {
++        now = &p.r[1];
++        var buf: [256]i64 = undefined;
++        while (now.link.received < p.r[0].link.sent) try now.b.follow(try now.link.recv(&buf));
++    }
++
++    pub fn window(p: *Pair, mix: []const rowtab.Seg, ids: []const u32) !void {
++        now = &p.r[0];
++        try now.b.window(mix, ids, false);
++        try p.follow();
++    }
++
++    pub fn keep(p: *Pair, slot: u32, accepted: u32) !void {
++        now = &p.r[0];
++        try now.b.keep(slot, accepted);
++        try p.follow();
++    }
++
++    /// Lone rounds kept whole and in part, a second writer, a cancel, a saved turn (Batch.saveTurn's steps), one more.
++    pub fn rounds(p: *Pair) !void {
++        try p.window(&.{.{ .slot = 0, .start = 1000, .rows = 3 }}, &.{ 11, 12, 13 });
++        try p.keep(0, 2);
++        try p.window(&.{.{ .slot = 0, .start = 1003, .rows = 3 }}, &.{ 14, 15, 16 });
++        try p.keep(0, 0);
++        try p.window(&.{ .{ .slot = 0, .start = 1004, .rows = 2 }, .{ .slot = 1, .start = 600, .rows = 2 } }, &.{ 17, 18, 21, 22 });
++        try p.window(&.{.{ .slot = 0, .start = 1006, .rows = 2 }}, &.{ 19, 20 });
++        now = &p.r[0];
++        try now.b.drop(0);
++        try p.follow();
++        try p.window(&.{.{ .slot = 1, .start = 602, .rows = 3 }}, &.{ 23, 24, 25 });
++        now = &p.r[0];
++        try now.b.settle();
++        try now.ss.activate(1);
++        try p.follow();
++        try p.window(&.{.{ .slot = 0, .start = 1006, .rows = 2 }}, &.{ 26, 27 });
++        for (&p.r) |*r| r.state();
++    }
++
++    pub const windows = 6;
++};
+diff --git a/zig/src/families/deepseek_v41/batch_gap_test.zig b/zig/src/families/deepseek_v41/batch_gap_test.zig
+new file mode 100644
+index 00000000..6c3b48b9
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/batch_gap_test.zig
+@@ -0,0 +1,232 @@
++//! TF_DSV41_GAP=head: what the served head graph reads, and a row window's driver calls on both ranks, off and on.
++const std = @import("std");
++const block = @import("block.zig");
++const check = @import("calls_check.zig");
++const gap = @import("draft/gap.zig");
++const graphs = @import("graphs.zig");
++const rowmode = @import("rowmode.zig");
++const rowtab = @import("rowtab.zig");
++const batch_graph = @import("batch_graph.zig");
++const rig = @import("batch_gap_rig.zig");
++const Pair = rig.Pair;
++const Config = @import("config.zig").Config;
++
++const gpa = std.testing.allocator;
++const testing = std.testing;
++
++/// The served settings of the emitter (the production environment's), over a slot of `limit` positions.
++fn served(limit: i64, rank: u32) block.Options {
++    const pages = @divExact(limit, block.Pool.page);
++    return .{
++        .limit = limit,
++        .rope_rows = limit + 2048,
++        .rank = rank,
++        .r1 = true,
++        .expert_topp = 0.85,
++        .branches = true,
++        .mhc_defer = true,
++        .mhc_proj_defer = 14,
++        .mhc_proj_min_rows = 6,
++        .kv_norm_store = true,
++        .router_group_rot = true,
++        .x3ld_epi = true,
++        .index_bound = true,
++        .index_budget = 64 << 20,
++        .stream_rb = 2,
++        .engram_wkv_shard = true,
++        .l2pf_f2 = true,
++        .l2pf_budget_o = 16 << 20,
++        .l2pf_budget_f = 11 << 20,
++        .l2pf_budget_x = 16 << 20,
++        .l2pf_budget_head = 16 << 20,
++        .ds_l2pf_mask = 15,
++        .taps = true,
++        .rows = true,
++        .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages },
++    };
++}
++
++test "TF_DSV41_GAP=head: the served head graph reads no Engram row and no carry at any row count and context" {
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const limit: i64 = 1 << 20;
++    const s: graphs.Settings = .{};
++    for ([_]u32{ 0, 1 }) |rank| for ([_]u32{ 1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 64 }) |R| for ([_]u64{ 100, 600, 5000, 96_000, limit - 1 }) |last| {
++        const o = served(limit, rank);
++        const ctx = graphs.bucketOf(last, s.bucket, s.grow);
++        const one = try block.emit(a, &cfg, &w, o, &backbone, R, graphs.emitStart(R, ctx, s, @intCast(limit)), true);
++        const cs = try rowmode.transform(a, one, R, .{ .slots = 6, .rmax = 64, .pts = o.pool.?.pts });
++        const prog: batch_graph.Program = .of(cs, .{ .split = true, .gate = true });
++        const cut = prog.split orelse return error.NoSplit;
++        try testing.expect(prog.free);
++        // the tail reads both, so the check can tell them apart
++        try testing.expect(!batch_graph.freeOfStaged(cs[cut..]));
++    };
++}
++
++/// Both ranks' tapes of `rounds` under `word`.
++fn played(word: u64) ![2][]u8 {
++    var p: Pair = undefined;
++    try p.open(word, 1);
++    defer p.close();
++    try p.rounds();
++    if (p.r[0].b.gaps) |g| for (&p.r) |*r| {
++        try testing.expectEqual(@as(u64, if (g.set.head) Pair.windows else 0), r.b.gaps.?.early);
++        try testing.expectEqual(@as(u64, Pair.windows), r.b.gaps.?.first.n + r.b.gaps.?.first.over);
++        try testing.expectEqual(@as(u64, Pair.windows), r.b.gaps.?.rest.n + r.b.gaps.?.rest.over);
++    };
++    const one = try gpa.dupe(u8, p.r[0].tape.items);
++    errdefer gpa.free(one);
++    return .{ one, try gpa.dupe(u8, p.r[1].tape.items) };
++}
++
++/// `tape` without the lines rank 1 has no part in: rank 0's sends.
++fn followed(tape: []const u8) ![]u8 {
++    return std.mem.replaceOwned(u8, gpa, tape, "send\n", "");
++}
++
++/// `tape` with each window's head graph before its Engram arm and carry copies: `head`'s only change.
++fn moved(tape: []const u8) ![]u8 {
++    var lines: std.ArrayList([]const u8) = .empty;
++    defer lines.deinit(gpa);
++    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, tape, "\n"), '\n');
++    while (it.next()) |x| try lines.append(gpa, x);
++    const L = lines.items;
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(gpa);
++    var i: usize = 0;
++    while (i < L.len) {
++        var staged = i;
++        if (i + 1 < L.len and starts(L[i], "wait") and starts(L[i + 1], "arm")) {
++            staged += 1;
++            while (starts(L[staged], "arm") or starts(L[staged], "copy")) staged += 1;
++            var graph = staged;
++            while (!starts(L[graph], "graph")) graph += 1;
++            for (L[staged .. graph + 1]) |x| try out.print(gpa, "{s}\n", .{x});
++            for (L[i..staged]) |x| try out.print(gpa, "{s}\n", .{x});
++            i = graph + 1;
++        } else {
++            try out.print(gpa, "{s}\n", .{L[i]});
++            i += 1;
++        }
++    }
++    return out.toOwnedSlice(gpa);
++}
++
++fn starts(line: []const u8, with: []const u8) bool {
++    return std.mem.startsWith(u8, line, with);
++}
++
++/// The tape the tree before TF_DSV41_GAP gives for `rounds` on rank 0.
++const golden = @embedFile("fixtures/gap-rows.txt");
++
++test "TF_DSV41_GAP unset or non-head words: both ranks make the driver calls of the tree before it, in its order" {
++    for ([_]u64{ 0, 1, 2, 8, 16, 26 }) |word| {
++        const got = try played(word);
++        defer for (got) |x| gpa.free(x);
++        const one = try followed(golden);
++        defer gpa.free(one);
++        try testing.expectEqualStrings(golden, got[0]);
++        try testing.expectEqualStrings(one, got[1]);
++    }
++}
++
++test "TF_DSV41_GAP=head: the same calls on both ranks, each head graph before the Engram arm and the carry copies" {
++    for ([_]u64{ 4, 7, 14, 31 }) |word| {
++        const got = try played(word);
++        defer for (got) |x| gpa.free(x);
++        const want = try moved(golden);
++        defer gpa.free(want);
++        const one = try followed(want);
++        defer gpa.free(one);
++        try testing.expect(!std.mem.eql(u8, golden, want));
++        try testing.expectEqualStrings(want, got[0]);
++        try testing.expectEqualStrings(one, got[1]);
++    }
++}
++
++/// A window whose Engram round is refused on both ranks, then the same window again: rank 0's tape of each.
++fn refused(word: u64) ![2][]u8 {
++    var p: Pair = undefined;
++    try p.open(word, 1);
++    defer p.close();
++    const mix = [_]rowtab.Seg{.{ .slot = 0, .start = 1003, .rows = 3 }};
++    try p.window(&.{.{ .slot = 0, .start = 1000, .rows = 3 }}, &.{ 11, 12, 13 });
++    try p.keep(0, 2);
++    for (&p.r) |*r| {
++        r.tape.clearRetainingCapacity();
++        r.gate_fails = true;
++    }
++    try testing.expectError(error.EngramReadFailed, p.window(&mix, &.{ 14, 15, 16 }));
++    try testing.expectError(error.EngramReadFailed, p.follow());
++    for (&p.r) |*r| r.state();
++    const first = try gpa.dupe(u8, p.r[0].tape.items);
++    errdefer gpa.free(first);
++    for (&p.r) |*r| {
++        r.tape.clearRetainingCapacity();
++        r.gate_fails = false;
++    }
++    try p.window(&mix, &.{ 14, 15, 16 });
++    for (&p.r) |*r| r.state();
++    return .{ first, try gpa.dupe(u8, p.r[0].tape.items) };
++}
++
++test "TF_DSV41_GAP=head: a refused Engram round leaves the slots as today, and the same window goes out next" {
++    const off = try refused(0);
++    defer for (off) |x| gpa.free(x);
++    const on = try refused(4);
++    defer for (on) |x| gpa.free(x);
++    // its head graph ran: it wrote rows past the kept ones, which the next window writes again before any read
++    try testing.expect(std.mem.indexOf(u8, off[0], "graph") == null);
++    const rest = try std.mem.replaceOwned(u8, gpa, on[0], "graph 1\n", "");
++    defer gpa.free(rest);
++    try testing.expectEqualStrings(off[0], rest);
++    const want = try moved(off[1]);
++    defer gpa.free(want);
++    try testing.expectEqualStrings(want, on[1]);
++}
++
++test "TF_DSV41_GAP=head: eager windows, no gate and a head that reads Engram's rows keep today's order, counted" {
++    for ([_]gap.Late{ .eager, .whole, .reads }) |why| {
++        var tapes: [2][]u8 = undefined;
++        for ([_]u64{ 0, 4 }, &tapes) |word, *tape| {
++            var p: Pair = undefined;
++            try p.open(word, if (why == .reads) 2 else 1);
++            defer p.close();
++            for (&p.r) |*r| {
++                rig.now = r;
++                if (why == .whole) r.b.rg.gate = false;
++                if (why != .eager) continue;
++                r.b.g.?.deinit();
++                r.b.g = null;
++            }
++            try p.rounds();
++            if (word != 0) for (&p.r) |*r| try testing.expectEqual(@as(u64, Pair.windows), r.b.gaps.?.late.get(why));
++            tape.* = try gpa.dupe(u8, p.r[0].tape.items);
++        }
++        defer for (tapes) |x| gpa.free(x);
++        try testing.expectEqualStrings(tapes[0], tapes[1]);
++    }
++}
++
++test "TF_DSV41_GAP=head: a synthetic head that writes w.taps stays in today's order so taps_mark is never skipped" {
++    const calls = @import("block_calls.zig");
++    const shape = [_]i64{3};
++    const t: calls.Named = .{ .arg = .{ .t = .{ .role = .{ .buf = "w.taps" }, .dt = .i32, .shape = &shape, .stride = &.{1} } } };
++    const u: calls.Named = .{ .arg = .{ .t = .{ .role = .{ .buf = "w.lo" }, .dt = .i32, .shape = &shape, .stride = &.{1} } } };
++    const cs = [_]calls.Call{
++        .{ .triton = false, .glue = true, .begin = .window, .name = "glue.positions", .args = &.{ .{ .arg = .none }, .{ .arg = .none }, t } },
++        .{ .triton = false, .glue = true, .begin = .layer, .name = "glue.positions", .args = &.{ .{ .arg = .none }, .{ .arg = .none }, u } },
++    };
++    const prog: batch_graph.Program = .of(&cs, .{ .split = true, .gate = true, .head = 1 });
++    try testing.expectEqual(@as(?usize, 1), prog.split);
++    try testing.expectEqual(@as(?usize, 0), prog.taps_at);
++    try testing.expect(!prog.free);
++}
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index cb83eb5d..1b242d1c 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -11,6 +11,7 @@ const fwd = @import("forward.zig");
+ const graphs = @import("graphs.zig");
+ const rowtab = @import("rowtab.zig");
+ const rowmode = @import("rowmode.zig");
++const round_graph = @import("round_graph.zig");
+ const batch = @import("batch.zig");
+ const Batch = batch.Batch;
+ const rowOptions = batch.rowOptions;
+@@ -21,7 +22,20 @@ pub fn body(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     try b.f.runner.window(b.current[b.span[0]..b.span[1]]);
+ }
+ 
+-pub const Program = struct { calls: []const calls.Call, taps_at: ?usize };
++/// `split`: where TF_DSV41_ROUND_GRAPH=split cuts the calls; `free`: the head before it reads nothing `staged` writes.
++pub const Program = struct {
++    calls: []const calls.Call,
++    taps_at: ?usize,
++    split: ?usize = null,
++    free: bool = false,
++
++    pub fn of(cs: []const calls.Call, rg: round_graph.Settings) Program {
++        const split = if (rg.split) round_graph.splitAt(cs, rg.head) else null;
++        const taps_at = run.lastTaps(cs);
++        const free = if (split) |at| (taps_at == null or taps_at.? >= at) and freeOfStaged(cs[0..at]) else false;
++        return .{ .calls = cs, .taps_at = taps_at, .split = split, .free = free };
++    }
++};
+ 
+ /// The key's program: block.emit at R rows ending at the context bucket's end, in row mode.
+ pub fn program(b: *Batch, key: graphs.Key, s: graphs.Settings) !Program {
+@@ -38,11 +52,69 @@ pub fn program(b: *Batch, key: graphs.Key, s: graphs.Settings) !Program {
+     const start = graphs.emitStart(key.rows, key.ctx, s, @intCast(f.opts.limit));
+     const one = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), key.rows, start, true);
+     const cs = try rowmode.transform(a, one, key.rows, .{ .slots = b.ss.n, .rmax = b.cap, .pts = f.kv.?.slot.max_pages });
+-    const prog: Program = .{ .calls = cs, .taps_at = run.lastTaps(cs) };
++    const prog: Program = .of(cs, b.rg);
+     try b.programs.put(b.gpa, key, arena, prog);
+     return prog;
+ }
+ 
++/// Whether `cs` reads none of what a window's host work stages for it: Engram rows, the carries a backup copies.
++pub fn freeOfStaged(cs: []const calls.Call) bool {
++    for (cs) |c| {
++        if (std.mem.eql(u8, c.name, "glue.engram_rows")) return false;
++        for (c.args) |x| if (x.arg == .t and x.arg.t.role == .buf and rowmode.isCarry(x.arg.t.role.buf)) return false;
++    }
++    return true;
++}
++
++/// TF_DSV41_GAP=head: the window's head graph launched before its Engram rows, backups and bookkeeping; false: not.
++pub fn headFirst(b: *Batch, key: graphs.Key, prog: Program, n: u32, R: u32) !bool {
++    const k = if (b.gaps) |*k| k else return false;
++    if (!k.set.head) return false;
++    const g = if (b.g) |*g| g else {
++        k.stay(.eager);
++        return false;
++    };
++    // without `gate` the Engram gate's arm would wait for the head's work itself
++    const at = if (b.rg.gate) prog.split orelse 0 else 0;
++    if (at == 0 or !prog.free) {
++        k.stay(if (at == 0) .whole else .reads);
++        return false;
++    }
++    const f = b.f;
++    b.n = n;
++    b.R = R;
++    b.current = prog.calls;
++    f.slot = .{ .pending = .{ .start = 0, .n = R } };
++    defer {
++        b.current = &.{};
++        f.slot = .{};
++    }
++    f.runner.glue = .{ .ctx = b, .run = glueFn };
++    f.runner.rows = R;
++    try launch(b, g, .{ .rows = key.rows, .ctx = key.ctx, .part = 1 }, .{ 0, at }, fingerprint(b));
++    k.early += 1;
++    return true;
++}
++
++/// One graph of the window, over the calls `span`: replayed, captured or run eagerly; its captures counted and logged.
++pub fn launch(b: *Batch, g: *Graphs, key: graphs.Key, span: [2]usize, fp: u64) !void {
++    b.span = span;
++    const t0 = ph.nowNs();
++    const out = try g.cache.run(key, b.f.runner.stream, fp, .{ .ctx = b, .run = body });
++    if (b.gaps) |*k| k.launched();
++    switch (out) {
++        .captured => {
++            const ns = ph.nowNs() - t0;
++            b.stats.captures += 1;
++            b.stats.capture_ns += ns;
++            if ((try graphLog())) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}) in {d:.1} ms", .{ g.cache.stats.captured, key.rows, key.ctx, key.part, @as(f64, @floatFromInt(ns)) / 1e6 });
++        },
++        .eager => b.stats.eager += 1,
++        .replayed => {},
++    }
++    if (outcomeLog(out, g)) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}), {d} replayed", .{ g.cache.stats.captured, key.rows, key.ctx, key.part, g.cache.stats.replayed });
++}
++
+ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!void {
+     const b: *Batch = @ptrCast(@alignCast(ctx));
+     const f = b.f;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..390f8621 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,8 +227,8 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        protocol.agree(&m.session.plan, protocol.bootWire(vision.images, vision.bias, (try @import("draft/gap.zig").Settings.fromEnv()).bits())) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_GAP must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+diff --git a/zig/src/families/deepseek_v41/draft/draft.zig b/zig/src/families/deepseek_v41/draft/draft.zig
+index e09d10af..4bdd4764 100644
+--- a/zig/src/families/deepseek_v41/draft/draft.zig
++++ b/zig/src/families/deepseek_v41/draft/draft.zig
+@@ -21,6 +21,7 @@ pub const calib_env = @import("calib_env.zig");
+ pub const calib_measure = @import("calib_measure.zig");
+ pub const branches_oracle = @import("branches_oracle.zig");
+ pub const spec = @import("spec.zig");
++pub const gap = @import("gap.zig");
+ 
+ test {
+     _ = @import("ownership_test.zig");
+@@ -53,6 +54,8 @@ test {
+     _ = @import("golden_test.zig");
+     _ = spec;
+     _ = @import("spec_test.zig");
++    _ = gap;
++    _ = @import("gap_test.zig");
+     _ = lookup;
+     _ = hybrid_spark;
+     _ = @import("lookup_test.zig");
+diff --git a/zig/src/families/deepseek_v41/draft/drive.zig b/zig/src/families/deepseek_v41/draft/drive.zig
+index 063bdf55..fc5b1e9a 100644
+--- a/zig/src/families/deepseek_v41/draft/drive.zig
++++ b/zig/src/families/deepseek_v41/draft/drive.zig
+@@ -73,7 +73,7 @@ pub const Oracle = struct {
+ pub fn generate(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, shape: dspark.Shape, prompt: []const u32, max_new: u32, drafts: bool) !Result {
+     var c = try costs_mod.defaults(gpa, 64);
+     defer c.deinit(gpa);
+-    const x = try ln.Lanes.init(gpa, target, pass, c, .{ .shape = shape, .slots = 1, .spec = try @import("spec.zig").Settings.fromEnv() });
++    const x = try ln.Lanes.init(gpa, target, pass, c, .{ .shape = shape, .slots = 1, .spec = try @import("spec.zig").Settings.fromEnv(), .gap = try @import("gap.zig").Settings.fromEnv() });
+     defer x.deinit();
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/draft/gap.zig b/zig/src/families/deepseek_v41/draft/gap.zig
+new file mode 100644
+index 00000000..e3962351
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/gap.zig
+@@ -0,0 +1,362 @@
++//! TF_DSV41_GAP: host work between two verify windows moved beside the GPU's, and the counters of what that gave.
++const std = @import("std");
++const iface = @import("iface.zig");
++const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
++
++const us = std.time.ns_per_us;
++
++/// Unset: today's order and no clock read. Any word also counts; both ranks set the same (session_protocol.zig).
++pub const Settings = struct {
++    count: bool = false, // today's order, counted: the arm to compare with
++    collect: bool = false, // a lone stream's wait for its running draft pass moves into its next round
++    head: bool = false, // a row window's head graph goes out before the host work only its tail reads
++    shared_keep: bool = false, // shared rounds run `keep` before `draft` when the running pass already ingested every window
++    spec_warm: bool = false, // speculative pending-row Engram warm right after `sp.run` (before `conclude`), 1 and N writers
++
++    pub fn fromEnv() !Settings {
++        return of(try @import("sys").environment.read(u64, "TF_DSV41_GAP", 0));
++    }
++
++    /// The rule's word bits (platform/environment_deepseek.zig).
++    pub fn of(word: u64) Settings {
++        return .{
++            .count = word & 1 != 0,
++            .collect = word & 2 != 0,
++            .head = word & 4 != 0,
++            .shared_keep = word & 8 != 0,
++            .spec_warm = word & 16 != 0,
++        };
++    }
++
++    pub fn bits(s: Settings) u5 {
++        return @as(u5, @intFromBool(s.count)) |
++            @as(u5, @intFromBool(s.collect)) << 1 |
++            @as(u5, @intFromBool(s.head)) << 2 |
++            @as(u5, @intFromBool(s.shared_keep)) << 3 |
++            @as(u5, @intFromBool(s.spec_warm)) << 4;
++    }
++};
++
++pub fn nowNs() u64 {
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &ts);
++    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
++}
++
++/// Durations in 512 bins of `step` ns; one past the last bin (other work came between) is only counted, as `over`.
++pub fn Span(comptime step: u64) type {
++    return struct {
++        const Self = @This();
++        n: u64 = 0,
++        over: u64 = 0,
++        ns: u64 = 0,
++        max_ns: u64 = 0,
++        bins: [512]u32 = @splat(0),
++
++        pub fn add(s: *Self, ns: u64) void {
++            if (ns / step >= s.bins.len) {
++                s.over += 1;
++                return;
++            }
++            s.n += 1;
++            s.ns += ns;
++            if (ns > s.max_ns) s.max_ns = ns;
++            s.bins[@intCast(ns / step)] += 1;
++        }
++
++        pub fn meanUs(s: *const Self) f64 {
++            return @as(f64, @floatFromInt(s.ns)) / @as(f64, @floatFromInt(@max(1, s.n))) / us;
++        }
++
++        pub fn maxUs(s: *const Self) f64 {
++            return @as(f64, @floatFromInt(s.max_ns)) / us;
++        }
++
++        /// The middle of the bin holding the `per` hundredth's duration, in us (0: none counted).
++        pub fn quantileUs(s: *const Self, per: u64) f64 {
++            var left = (s.n * per + 99) / 100;
++            for (s.bins, 0..) |c, i| {
++                if (c >= left and s.n > 0) return (@as(f64, @floatFromInt(i)) + 0.5) * @as(f64, step) / us;
++                left -|= c;
++            }
++            return 0;
++        }
++
++        fn print(s: *const Self, w: *std.Io.Writer, name: []const u8) !void {
++            try w.print("; {s} p50 {d:.1} p95 {d:.1} mean {d:.1} max {d:.1} us (n {d}, {d} past the scale)", .{ name, s.quantileUs(50), s.quantileUs(95), s.meanUs(), s.maxUs(), s.n, s.over });
++        }
++    };
++}
++
++/// Why a round waits for its running pass where it does today.
++pub const Why = enum {
++    shared,
++    timed,
++    ended,
++    undrafted,
++    structured,
++    no_pass,
++    other_pass,
++
++    fn words(y: Why) []const u8 {
++        return switch (y) {
++            .shared => "several writers share the round",
++            .timed => "rounds are priced by the wall clock (TF_DSV41_DRAFT_TIMED)",
++            .ended => "the reply ended",
++            .undrafted => "the next round asks for no drafts",
++            .structured => "a grammar or logprobs read the round",
++            .no_pass => "no pass runs yet",
++            .other_pass => "the running pass is for another path or token",
++        };
++    }
++};
++
++/// Recorded pending-row warm issued under `spec_warm` right after `sp.run`.
++pub const WarmMark = struct { start: u64, anchor: u32 };
++pub const WarmResult = enum { none, hit, mismatch };
++
++/// Rank 0's counters over the lane rounds; the times are lone rounds' only.
++pub const Rounds = struct {
++    set: Settings,
++    commits: u32 = 0, // since the last depth choice: exactly one in a lone round
++    committed: u64 = 0, // the newest commit
++    waited: u64 = 0, // blocked on the running pass since then
++    ready: u64 = 0, // the pass's results came in (0: a window took them)
++    asked: bool = false, // the engine asked whether this round's collect may move
++    warmed_slots: [16]?WarmMark = @splat(null), // `spec_warm` pending-row marks per slot
++    choice: Span(20 * us) = .{}, // the commit to the next depth choice, as TF_DSV41_ACCEPT_LOG times them
++    wait: Span(20 * us) = .{}, // of it, blocked on the running pass
++    turn: Span(us) = .{}, // the pass's results in to the next window's call: the GPU idles
++    moved: u64 = 0, // collects the next round took
++    early_flushed: u64 = 0, // moved collects flushed early by settle/join/cancel/detach
++    kept: u64 = 0, // whole windows kept beside the pass instead of before the next window
++    warmed: u64 = 0, // non-moved rounds whose pending-row Engram warm went out before `settle`
++    shared_kept: u64 = 0, // shared rounds whose `keep` ran before `draft` beside the pass
++    shared_keep_fallback: u64 = 0, // shared rounds that fell back to keep-after-draft
++    spec_warm_issued: u64 = 0, // speculative pending-row warms issued right after `sp.run`
++    spec_warm_used: u64 = 0, // of them, matched at draft and avoided a duplicate warm
++    spec_warm_missed: u64 = 0, // of them, mismatched or unused (stream ended/cancelled/overwritten)
++    spec_warm_mismatch: u64 = 0,
++    spec_warm_ended: u64 = 0,
++    stayed: std.EnumArray(Why, u64) = .initFill(0),
++    // what a pass started on a guess could know: every draft landed, a drafted token was left, it was the next token
++    lone: u64 = 0,
++    landed: u64 = 0,
++    left: u64 = 0,
++    named: u64 = 0,
++
++    pub fn commit(g: *Rounds) void {
++        g.commits += 1;
++        g.committed = nowNs();
++        g.waited = 0;
++    }
++
++    pub fn chosen(g: *Rounds, alone: bool) void {
++        defer g.commits = 0;
++        if (!alone or g.commits != 1) return;
++        g.choice.add(nowNs() - g.committed);
++        g.wait.add(g.waited);
++    }
++
++    /// The running pass's results are in; the host blocked on them from `from`.
++    pub fn collected(g: *Rounds, from: u64) void {
++        g.ready = nowNs();
++        g.waited += g.ready - from;
++    }
++
++    pub fn window(g: *Rounds, alone: bool) void {
++        defer g.ready = 0;
++        if (alone and g.ready != 0) g.turn.add(nowNs() - g.ready);
++    }
++
++    pub fn stay(g: *Rounds, y: Why) void {
++        const c = g.stayed.getPtr(y);
++        c.* += 1;
++        if (c.* == 1 and !quiet) std.log.scoped(.dsv41).info("TF_DSV41_GAP=collect: a round waits for its pass as before: {s}", .{y.words()});
++    }
++
++    pub fn noteSharedFallback(g: *Rounds) void {
++        g.shared_keep_fallback += 1;
++        if (g.shared_keep_fallback == 1 and !quiet) std.log.scoped(.dsv41).info("TF_DSV41_GAP=shared_keep: a shared round keeps after draft as before (no matching in-flight pass)", .{});
++    }
++
++    /// Issue speculative pending-row Engram warms right after `sp.run` (`spec_warm` only; read-only).
++    pub fn warmSpeculated(g: *Rounds, target: iface.Target, asks: []const iface.Ask) void {
++        if (!g.set.spec_warm or target.vtable.warm == null or asks.len == 0) return;
++        var ws: [16]iface.Warm = undefined;
++        var ids: [16]u32 = undefined;
++        var n: usize = 0;
++        for (asks) |ask| {
++            if (n == ws.len or ask.slot >= g.warmed_slots.len) continue;
++            ids[n] = ask.anchor;
++            ws[n] = .{ .slot = ask.slot, .start = ask.start, .ids = ids[n..][0..1] };
++            if (g.warmed_slots[ask.slot] != null) {
++                g.spec_warm_missed += 1;
++                g.spec_warm_mismatch += 1;
++            }
++            g.warmed_slots[ask.slot] = .{ .start = ask.start, .anchor = ask.anchor };
++            g.spec_warm_issued += 1;
++            n += 1;
++        }
++        if (n > 0) target.warm(ws[0..n]);
++    }
++
++    pub fn consumeWarmed(g: *Rounds, slot: u32, start: u64, anchor: u32) WarmResult {
++        if (slot >= g.warmed_slots.len) return .none;
++        const m = g.warmed_slots[slot] orelse return .none;
++        g.warmed_slots[slot] = null;
++        if (m.start == start and m.anchor == anchor) {
++            g.spec_warm_used += 1;
++            return .hit;
++        }
++        g.spec_warm_missed += 1;
++        g.spec_warm_mismatch += 1;
++        return .mismatch;
++    }
++
++    /// Drop any unconsumed speculative warm mark on stream end, cancel, release or slot reuse.
++    pub fn forget(g: *Rounds, slot: u32) void {
++        if (slot >= g.warmed_slots.len) return;
++        if (g.warmed_slots[slot] != null) {
++            g.warmed_slots[slot] = null;
++            g.spec_warm_missed += 1;
++            g.spec_warm_ended += 1;
++        }
++    }
++
++    /// A lone DSpark round's verdict: `held` drafts, the first `shown` verified, `accepted` of them kept, then `next`.
++    pub fn guess(g: *Rounds, held: []const u32, shown: usize, accepted: usize, next: u32) void {
++        g.lone += 1;
++        if (accepted != shown) return;
++        g.landed += 1;
++        if (held.len <= shown) return;
++        g.left += 1;
++        g.named += @intFromBool(held[shown] == next);
++    }
++
++    pub fn describe(g: *const Rounds, w: *std.Io.Writer) !void {
++        try w.print("{d} lone rounds, {d} kept every draft, {d} of them with a drafted token left, {d} named the next token; {d} collects moved ({d} flushed early), {d} whole windows kept beside the pass, {d} shared warms early, {d} shared keeps early ({d} fallback)", .{ g.lone, g.landed, g.left, g.named, g.moved, g.early_flushed, g.kept, g.warmed, g.shared_kept, g.shared_keep_fallback });
++        if (g.spec_warm_issued > 0) try w.print(", spec_warm {d} issued/{d} used/{d} missed ({d} mismatch, {d} ended)", .{ g.spec_warm_issued, g.spec_warm_used, g.spec_warm_missed, g.spec_warm_mismatch, g.spec_warm_ended });
++        for (std.enums.values(Why)) |y| if (g.stayed.get(y) > 0) try w.print(", {d} stayed ({t})", .{ g.stayed.get(y), y });
++        try g.choice.print(w, "commit to choice");
++        try g.wait.print(w, "of it blocked on the pass");
++        try g.turn.print(w, "pass in to window call");
++    }
++
++    /// The counters' line on stderr, beside `Lanes.reportSpec`'s.
++    pub fn report(g: *const Rounds) void {
++        var buf: [1536]u8 = undefined;
++        var w: std.Io.Writer = .fixed(&buf);
++        g.describe(&w) catch {};
++        std.debug.print("dsv41 gap: {s}\n", .{w.buffered()});
++    }
++};
++
++/// Why a row window's launches keep today's order under `head`.
++pub const Late = enum { eager, whole, reads };
++
++/// Every rank's counters over its row windows.
++pub const Launches = struct {
++    set: Settings,
++    from: u64 = 0, // the running window's call
++    out: u64 = 0, // its first graph launched (0: none yet)
++    first: Span(us) = .{}, // the window's call to its first graph launched: the GPU idles
++    rest: Span(us) = .{}, // the host work after it, beside the GPU
++    early: u64 = 0, // windows whose head graph went out first
++    late: std.EnumArray(Late, u64) = .initFill(0),
++
++    pub fn call(g: *Launches, from: u64) void {
++        g.from = from;
++        g.out = 0;
++    }
++
++    /// A graph of the window went out; the first one ends the GPU's wait for the host.
++    pub fn launched(g: *Launches) void {
++        if (g.out != 0) return;
++        g.out = nowNs();
++        g.first.add(g.out - g.from);
++    }
++
++    pub fn done(g: *Launches) void {
++        if (g.out != 0) g.rest.add(nowNs() - g.out);
++    }
++
++    pub fn stay(g: *Launches, y: Late) void {
++        const c = g.late.getPtr(y);
++        c.* += 1;
++        if (c.* == 1 and !quiet) std.log.scoped(.dsv41).info("TF_DSV41_GAP=head: a window launches in the order before: {s}", .{switch (y) {
++            .eager => "row graphs are off",
++            .whole => "TF_DSV41_ROUND_GRAPH is not split and gate, or found no split",
++            .reads => "the head's layers read Engram rows or a carry",
++        }});
++    }
++
++    pub fn describe(g: *const Launches, w: *std.Io.Writer) !void {
++        try w.print("{d} windows launched their head first", .{g.early});
++        for (std.enums.values(Late)) |y| if (g.late.get(y) > 0) try w.print(", {d} did not ({t})", .{ g.late.get(y), y });
++        try g.first.print(w, "window call to first launch");
++        try g.rest.print(w, "host work behind it");
++    }
++
++    pub fn log(g: *const Launches, rank: u32) void {
++        var buf: [512]u8 = undefined;
++        var w: std.Io.Writer = .fixed(&buf);
++        g.describe(&w) catch {};
++        std.log.scoped(.dsv41).info("gap (rank {d}): {s}", .{ rank, w.buffered() });
++    }
++};
++
++test "TF_DSV41_GAP's words, unset is off" {
++    const e = @import("sys").environment;
++    try std.testing.expectEqual(Settings{}, Settings.of(try e.value(u64, "TF_DSV41_GAP", null, 0)));
++    try std.testing.expectEqual(Settings{}, Settings.of(try e.value(u64, "TF_DSV41_GAP", "0", 0)));
++    try std.testing.expectEqual(Settings{ .count = true, .collect = true, .head = true, .shared_keep = true, .spec_warm = true }, Settings.of(try e.value(u64, "TF_DSV41_GAP", "1", 0)));
++    try std.testing.expectEqual(Settings{ .collect = true, .head = true, .shared_keep = true }, Settings.of(try e.value(u64, "TF_DSV41_GAP", " head,collect, shared_keep ", 0)));
++    try std.testing.expectEqual(Settings{ .spec_warm = true }, Settings.of(try e.value(u64, "TF_DSV41_GAP", "spec_warm", 0)));
++    for ([_][]const u8{ "2", "on", "collect;head", "early" }) |bad| try std.testing.expectError(error.InvalidEnvironment, e.value(u64, "TF_DSV41_GAP", bad, 0));
++    for (0..32) |w| try std.testing.expectEqual(@as(u5, @intCast(w)), Settings.of(w).bits());
++}
++
++test "a span keeps its count, mean and quantiles, and other work between two marks apart" {
++    var s: Span(us) = .{};
++    try std.testing.expectEqual(@as(f64, 0), s.quantileUs(50));
++    for (1..101) |i| s.add(i * us);
++    s.add(700 * us);
++    try std.testing.expectEqual(@as(u64, 100), s.n);
++    try std.testing.expectEqual(@as(u64, 1), s.over);
++    try std.testing.expectApproxEqAbs(@as(f64, 50.5), s.meanUs(), 1e-9);
++    try std.testing.expectEqual(@as(f64, 100.0), s.maxUs());
++    try std.testing.expectEqual(@as(f64, 50.5), s.quantileUs(50));
++    try std.testing.expectEqual(@as(f64, 95.5), s.quantileUs(95));
++}
++
++test "the round counters: a lone round's times, a shared round's none, what a guess could have named" {
++    var g: Rounds = .{ .set = .{ .count = true } };
++    g.commit();
++    g.collected(nowNs());
++    g.chosen(true);
++    g.window(true);
++    g.commit();
++    g.commit();
++    g.chosen(true); // two commits: a shared or a copy round came between
++    g.window(true); // no pass came in since the last window
++    try std.testing.expectEqual(@as(u64, 1), g.choice.n + g.choice.over);
++    try std.testing.expectEqual(@as(u64, 1), g.wait.n + g.wait.over);
++    try std.testing.expectEqual(@as(u64, 1), g.turn.n + g.turn.over);
++    const held = [_]u32{ 7, 8, 9 };
++    g.guess(&held, 2, 2, 9);
++    g.guess(&held, 2, 2, 5);
++    g.guess(&held, 3, 3, 9);
++    g.guess(&held, 2, 1, 8);
++    try std.testing.expectEqualSlices(u64, &.{ 4, 3, 2, 1 }, &.{ g.lone, g.landed, g.left, g.named });
++    g.stay(.ended);
++    var buf: [1024]u8 = undefined;
++    var w: std.Io.Writer = .fixed(&buf);
++    try g.describe(&w);
++    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "1 stayed (ended)") != null);
++    var l: Launches = .{ .set = .{ .head = true } };
++    l.stay(.reads);
++    w = .fixed(&buf);
++    try l.describe(&w);
++    try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "0 windows launched their head first, 1 did not (reads)"));
++}
+diff --git a/zig/src/families/deepseek_v41/draft/gap_test.zig b/zig/src/families/deepseek_v41/draft/gap_test.zig
+new file mode 100644
+index 00000000..5bdd6536
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/gap_test.zig
+@@ -0,0 +1,446 @@
++//! TF_DSV41_GAP=collect on the CPU twin: every window, pass, ingest, warm and kept state equals the run without it.
++const std = @import("std");
++const lanes = @import("lanes");
++const twin = @import("twin.zig");
++const ln = @import("lanes.zig");
++const iface = @import("iface.zig");
++const gap = @import("gap.zig");
++const dspark = @import("dspark.zig");
++
++const gpa = std.testing.allocator;
++
++/// The twin's target and pass with every call written to `calls` but the keeps and collects, whose place may move.
++const Spy = struct {
++    tw: *twin.Twin,
++    t: iface.Target,
++    p: iface.Pass,
++    calls: std.Io.Writer.Allocating,
++    keeps: u64 = 0,
++    round: u64 = 0, // the engine's steps so far
++    begun: u64 = 0, // the round the running pass began in
++    running: bool = false,
++    just_begun: bool = false, // true right after `begin` until any other target/pass event
++    across: u64 = 0, // passes collected in a later step than they began in
++    warm_beside: u64 = 0, // warm calls issued while a pass was running
++    warm_right_after_begin: u64 = 0, // warm calls issued immediately after `begin` (`spec_warm`)
++    keep_beside: u64 = 0, // keep calls issued while a pass was running
++    kept_before_taps: bool = false, // true if `taps` was read on a slot already kept (would lose `Batch.pend`)
++    slot_pend: [16]bool = @splat(false),
++
++    fn self(ptr: *anyopaque) *Spy {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn say(s: *Spy, comptime fmt: []const u8, args: anytype) !void {
++        try s.calls.writer.print(fmt ++ "\n", args);
++    }
++
++    fn target(s: *Spy) iface.Target {
++        return .{ .ptr = s, .vtable = &.{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .history = history, .first_mask = firstMask, .warm = warm } };
++    }
++
++    fn pass(s: *Spy) iface.Pass {
++        const device: *const iface.Pass.VTable = &.{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov, .begin = begin, .collect = collect };
++        const host: *const iface.Pass.VTable = &.{ .ingest = ingest, .propose = propose, .reset = reset, .markov = markov };
++        return .{ .ptr = s, .vtable = if (s.p.vtable.begin != null) device else host };
++    }
++
++    fn prefill(ptr: *anyopaque, slot: u32, ids: []const u32, smp: ?lanes.Sampling, draw: u64) anyerror!u32 {
++        const s = self(ptr);
++        s.just_begun = false;
++        s.slot_pend[slot] = true; // prefill leaves prompt taps readable before first ingest
++        try s.say("prefill {d} {any} at {d}", .{ slot, ids, draw });
++        return s.t.prefill(slot, ids, smp, draw);
++    }
++    fn window(ptr: *anyopaque, segments: []const iface.Segment, choices: [][]u32) anyerror!void {
++        const s = self(ptr);
++        s.just_begun = false;
++        for (segments) |g| {
++            s.slot_pend[g.slot] = true;
++            try s.say("window {d} at {d}: {any} keyed {any}", .{ g.slot, g.start, g.tokens, g.draws });
++        }
++        try s.t.window(segments, choices);
++    }
++    fn keep(ptr: *anyopaque, slot: u32, path: []const u32) anyerror!void {
++        const s = self(ptr);
++        s.just_begun = false;
++        if (s.running) s.keep_beside += 1;
++        s.slot_pend[slot] = false;
++        s.keeps += 1;
++        try s.t.keep(slot, path);
++    }
++    fn taps(ptr: *anyopaque, slot: u32) iface.Taps {
++        const s = self(ptr);
++        if (!s.slot_pend[slot]) s.kept_before_taps = true;
++        return s.t.taps(slot);
++    }
++    /// What a session save at this release would hold: the slot's committed rows.
++    fn release(ptr: *anyopaque, slot: u32) void {
++        const s = self(ptr);
++        const x = &s.tw.slots[slot];
++        std.debug.assert(!s.running); // a pass still reads the slot's rings
++        s.say("release {d}: {d} rows {x}", .{ slot, x.k.items.len / s.tw.dims.dim, bytesHash(&.{ x.k.items, x.v.items, x.hist.items }) }) catch @panic("spy");
++        s.t.release(slot);
++    }
++    fn history(ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?iface.Taps {
++        return self(ptr).t.history(slot, start, rows);
++    }
++    fn firstMask(ptr: *anyopaque, slot: u32, bits: []const u32) void {
++        self(ptr).t.firstMask(slot, bits) catch unreachable;
++    }
++    fn warm(ptr: *anyopaque, asks: []const iface.Warm) void {
++        const s = self(ptr);
++        if (s.running and asks.len > 0) s.warm_beside += 1;
++        if (s.just_begun and asks.len > 0) s.warm_right_after_begin += 1;
++        s.just_begun = false;
++        for (asks) |a| s.say("warm {d} at {d}: {any}", .{ a.slot, a.start, a.ids }) catch @panic("spy");
++    }
++
++    fn ingest(ptr: *anyopaque, slot: u32, start: u64, tp: iface.Taps, rows: []const u32) anyerror!void {
++        const s = self(ptr);
++        try s.say("ingest {d} at {d}: {any}", .{ slot, start, rows });
++        try s.p.ingest(slot, start, tp, rows);
++    }
++    fn asked(s: *Spy, asks: []const iface.Ask) !void {
++        for (asks) |a| try s.say("pass {d} at {d} after {d}: {any}", .{ a.slot, a.start, a.anchor, a.params });
++    }
++    fn propose(ptr: *anyopaque, asks: []const iface.Ask, out: []iface.Proposal) anyerror!void {
++        const s = self(ptr);
++        try s.asked(asks);
++        try s.p.propose(asks, out);
++    }
++    fn reset(ptr: *anyopaque, slot: u32) void {
++        self(ptr).p.reset(slot);
++    }
++    fn markov(ptr: *anyopaque) ?dspark.Markov {
++        return self(ptr).p.markov();
++    }
++    fn begin(ptr: *anyopaque, asks: []const iface.Ask) anyerror!void {
++        const s = self(ptr);
++        try s.asked(asks);
++        s.begun = s.round;
++        s.running = true;
++        s.just_begun = true;
++        try s.p.vtable.begin.?(s.p.ptr, asks);
++    }
++    fn collect(ptr: *anyopaque, out: []iface.Proposal) anyerror!void {
++        const s = self(ptr);
++        s.across += @intFromBool(s.round != s.begun);
++        s.running = false;
++        s.just_begun = false;
++        try s.p.vtable.collect.?(s.p.ptr, out);
++    }
++};
++
++fn bytesHash(parts: []const []const f32) u64 {
++    var h = std.hash.Wyhash.init(0);
++    for (parts) |p| h.update(std.mem.sliceAsBytes(p));
++    return h.final();
++}
++
++/// `close`: what ends the thinking at `budget`, its first token in the place of the target's.
++const Case = struct { prompt: []const u32, sampling: ?lanes.Sampling = null, max_new: u32 = 40, budget: u32 = 0, close: []const u32 = &.{ 1, 2 } };
++
++/// What happens between rounds, drawn from `seed`: nothing (0), or joins, cancels, settles and handovers too.
++const Script = struct { cases: []const Case, seed: u64 = 0, slots: u32 = 1, timed: bool = false, device: bool = true, spec_on: bool = true };
++
++const Played = struct {
++    calls: []const u8,
++    out: [][]u32,
++    rings: u64,
++    kept: [16]u64,
++    drafted: u64,
++    accepted: u64,
++    spec: @import("spec.zig").Stats,
++    keeps: u64,
++    across: u64,
++    warm_beside: u64,
++    warm_right_after_begin: u64,
++    keep_beside: u64,
++    kept_before_taps: bool,
++    gap: ?gap.Rounds,
++
++    fn deinit(p: Played) void {
++        gpa.free(p.calls);
++        for (p.out) |o| gpa.free(o);
++        gpa.free(p.out);
++    }
++};
++
++fn play(sc: Script, set: gap.Settings) !Played {
++    const tw = try twin.Twin.init(gpa, .{}, sc.slots);
++    defer tw.deinit();
++    const d = try twin.Drafter.init(gpa, tw, sc.slots);
++    defer d.deinit();
++    d.check_ring = true;
++    var spy: Spy = .{ .tw = tw, .t = tw.target(), .p = if (sc.device) d.passAsync() else d.pass(), .calls = .init(gpa) };
++    defer spy.calls.deinit();
++    var c = try @import("lanes_test.zig").servedCosts(gpa);
++    defer c.deinit(gpa);
++    const x = try ln.Lanes.init(gpa, spy.target(), spy.pass(), c, .{ .shape = d.shape, .slots = sc.slots, .spec = .{ .on = sc.spec_on, .nucleus = sc.spec_on }, .gap = set });
++    defer x.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
++    defer cfg.deinit(gpa);
++    cfg.timed = sc.timed; // served: depths come from the cost tables
++    var clock: lanes.fake.FixedClock = .{};
++    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
++    defer e.deinit();
++    x.attach(&e);
++    const streams = try gpa.alloc(lanes.Stream, sc.cases.len);
++    defer gpa.free(streams);
++    for (sc.cases, streams) |cs, *s| s.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = cs.prompt, .max_new = cs.max_new, .sampling = cs.sampling, .drafts = true, .think_budget = cs.budget, .think_close = if (cs.budget > 0) cs.close else &.{}, .think_end = if (cs.budget > 0) 2 else -1 });
++    defer for (streams) |*s| s.deinit(gpa);
++    var prng = std.Random.DefaultPrng.init(sc.seed);
++    const r = prng.random();
++    var next: usize = 0;
++    while (next < streams.len or e.activeCount() > 0) {
++        const act = if (sc.seed == 0) 0 else r.uintLessThan(u32, 20);
++        const live = e.live.items.len;
++        if (next < streams.len and live < sc.slots and (live == 0 or act == 1 or act == 2)) {
++            try e.addStream(&streams[next]); // a second writer joins
++            next += 1;
++        } else if (act == 3 and live > 0) {
++            e.discard(e.live.items[r.uintLessThan(usize, live)]); // its client left
++        } else if (act == 4) {
++            try e.settle(); // the host's warm or readout work between two rounds
++        } else if (act == 5 and live > 0) {
++            const s = e.live.items[r.uintLessThan(usize, live)];
++            if (e.detach(s)) try e.adopt(s);
++        }
++        try e.step();
++        spy.round += 1;
++    }
++    const out = try gpa.alloc([]u32, streams.len);
++    for (out, streams) |*o, *s| o.* = try gpa.dupe(u32, s.emitted());
++    var rings = std.hash.Wyhash.init(0);
++    for (d.rings, d.tags) |ring, tags| {
++        rings.update(std.mem.sliceAsBytes(tags));
++        for (tags, 0..) |tag, i| if (tag >= 0) rings.update(std.mem.sliceAsBytes(ring[i * tw.dims.dim ..][0..tw.dims.dim]));
++    }
++    var kept: [16]u64 = @splat(0);
++    for (x.policy.depth.stats.kept, kept[0..x.policy.depth.stats.kept.len]) |k, *o| o.* = k;
++    return .{ .calls = try gpa.dupe(u8, spy.calls.written()), .out = out, .rings = rings.final(), .kept = kept, .drafted = e.drafted, .accepted = e.accepted, .spec = if (x.spec) |sp| sp.stats else .{}, .keeps = spy.keeps, .across = spy.across, .warm_beside = spy.warm_beside, .warm_right_after_begin = spy.warm_right_after_begin, .keep_beside = spy.keep_beside, .kept_before_taps = spy.kept_before_taps, .gap = x.gap };
++}
++
++/// The script without the switch, counted only, and with `collect`: the last one's counters.
++fn same(sc: Script) !gap.Rounds {
++    const off = try play(sc, .{});
++    defer off.deinit();
++    try std.testing.expectEqual(@as(u64, 0), off.across + off.warm_beside);
++    try std.testing.expect(off.gap == null);
++    var last: gap.Rounds = undefined;
++    for ([_]gap.Settings{ .{ .count = true }, .{ .collect = true } }) |set| {
++        const on = try play(sc, set);
++        defer on.deinit();
++        // windows, keyed positions, passes, ingests, warms, saves
++        try std.testing.expectEqualStrings(off.calls, on.calls);
++        for (off.out, on.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
++        try std.testing.expectEqual(off.rings, on.rings);
++        try std.testing.expectEqual(off.kept, on.kept);
++        try std.testing.expectEqual(off.drafted, on.drafted);
++        try std.testing.expectEqual(off.accepted, on.accepted);
++        try std.testing.expectEqualDeep(off.spec, on.spec);
++        last = on.gap.?;
++        try std.testing.expectEqual(off.keeps + last.kept, on.keeps);
++        if (!set.collect) try std.testing.expectEqual(@as(u64, 0), on.across + on.warm_beside + last.moved + last.kept + last.warmed);
++        if (set.collect) try std.testing.expectEqual(last.moved + last.warmed, on.warm_beside);
++        if (set.collect and sc.seed == 0 and sc.slots == 1) try std.testing.expectEqual(last.moved, on.across);
++        try std.testing.expect(on.across <= last.moved);
++    }
++    return last;
++}
++
++const p1 = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4 };
++const p2 = [_]u32{ 2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5 };
++const p3 = [_]u32{ 10, 20, 30, 40, 10, 20, 30, 40, 10, 20, 30 };
++const w1: lanes.Sampling = .{ .seed = 5, .temperature = 1.0, .top_k = 20, .top_p = 1.0 };
++const hot: lanes.Sampling = .{ .seed = 11, .temperature = 0.8, .top_k = 0, .top_p = 0.9 };
++
++test "collect, one writer: the next round takes the pass, whole windows are kept beside it, nothing else changes" {
++    for ([_]?lanes.Sampling{ null, w1, hot }) |s| {
++        const g = try same(.{ .cases = &.{ .{ .prompt = &p1, .sampling = s, .max_new = 90 }, .{ .prompt = &p2, .sampling = s, .max_new = 50 } } });
++        try std.testing.expect(g.moved > 10 and g.kept > 0 and g.kept < g.moved);
++        try std.testing.expect(g.lone >= g.landed and g.landed >= g.left and g.left >= g.named);
++        try std.testing.expect(g.choice.n + g.choice.over > 10 and g.wait.n + g.wait.over == g.choice.n + g.choice.over);
++        try std.testing.expect(g.stayed.get(.ended) + g.stayed.get(.no_pass) > 0); // each reply's last round
++    }
++}
++
++test "collect: a cut commit, a timed engine, a pass that runs at once and shared rounds keep today's order" {
++    // a close of two forces the next round; a close of one leaves a pass begun on the token it replaced
++    const forced = try same(.{ .cases = &.{.{ .prompt = &p1, .sampling = w1, .max_new = 60, .budget = 14 }} });
++    try std.testing.expect(forced.moved > 0 and forced.stayed.get(.undrafted) > 0 and forced.stayed.get(.other_pass) == 0);
++    const cut = try same(.{ .cases = &.{.{ .prompt = &p1, .sampling = w1, .max_new = 60, .budget = 14, .close = &.{2} }} });
++    try std.testing.expect(cut.moved > 0 and cut.stayed.get(.other_pass) == 1);
++    const timed = try same(.{ .cases = &.{.{ .prompt = &p1, .sampling = w1 }}, .timed = true });
++    try std.testing.expect(timed.moved == 0 and timed.stayed.get(.timed) > 0);
++    const host = try same(.{ .cases = &.{.{ .prompt = &p1, .sampling = w1 }}, .device = false });
++    try std.testing.expect(host.moved == 0 and host.stayed.get(.no_pass) > 0);
++    var shared: u64 = 0;
++    var shared_warm: u64 = 0;
++    for (1..20) |seed| {
++        const g = try same(.{ .cases = &.{ .{ .prompt = &p1, .sampling = w1 }, .{ .prompt = &p2 }, .{ .prompt = &p3, .sampling = hot } }, .seed = seed, .slots = 3 });
++        shared += g.stayed.get(.shared);
++        shared_warm += g.warmed;
++    }
++    try std.testing.expect(shared > 0 and shared_warm > 0);
++}
++
++test "collect: joins, cancels, handovers and host work between any two rounds leave the same calls, rings and saves" {
++    var moved: u64 = 0;
++    var kept: u64 = 0;
++    var warmed: u64 = 0;
++    const cases = [_]Case{ .{ .prompt = &p1, .sampling = w1 }, .{ .prompt = &p2, .sampling = hot, .max_new = 25 }, .{ .prompt = &p3, .max_new = 30 }, .{ .prompt = &p2, .sampling = w1, .max_new = 35, .budget = 12 }, .{ .prompt = &p1, .max_new = 3 } };
++    for (1..151) |seed| {
++        const g = try same(.{ .cases = &cases, .seed = seed, .slots = 1 + @as(u32, @intCast(seed % 3)) });
++        moved += g.moved;
++        kept += g.kept;
++        warmed += g.warmed;
++    }
++    try std.testing.expect(moved > 1000 and kept > 100 and warmed > 100);
++}
++
++/// Bit-exact tokens, drafts, depths, drafter rings and spec stats under any `TF_DSV41_GAP` word or combination.
++fn bitExact(sc: Script, set: gap.Settings) !Played {
++    const off = try play(sc, .{});
++    defer off.deinit();
++    const on = try play(sc, set);
++    errdefer on.deinit();
++    for (off.out, on.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
++    try std.testing.expectEqual(off.rings, on.rings);
++    try std.testing.expectEqual(off.kept, on.kept);
++    try std.testing.expectEqual(off.drafted, on.drafted);
++    try std.testing.expectEqual(off.accepted, on.accepted);
++    try std.testing.expectEqualDeep(off.spec, on.spec);
++    if (!set.spec_warm) try std.testing.expectEqualStrings(off.calls, on.calls);
++    const g = on.gap.?;
++    try std.testing.expectEqual(g.spec_warm_issued, g.spec_warm_used + g.spec_warm_missed);
++    return on;
++}
++
++test "shared_keep and spec_warm: each word alone and combined stay bit-exact across 1 and N writers" {
++    const multi = [_]Case{
++        .{ .prompt = &p1, .sampling = w1, .max_new = 55 },
++        .{ .prompt = &p2, .sampling = null, .max_new = 45 },
++        .{ .prompt = &p3, .sampling = hot, .max_new = 50 },
++    };
++    const sc: Script = .{ .cases = &multi, .seed = 7, .slots = 3 };
++    // shared_keep alone: overlaps shared keep beside DSpark without touching lone collect or adding warms
++    {
++        const on = try bitExact(sc, .{ .shared_keep = true });
++        defer on.deinit();
++        const g = on.gap.?;
++        try std.testing.expect(g.shared_kept > 0 and on.keep_beside > 0 and g.moved == 0 and g.spec_warm_issued == 0);
++    }
++    // spec_warm alone: warms right after `begin`, accounts for hits and misses cleanly
++    {
++        const on = try bitExact(sc, .{ .spec_warm = true });
++        defer on.deinit();
++        const g = on.gap.?;
++        try std.testing.expect(g.spec_warm_issued > 0 and g.spec_warm_used > 0 and on.warm_right_after_begin > 0);
++        try std.testing.expect(g.moved == 0 and g.shared_kept == 0);
++    }
++    // combinations: collect+shared_keep, collect+spec_warm, shared_keep+spec_warm, collect+head+shared_keep, 1 (all)
++    for ([_]u64{ 10, 18, 24, 14, 31 }) |word| {
++        const set = gap.Settings.of(word);
++        const on = try bitExact(sc, set);
++        defer on.deinit();
++        const g = on.gap.?;
++        if (set.shared_keep) try std.testing.expect(g.shared_kept > 0);
++        if (set.spec_warm) try std.testing.expect(g.spec_warm_issued > 0 and g.spec_warm_used > 0);
++        if (set.collect) try std.testing.expect(g.moved > 0);
++    }
++    // spec_warm wrong guess (thinking budget cut): mismatch invalidated and re-warmed cleanly, bit-exact
++    {
++        const cut_sc: Script = .{ .cases = &.{.{ .prompt = &p1, .sampling = w1, .max_new = 50, .budget = 14, .close = &.{2} }}, .slots = 1 };
++        const on = try bitExact(cut_sc, gap.Settings.of(31));
++        defer on.deinit();
++        const g = on.gap.?;
++        try std.testing.expect(g.spec_warm_mismatch > 0 and g.spec_warm_ended > 0 and g.spec_warm_used > 0);
++    }
++}
++
++test "TF_DSV41_GAP=1 with SPEC_DRAFT=0: clean fallback, no early keep before taps, bit-exact 1 and N writers" {
++    const solo = [_]Case{.{ .prompt = &p1, .sampling = w1, .max_new = 50 }};
++    const multi = [_]Case{ .{ .prompt = &p1, .sampling = w1, .max_new = 45 }, .{ .prompt = &p2, .max_new = 40 } };
++    for ([_]Script{ .{ .cases = &solo, .slots = 1, .spec_on = false }, .{ .cases = &multi, .seed = 3, .slots = 2, .spec_on = false } }) |sc| {
++        const off = try play(sc, .{});
++        defer off.deinit();
++        const on = try play(sc, gap.Settings.of(31));
++        defer on.deinit();
++        for (off.out, on.out) |a, b| try std.testing.expectEqualSlices(u32, a, b);
++        try std.testing.expectEqual(off.rings, on.rings);
++        try std.testing.expectEqual(off.kept, on.kept);
++        try std.testing.expectEqual(off.drafted, on.drafted);
++        try std.testing.expectEqual(off.accepted, on.accepted);
++        const g = on.gap.?;
++        try std.testing.expectEqual(@as(u64, 0), g.moved + g.kept + g.shared_kept + g.spec_warm_issued);
++        // off has base partial keeps before taps; `on` must add no new early keep before taps
++        try std.testing.expectEqual(off.keeps, on.keeps);
++        if (sc.slots > 1) try std.testing.expect(g.shared_keep_fallback > 0);
++    }
++}
++
++test "TF_DSV41_GAP=1: detach+adopt, cancel, and 2nd writer join mid-deferred step settle spec cleanly" {
++    const tw = try twin.Twin.init(gpa, .{}, 3);
++    defer tw.deinit();
++    const d = try twin.Drafter.init(gpa, tw, 3);
++    defer d.deinit();
++    d.check_ring = true;
++    var spy: Spy = .{ .tw = tw, .t = tw.target(), .p = d.passAsync(), .calls = .init(gpa) };
++    defer spy.calls.deinit();
++    var c = try @import("lanes_test.zig").servedCosts(gpa);
++    defer c.deinit(gpa);
++    const x = try ln.Lanes.init(gpa, spy.target(), spy.pass(), c, .{ .shape = d.shape, .slots = 3, .spec = .{ .on = true, .nucleus = true }, .gap = gap.Settings.of(31) });
++    defer x.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), 16, 15);
++    defer cfg.deinit(gpa);
++    cfg.timed = false; // served: depths come from the cost tables
++    var clock: lanes.fake.FixedClock = .{};
++    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
++    defer e.deinit();
++    x.attach(&e);
++    // 1. Mid-deferred detach + adopt MUST settle the in-flight pass (`!x.spec.?.begun`)
++    var s1 = try lanes.Stream.init(gpa, .{ .id = "s1", .prompt = &p1, .max_new = 40, .sampling = w1, .drafts = true });
++    defer s1.deinit(gpa);
++    try e.addStream(&s1);
++    try e.step();
++    try std.testing.expect(e.late.begun and x.spec.?.begun);
++    try std.testing.expect(e.detach(&s1));
++    try std.testing.expect(!e.late.begun and e.late.request == null and !x.spec.?.begun);
++    try std.testing.expectEqual(@as(u64, 1), x.gap.?.early_flushed);
++    try e.adopt(&s1);
++    // 2. Step 1 after adopt has no held drafts (dropRoundState); step 2 defers, then a 2nd writer joins
++    try e.step();
++    try e.step();
++    try std.testing.expect(e.late.begun and x.spec.?.begun);
++    var s2 = try lanes.Stream.init(gpa, .{ .id = "s2", .prompt = &p2, .max_new = 35, .sampling = w1, .drafts = true });
++    defer s2.deinit(gpa);
++    try e.addStream(&s2);
++    try std.testing.expect(!e.late.begun and e.late.request == null and !x.spec.?.begun);
++    try std.testing.expectEqual(@as(u64, 2), x.gap.?.early_flushed);
++    while (e.activeCount() > 0) try e.step();
++    // 3. Mid-deferred cancel leaves zero trace on slot/spec/warm marks
++    var s3 = try lanes.Stream.init(gpa, .{ .id = "s3", .prompt = &p3, .max_new = 40, .sampling = w1, .drafts = true });
++    defer s3.deinit(gpa);
++    try e.addStream(&s3);
++    try e.step();
++    try std.testing.expect(e.late.begun and x.spec.?.begun);
++    e.discard(&s3);
++    try std.testing.expect(!e.late.begun and e.late.request == null and !x.spec.?.begun and !x.spec.?.live);
++    for (x.gap.?.warmed_slots) |wm| try std.testing.expect(wm == null);
++    try std.testing.expectEqual(x.gap.?.spec_warm_issued, x.gap.?.spec_warm_used + x.gap.?.spec_warm_missed);
++    // Verify s1 and s2 match serial reference bit-for-bit
++    const ref = try twin.Twin.init(gpa, .{}, 1);
++    defer ref.deinit();
++    const want1 = try ref.serial(0, &p1, 40, w1, null);
++    defer gpa.free(want1);
++    const want2 = try ref.serial(0, &p2, 35, w1, null);
++    defer gpa.free(want2);
++    try std.testing.expectEqualSlices(u32, want1, s1.emitted());
++    try std.testing.expectEqualSlices(u32, want2, s2.emitted());
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_gap.zig b/zig/src/families/deepseek_v41/draft/lane_gap.zig
+new file mode 100644
+index 00000000..14bc35e5
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft/lane_gap.zig
+@@ -0,0 +1,157 @@
++//! TF_DSV41_GAP: deferred lone collect, eager matched keep, shared early keep, and pre-settle pending-row warms.
++const be = @import("lanes").backend;
++const iface = @import("iface.zig");
++const ln = @import("lanes.zig");
++const gap = @import("gap.zig");
++const Why = gap.Why;
++
++/// Backend.draft_begun: true when the running pass is `r`'s; what the round still owes the target goes out beside it.
++pub fn begun(ptr: *anyopaque, r: be.DraftRequest, timed: bool) anyerror!bool {
++    const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
++    const g = if (x.gap) |*g| g else return false;
++    if (!g.set.collect) return false;
++    g.asked = true;
++    const st = x.state(r.stream) orelse return error.UnknownStream;
++    if (blocked(x, st, r, timed)) |why| {
++        // even when collect stays, a full window already ingested by the running pass keeps safely beside it
++        if (!r.stream.finished and st.unkept) if (r.rows) |path| if (x.spec) |*sp| {
++            if (sp.matchesIngest(st.slot, r.start, path)) {
++                try x.target.keep(st.slot, path);
++                st.unkept = false;
++                st.len = st.base + path.len;
++                g.kept += 1;
++            }
++        };
++        g.stay(why);
++        return false;
++    }
++    const path = r.rows.?;
++    if (st.unkept) { // a whole window: its keep would start the next one
++        try x.target.keep(st.slot, path);
++        st.unkept = false;
++        st.len = st.base + path.len;
++        g.kept += 1;
++    }
++    const at = r.start + path.len;
++    const anchor = r.follow[r.follow.len - 1];
++    if (!g.set.spec_warm or g.consumeWarmed(st.slot, at, anchor) != .hit) {
++        x.target.warm(&.{.{ .slot = st.slot, .start = at, .ids = r.follow[r.follow.len - 1 ..] }});
++    }
++    st.warmed = true; // `draft` sends no second one
++    g.moved += 1;
++    return true;
++}
++
++/// Why `r`'s draft runs now; null: the running pass is its own, and nothing but the round's end comes before it.
++fn blocked(x: *ln.Lanes, st: *const ln.St, r: be.DraftRequest, timed: bool) ?Why {
++    if (timed) return .timed;
++    if (r.stream.finished) return .ended;
++    if (r.stream.grammar != null or r.stream.logprobs != null) return .structured;
++    if (r.depth == 0 or x.wideRound()) return .undrafted;
++    const sp = if (x.spec) |*sp| sp else return .no_pass;
++    if (!sp.begun) return .no_pass;
++    if (r.first != null or r.early or r.lanes != null or r.plan != null or r.ranks) return .other_pass;
++    const path = r.rows orelse return .other_pass;
++    const ask: iface.Ask = x.askOf(st, r, r.follow[r.follow.len - 1], r.start + path.len);
++    return if (sp.covers(r.start, path, ask)) null else .other_pass;
++}
++
++/// Backend.keep_before_draft: shared rounds keep beside DSpark when the running pass already ingested every window.
++pub fn keepBeforeDraft(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) bool {
++    const x: *ln.Lanes = @ptrCast(@alignCast(ptr));
++    const g = if (x.gap) |*g| g else return false;
++    if (!g.set.shared_keep) return false;
++    const sp = if (x.spec) |*sp| sp else {
++        g.noteSharedFallback();
++        return false;
++    };
++    if (!sp.begun) {
++        g.noteSharedFallback();
++        return false;
++    }
++    for (windows, paths) |w, path| {
++        const st = x.state(w.stream) orelse {
++            g.noteSharedFallback();
++            return false;
++        };
++        if (!sp.matchesIngest(st.slot, st.base, path)) {
++            g.noteSharedFallback();
++            return false;
++        }
++    }
++    g.shared_kept += 1;
++    return true;
++}
++
++/// At `draft`: counts early flushes and shared stays, reconciles `spec_warm`, and sends pending-row warms pre-settle.
++pub fn drafting(x: *ln.Lanes, requests: []const be.DraftRequest) void {
++    const g = if (x.gap) |*g| g else return;
++    defer g.asked = false;
++    if (requests.len == 1 and requests[0].early_flush) g.early_flushed += 1;
++    const sp = if (x.spec) |*sp| sp else null;
++    const running = if (sp) |s| s.begun else false;
++    if (g.set.collect and running and !g.asked) g.stay(.shared);
++    if (g.set.spec_warm) return draftSpecWarm(x, g, running, requests);
++    if (!g.set.collect or !running) return;
++    if (x.target.vtable.warm == null or requests.len == 0 or requests.len > 16) return;
++    var ws: [16]iface.Warm = undefined;
++    var ids: [16]u32 = undefined;
++    var whose: [16]*ln.St = undefined;
++    var m: usize = 0;
++    for (requests) |r| {
++        const st = x.state(r.stream) orelse return;
++        if (st.warmed) continue;
++        if (r.first != null) return;
++        const path = r.rows orelse return;
++        if (r.start != st.base or r.position != r.start + path.len + 1) return;
++        if (!sp.?.matchesIngest(st.slot, r.start, path)) return;
++        ids[m] = r.follow[r.follow.len - 1];
++        ws[m] = .{ .slot = st.slot, .start = r.start + path.len, .ids = ids[m..][0..1] };
++        whose[m] = st;
++        m += 1;
++    }
++    if (m == 0) return;
++    x.target.warm(ws[0..m]);
++    for (whose[0..m]) |st| st.warmed = true;
++    g.warmed += 1;
++}
++
++/// `spec_warm` pre-settle reconciliation: consume hits, forget finished streams, re-warm mismatches before `settle`.
++fn draftSpecWarm(x: *ln.Lanes, g: *gap.Rounds, running: bool, requests: []const be.DraftRequest) void {
++    var ws: [16]iface.Warm = undefined;
++    var ids: [16]u32 = undefined;
++    var whose: [16]*ln.St = undefined;
++    var m: usize = 0;
++    for (requests) |r| {
++        const st = x.state(r.stream) orelse continue;
++        if (st.warmed) continue;
++        if (r.stream.finished) {
++            if (g.warmed_slots[st.slot] != null) {
++                g.forget(st.slot);
++                st.warmed = true;
++            }
++            continue;
++        }
++        const at = if (r.rows) |path| blk: {
++            if (r.start != st.base) continue;
++            break :blk r.start + path.len;
++        } else st.len;
++        if (r.position != at + 1 or r.first != null) continue;
++        const anchor = r.follow[r.follow.len - 1];
++        if (g.consumeWarmed(st.slot, at, anchor) == .hit) {
++            st.warmed = true;
++            continue;
++        }
++        if (running and x.target.vtable.warm != null and m < ws.len) {
++            ids[m] = anchor;
++            ws[m] = .{ .slot = st.slot, .start = at, .ids = ids[m..][0..1] };
++            whose[m] = st;
++            m += 1;
++        }
++    }
++    if (m > 0) {
++        x.target.warm(ws[0..m]);
++        for (whose[0..m]) |st| st.warmed = true;
++        g.warmed += 1;
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index 380203ca..e9dc86ee 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -45,6 +45,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     var spec_opts = opts.spec;
+     spec_opts.draft_temp_scale = draft_temp_scale;
+     if (spec_opts.on) x.spec = try Spec.init(gpa, spec_opts, opts.slots, b, c);
++    if (opts.gap.bits() != 0) x.gap = .{ .set = opts.gap };
+     errdefer if (x.spec) |*sp| sp.deinit();
+     errdefer x.free.deinit(gpa);
+     try x.free.ensureTotalCapacity(gpa, opts.slots);
+diff --git a/zig/src/families/deepseek_v41/draft/lane_retire.zig b/zig/src/families/deepseek_v41/draft/lane_retire.zig
+index 27d2cb9b..e38b6e15 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_retire.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_retire.zig
+@@ -8,6 +8,7 @@ pub fn retire(x: *ln.Lanes, st: *ln.St) bool {
+     }
+     if (!x.target.available(st.slot)) return false;
+     if (x.spec) |*sp| sp.forget(st.slot);
++    if (x.gap) |*g| g.forget(st.slot);
+     x.pass.reset(st.slot);
+     x.policy.depth.reset(st.slot);
+     x.by_slot[st.slot] = null;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 0bbe5ad9..a8340bc0 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -13,6 +13,7 @@ const costs_mod = @import("costs.zig");
+ const Policy = @import("policy.zig").Policy;
+ const spec_mod = @import("spec.zig");
+ const first_mask = @import("lanes_first.zig");
++const gap = @import("gap.zig");
+ 
+ pub const max_block = 16;
+ 
+@@ -31,6 +32,7 @@ pub const Options = struct {
+     copy_first: bool = false, // skip DSpark draft pass when a priced copy hit is ready (TF_DSV41_COPY_FIRST)
+     steps: bool = false, // prompts a step at a time between rounds (lane_steps.zig), for a target with pieces
+     step_rows: u32 = 0, // a step's rows when the host sets no cap (the target's prompt chunk)
++    gap: gap.Settings = .{}, // host work moved beside the draft pass, and its counters (TF_DSV41_GAP, CUDA serving)
+ };
+ /// A stream's slot and what the backend holds for it between rounds.
+ pub const St = struct {
+@@ -56,6 +58,8 @@ pub const St = struct {
+     shown_set: bool = false,
+     ring_end: ?u64 = null, // the drafter holds the committed rows before this position (null: none yet)
+     conf_ema: ?f64 = null, // running EMA of mean draft confidence for TF_DSV41_DRAFT_TEMP_ADAPT
++    unkept: bool = false, // the last verify window waits for its keep
++    warmed: bool = false, // lane_gap.zig sent this round's commit warm
+ 
+     /// Node i of the held tree: the main chain's drafts, then each sibling's rows.
+     pub fn nodes(st: *const St) u32 {
+@@ -86,6 +90,8 @@ pub const Lanes = struct {
+     draft_temp_adapt: bool = false,
+     /// the speculative pass (null: off)
+     spec: ?spec_mod.Spec = null,
++    /// TF_DSV41_GAP's counters (null: off, no clock read)
++    gap: ?gap.Rounds = null,
+     /// each slot's stream state (null: free)
+     by_slot: []?*St,
+     retired: [16]bool = @splat(false),
+@@ -105,7 +111,7 @@ pub const Lanes = struct {
+         return .{ .ptr = x, .vtable = if (pieces) &vtable_pieces else &vtable };
+     }
+ 
+-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked, .first_row = firstRow };
++    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked, .first_row = firstRow, .draft_begun = @import("lane_gap.zig").begun, .keep_before_draft = @import("lane_gap.zig").keepBeforeDraft };
+     /// a target that runs prompts in pieces (iface.Target begin / piece / finish): the round planner may use them
+     const vtable_pieces: be.Backend.VTable = blk: {
+         var v = vtable;
+@@ -127,6 +133,7 @@ pub const Lanes = struct {
+ 
+     /// The speculative pass's counts on stderr when it is on (the gates' and the server's line).
+     pub fn reportSpec(x: *const Lanes) void {
++        if (x.gap) |*g| g.report();
+         const sp = x.spec orelse return;
+         var buf: [256]u8 = undefined;
+         std.debug.print("dsv41 spec: {s}\n", .{sp.describe(&buf)});
+@@ -195,6 +202,7 @@ pub const Lanes = struct {
+         }
+         try x.settle();
+         if (x.spec) |*sp| sp.forget(slot);
++        if (x.gap) |*g| g.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         const ids = s.prompt();
+@@ -235,6 +243,7 @@ pub const Lanes = struct {
+         }
+         try x.settle();
+         if (x.spec) |*sp| sp.forget(slot);
++        if (x.gap) |*g| g.forget(slot);
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         x.target.admit(slot, s.max_new);
+@@ -387,11 +396,13 @@ pub const Lanes = struct {
+             @memcpy(o.drafts, tokens[1..]);
+         }
+         if (x.spec != null) x.armSpec(windows, segs);
++        if (x.gap) |*g| g.window(windows.len == 1);
+         try x.target.window(segs, choices);
+         for (windows) |w| {
+             const st = try x.get(w.stream);
+             st.base = st.len;
+             st.len += w.rows();
++            st.unkept = true;
+         }
+         if (x.spec != null) try x.speculate(a, windows, segs, choices);
+     }
+@@ -451,7 +462,10 @@ pub const Lanes = struct {
+ 
+     /// Collects a speculative pass still running (before any other pass, target or ingest work).
+     pub fn settle(x: *Lanes) !void {
+-        if (x.spec) |*sp| try sp.settle(x.pass);
++        const sp = if (x.spec) |*sp| sp else return;
++        const from = if (x.gap != null and sp.begun) gap.nowNs() else return sp.settle(x.pass);
++        try sp.settle(x.pass);
++        x.gap.?.collected(from);
+     }
+ 
+     /// After a window: the next round's pass for its DSpark windows (spec.zig), their kept rows ingested first.
+@@ -473,6 +487,7 @@ pub const Lanes = struct {
+             if (!dsparkRound(st, w)) continue;
+             var acc: u32 = 0;
+             while (acc + 1 < g.tokens.len and g.tokens[acc + 1] == c[acc]) acc += 1;
++            if (x.gap) |*k| if (windows.len == 1) k.guess(st.held[0..st.n], g.tokens.len - 1, acc, c[acc]);
+             cands[n] = .{ .slot = st.slot, .start = g.start, .accepted = acc, .bonus = c[acc], .sampling = g.sampling, .temp_scale = dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema) };
+             n += 1;
+         }
+@@ -485,6 +500,7 @@ pub const Lanes = struct {
+             try x.ingest(st, st.base, rows[0 .. ask.start - st.base]);
+         }
+         try sp.run(x.pass, x.opts.siblings > 0);
++        if (x.gap) |*g| g.warmSpeculated(x.target, asks);
+     }
+ 
+     const lanes_max_rows = 64;
+@@ -494,12 +510,13 @@ pub const Lanes = struct {
+         for (windows, paths) |w, path| {
+             const st = try x.get(w.stream);
+             try x.target.keep(st.slot, path);
++            st.unkept = false;
+             st.len = st.base + path.len;
+         }
+     }
+ 
+     /// The plain switch (static or adaptive bypass): streams decoding (past their prompts), so the round's windows are plain.
+-    fn wideRound(x: *const Lanes) bool {
++    pub fn wideRound(x: *const Lanes) bool {
+         const at = x.opts.depth.plain_streams;
+         const ad = x.opts.depth.adapt_bypass_streams;
+         if (at == 0 and ad == 0) return false;
+@@ -511,8 +528,14 @@ pub const Lanes = struct {
+         return x.policy.depth.shouldBypass(n);
+     }
+ 
++    /// The pass a request asks for: its pending token `anchor` at `at`, the keyed draft parameters there.
++    pub fn askOf(x: *const Lanes, st: *const St, r: be.DraftRequest, anchor: u32, at: u64) iface.Ask {
++        return .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.ofScaled(r.stream.sampling, at, dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema)) };
++    }
++
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const x = self(ptr);
++        @import("lane_gap.zig").drafting(x, requests);
+         try x.settle();
+         _ = x.scratch.reset(.retain_capacity);
+         const a = x.scratch.allocator();
+@@ -540,7 +563,9 @@ pub const Lanes = struct {
+             if (r.position != at + 1) return error.PositionMismatch;
+             const anchor = if (r.first) |f| x.value(f) else r.follow[r.follow.len - 1];
+             // commit warm: the next window's pending row, before the pass
+-            if (x.target.vtable.warm != null and n_row0 < row0.len) {
++            const warmed = st.warmed;
++            st.warmed = false;
++            if (!warmed and x.target.vtable.warm != null and n_row0 < row0.len) {
+                 row0_ids[n_row0] = anchor;
+                 row0[n_row0] = .{ .slot = st.slot, .start = at, .ids = row0_ids[n_row0..][0..1] };
+                 n_row0 += 1;
+@@ -551,7 +576,7 @@ pub const Lanes = struct {
+             st.start = at;
+             if (!asks_now) continue; // no drafts asked, or the plain switch: a round this wide drafts none
+             if (n == x.opts.slots) return error.TooManySlots;
+-            asks[n] = .{ .slot = st.slot, .anchor = anchor, .start = at, .params = dspark.Params.ofScaled(r.stream.sampling, at, dspark.adaptiveScale(x.draft_temp_scale, x.draft_temp_adapt, st.conf_ema)) };
++            asks[n] = x.askOf(st, r, anchor, at);
+             whose[n] = st;
+             depths[n] = r.depth;
+             n += 1;
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index 5e4f3ab2..e6c2e634 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -38,6 +38,7 @@ pub const Policy = struct {
+ 
+     fn choose(ptr: *anyopaque, windows: []const lt.Window, alone: bool, arena: Allocator, out: []lt.Choice) anyerror!void {
+         try chooseRows(ptr, windows, alone, arena, out);
++        if (self(ptr).owner.gap) |*g| g.chosen(alone and windows.len == 1);
+         if (@import("sys").environment.Process.get(.{}, "TF_DSV41_ACCEPT_LOG") != null) try logRound(self(ptr), windows, arena);
+     }
+ 
+@@ -176,6 +177,7 @@ pub const Policy = struct {
+         const p = self(ptr);
+         const st = p.owner.state(c.stream) orelse return;
+         defer st.shown_set = false;
++        if (p.owner.gap) |*g| g.commit();
+         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+         if (!st.shown_set or !c.drafted) {
+             try p.depth.record(st.slot, c.rows, c.path.len, null);
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+index f2a21095..cd5ac1aa 100644
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -280,6 +280,21 @@ pub const Spec = struct {
+         return w.start == start and w.gen == s.gen[slot] and w.matched == false;
+     }
+ 
++    /// Whether the begun pass already ingested `path` for `slot` at `start`.
++    pub fn matchesIngest(s: *const Spec, slot: u32, start: u64, path: []const u32) bool {
++        if (!s.begun or slot >= s.wins.len) return false;
++        const w = s.wins[slot] orelse return false;
++        if (w.start != start or w.gen != s.gen[slot] or path.len != w.accepted + 1) return false;
++        for (path, 0..) |r, i| if (r != i) return false;
++        return true;
++    }
++
++    /// The begun pass is `ask`'s alone, over the window at `start` whose commit keeps `path`: `take` will hit.
++    pub fn covers(s: *const Spec, start: u64, path: []const u32, ask: iface.Ask) bool {
++        if (s.n != 1 or !s.matchesIngest(ask.slot, start, path)) return false;
++        return std.meta.eql(s.wins[ask.slot].?.ask, ask);
++    }
++
+     /// At the draft: the speculated proposals into `out` (caller's ask order) and true, or false; the speculation ends.
+     pub fn take(s: *Spec, asks: []const iface.Ask, out: []iface.Proposal) bool {
+         if (!s.live) return false;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..c83b24ee 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 76, 46, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/fixtures/gap-rows.txt b/zig/src/families/deepseek_v41/fixtures/gap-rows.txt
+new file mode 100644
+index 00000000..74274bd4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/fixtures/gap-rows.txt
+@@ -0,0 +1,139 @@
++send
++wait for the stream
++up buffer 16: 4 bytes d1451a1b34d5fb64
++mark 10
++gather buffer 16 to buffer 16+4: 1 i32
++down buffer 16+4: 8 bytes
++wait for the stream
++wait for the stream
++up buffer 1: 16 bytes fea0dd0f75aa9ade
++mark 11
++up buffer 2: 16 bytes fea0dd0f75aa9ade
++mark 12
++up table: 832 bytes b2e85d15e5f5dbf
++mark 13
++wait for the stream
++arm { 11, 12, 13 } after { 7, 8 }, 3 rows
++copy s.L2.carry to buffer 17: 4096 bytes
++vote
++capture 1
++fill w.lo: 3 words of 0
++fill s.L0.swa.s: 3 words of 0
++vote
++graph 1
++vote
++capture 2
++launch the gate of layer 1: 3 rows to engram
++gather engram to gathered: 1536 bf16
++launch gather_cols 12x1x1: gathered, 2 ranks, 3 rows, 512 columns to w.L1.engram
++fill s.L2.carry: 3 words of 0
++fill w.taps: 3 words of 0
++mark 9
++vote
++graph 2
++mark 14
++send
++launch carry 4x1x1: w.L2.comp row 2 of 1024 columns to s.L2.carry
++send
++up table: 832 bytes 73fb87bb48d651e5
++mark 15
++wait for mark 14
++arm { 14, 15, 16 } after { 12, 13 }, 3 rows
++copy s.L2.carry to buffer 17: 4096 bytes
++graph 1
++graph 2
++mark 14
++send
++launch carry 4x1x1: w.L2.comp row 0 of 1024 columns to s.L2.carry
++send
++wait for the stream
++up buffer 16: 4 bytes d1451a1b34d5fb64
++mark 16
++gather buffer 16 to buffer 16+4: 1 i32
++down buffer 16+4: 8 bytes
++wait for the stream
++wait for the stream
++up buffer 1+64: 12 bytes a2dbef410d3b33f3
++mark 17
++up buffer 2+64: 12 bytes a2dbef410d3b33f3
++mark 18
++wait for mark 13
++up table: 832 bytes 1fa213ab72a0840e
++mark 13
++wait for mark 14
++arm { 17, 18 } after { 13, 14 }, 4 rows
++arm { 21, 22 } after { 7, 8 }, 4 rows
++copy s.L2.carry to buffer 17: 4096 bytes
++copy s.L2.carry+4096 to buffer 18: 4096 bytes
++vote
++capture 3
++fill w.lo: 4 words of 0
++fill s.L0.swa.s: 4 words of 0
++vote
++graph 3
++vote
++capture 4
++launch the gate of layer 1: 4 rows to engram
++gather engram to gathered: 2048 bf16
++launch gather_cols 16x1x1: gathered, 2 ranks, 4 rows, 512 columns to w.L1.engram
++fill s.L2.carry: 4 words of 0
++fill w.taps: 4 words of 0
++mark 9
++vote
++graph 4
++mark 14
++send
++launch carry 4x1x1: w.L2.comp row 1 of 1024 columns to s.L2.carry
++send
++launch carry 4x1x1: w.L2.comp row 3 of 1024 columns to s.L2.carry+4096
++send
++wait for mark 15
++up table: 832 bytes ca54daf1d3c342a5
++mark 15
++wait for mark 14
++arm { 19, 20 } after { 17, 18 }, 2 rows
++copy s.L2.carry to buffer 17: 4096 bytes
++vote
++capture 5
++fill w.lo: 2 words of 0
++fill s.L0.swa.s: 2 words of 0
++vote
++graph 5
++vote
++capture 6
++launch the gate of layer 1: 2 rows to engram
++gather engram to gathered: 1024 bf16
++launch gather_cols 8x1x1: gathered, 2 ranks, 2 rows, 512 columns to w.L1.engram
++fill s.L2.carry: 2 words of 0
++fill w.taps: 2 words of 0
++mark 9
++vote
++graph 6
++mark 14
++send
++copy buffer 17 to s.L2.carry: 4096 bytes
++send
++wait for mark 13
++up table: 832 bytes a4ba7cadc4dce361
++mark 13
++wait for mark 14
++arm { 23, 24, 25 } after { 21, 22 }, 3 rows
++copy s.L2.carry+4096 to buffer 18: 4096 bytes
++graph 1
++graph 2
++mark 14
++send
++launch carry 4x1x1: w.L2.comp row 2 of 1024 columns to s.L2.carry+4096
++send
++wait for mark 15
++up table: 832 bytes aa2e98d577c15b95
++mark 15
++wait for mark 14
++arm { 26, 27 } after { 17, 18 }, 2 rows
++copy s.L2.carry to buffer 17: 4096 bytes
++graph 5
++graph 6
++mark 14
++slot 0 at 1006 after { 17, 18 }, 2 pending, 2 backed up at 1006, rows 2
++slot 1 at 605 after { 24, 25 }, 0 pending, null backed up at 605, rows 0
++current 0 calls, forward at 0, false pending
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c2e22ff..fd268264 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -154,7 +154,7 @@ pub const Served = struct {
+         const ls = try lookup.Settings.fromEnv();
+         const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
++        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{}, .gap = try @import("draft/gap.zig").Settings.fromEnv() });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index d135a6ce..530291ba 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -164,7 +164,7 @@ pub const Served = struct {
+         }
+         // draft trees (TF_DSV41_TREE / _DUP_MS / _ROWS; off by default): first-position siblings
+         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
+-        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
++        s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step, .gap = try @import("draft/gap.zig").Settings.fromEnv() });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+         s.x.policy.depth.forward_rows = backend.forward_rows;
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..a0c94553 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,12 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `imageWire` with TF_DSV41_GAP's bits from bit 2 (unset: the same frame): what a rank launches first in a window.
++pub fn bootWire(images: bool, bias: bool, gap: u5) [2]i64 {
++    const w = imageWire(images, bias);
++    return .{ w[0], w[1] | @as(i64, gap) << 2 };
++}
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+@@ -125,3 +131,25 @@ test "session protocol: ranks with different image settings both refuse; the sam
+         for (result) |err| try t.expectEqual(expected, err);
+     }
+ }
++
++test "session protocol: TF_DSV41_GAP set differently on the ranks refuses on both; unset it changes no byte" {
++    const t = std.testing;
++    for ([_]bool{ false, true }) |x| for ([_]bool{ false, true }) |y| try t.expectEqual(imageWire(x, y), bootWire(x, y, 0));
++    for ([_][2]u5{ .{ 0, 0 }, .{ 31, 31 }, .{ 31, 0 }, .{ 0, 1 }, .{ 2, 4 }, .{ 8, 16 } }) |gap| {
++        var fds: [2]std.c.fd_t = undefined;
++        if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
++        var ends: [2][tp.planlink.max_ranks]tp.sock.Fd = @splat(@splat(-1));
++        ends[0][1] = fds[0];
++        ends[1][0] = fds[1];
++        var root = tp.planlink.PlanLink.init(0, 2, ends[0]);
++        defer root.close();
++        var follower = tp.planlink.PlanLink.init(1, 2, ends[1]);
++        defer follower.close();
++        var result: [2]?anyerror = .{ null, null };
++        const thread = try std.Thread.spawn(.{}, run, .{ &follower, bootWire(true, false, gap[1]), &result[1] });
++        run(&root, bootWire(true, false, gap[0]), &result[0]);
++        thread.join();
++        const expected: ?anyerror = if (gap[0] == gap[1]) null else error.SessionProtocolMismatch;
++        for (result) |err| try t.expectEqual(expected, err);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 4760959b..0b849665 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -63,3 +63,7 @@ test {
+ test {
+     _ = @import("attn_wr_wiring_test.zig");
+ }
++
++test {
++    _ = @import("batch_gap_test.zig");
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index e41bb29b..86a07fdc 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -66,6 +66,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PREPARED_WRITE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PREPARED_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_ROUND_GRAPH", .scope = .dsv41, .kind = .word_set, .words = &.{ "split", "gate" }, .set_switch = true, .split = ", ", .trim = " \t", .forms = "0, 1 or split and gate separated by comma or space" },
++            .{ .name = "TF_DSV41_GAP", .scope = .dsv41, .kind = .word_set, .words = &.{ "count", "collect", "head", "shared_keep", "spec_warm" }, .set_switch = true, .split = ", ", .trim = " \t", .forms = "0, 1 (all) or count, collect, head, shared_keep and spec_warm separated by comma or space (default 0), the same on every rank" },
+             .{ .name = "TF_DSV41_ROUND_GRAPH_HEAD", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t", .forms = "a whole count 1..4294967295 (default existing head)" },
+             .{ .name = "TF_DSV41_SAMP_STATS", .scope = .dsv41, .kind = .word, .words = &.{ "split", "row" }, .fold = false, .forms = "split (statistics over every SM) or row (one CTA a row); unset or blank: split" },
+             .{ .name = "TF_DSV41_PIECES_FLOOR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index c90a3012..cbf17905 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -78,6 +78,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_PREPARED_WRITE", "1" },
+         .{ "TF_DSV41_PREPARED_VERIFY", "1" },
+         .{ "TF_DSV41_ROUND_GRAPH", "split" },
++        .{ "TF_DSV41_GAP", "count" },
+         .{ "TF_DSV41_ROUND_GRAPH_HEAD", "1" },
+         .{ "TF_DSV41_SAMP_STATS", "split" },
+         .{ "TF_DSV41_PIECES_FLOOR", "1" },
+@@ -178,6 +179,8 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
+         .{ "LIN2", "LaNeS", "2" },              .{ "LIN2", "LINEAR", "3" },
+         .{ "DRAFT_GRAPHS", "device", "2" },     .{ "DRAFT_BATCH_PROJ", "check", "2" },
+         .{ "ROUND_GRAPH", "split, gate", "3" }, .{ "ROUND_GRAPH", "gate,gate", "2" },
++        .{ "GAP", "1", "31" },                  .{ "GAP", "collect, head, shared_keep", "14" },
++        .{ "GAP", "spec_warm", "16" },          .{ "GAP", "shared_keep, spec_warm", "24" },
+         .{ "L2PF_SITES", "X, o, f", "7" },      .{ "L2PF_SITES", "x,x,x", "1" },
+         .{ "L2PF_AT", ",BEFORE,", "1" },        .{ "KV_SPLIT_COMPACT", "YES", "1" },
+         .{ "KV_SPLIT_COMPACT", "FORCE", "2" },

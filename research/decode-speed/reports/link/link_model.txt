@@ -1,0 +1,7 @@
+## check against fixed-p6.json (M, integration image, 220 tokens of context), ms
+  rows  measured  unfitted    fitted   error  GB read  reads at BW
+     1     22.80     20.53     23.20   +0.40     4.29        18.16
+     2     27.53     24.18     27.04   -0.49     5.14        21.77
+     3     30.03     27.57     30.62   +0.59     5.93        25.11
+     4     34.13     30.42     33.65   -0.48     6.59        27.92
+fitted factor on the fixed parts: 1.92; exchanges a window 85

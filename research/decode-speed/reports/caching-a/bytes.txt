@@ -1,0 +1,53 @@
+## one backbone layer, MB a rank (layer 5: plain; expert = one routed expert)
+  fn_attn 0.98*, wq_a 4.10*, wkv 1.64*, wq_b 13.11, wo_a 10.49, wo_b 13.11, fn_ffn 0.98*, gate 3.93*, shared 11.06, expert 6.64   (* the same bytes on both ranks)
+
+## verification window, MB a rank
+  fn_attn       39.3   0.17 ms  both ranks read the same bytes
+  wq_a         163.8   0.71 ms  both ranks read the same bytes
+  wkv           65.5   0.28 ms  both ranks read the same bytes
+  wq_b         524.3   2.27 ms  split
+  wo_a         419.4   1.82 ms  split
+  wo_b         524.3   2.27 ms  split
+  fn_ffn        39.3   0.17 ms  both ranks read the same bytes
+  gate         157.3   0.68 ms  both ranks read the same bytes
+  shared       442.4   1.92 ms  split
+  engram       314.6   1.36 ms  split
+  ix_wq_b       31.5   0.14 ms  both ranks read the same bytes
+  ix_wp          2.6   0.01 ms  both ranks read the same bytes
+  comp          36.7   0.16 ms  both ranks read the same bytes
+  ix_wk          0.5   0.00 ms  both ranks read the same bytes
+  head         248.2   1.07 ms  split
+  fixed       3009.8  13.03 ms   (brief: 3,009.8)
+  one distinct routed expert on every layer 256.6 MB = 1.11 ms   (brief: 256.6)
+  read by both ranks alike 536.6 MB; half of it is the most a perfect split could save: 268.3 MB = 1.16 ms
+
+## draft pass, MB a rank
+  wkv_ingest 3.9, fn_attn 2.9, wq_a 9.8, wkv 3.9, wq_b 31.5, wo_a 25.2, wo_b 31.5, fn_ffn 2.9, gate 3.9, shared 26.5, main_proj 39.3, head 248.2
+  fixed 429.7 MB = 1.86 ms; one distinct expert on each of the 3 layers 26.5 MB
+  read by both ranks alike 66.8 MB
+
+## a round, GB a rank and the time those bytes take at 231 GB/s (U: assumed distinct routed experts a layer; Ud: the drafter's)
+  1 rows, U  4.7: verify 4.22 GB =  18.2 ms (table fixed-p6: 22.8 ms measured at 220 tokens of context)
+  2 rows, U  8.2: verify 5.11 GB =  22.1 ms (table fixed-p6: 27.5 ms measured at 220 tokens of context)
+  3 rows, U 10.8: verify 5.78 GB =  25.0 ms (table fixed-p6: 30.0 ms measured at 220 tokens of context)
+  4 rows, U 13.6: verify 6.50 GB =  28.1 ms (table fixed-p6: 34.1 ms measured at 220 tokens of context)
+  draft pass, 3 rows, Ud 7: 0.62 GB = 2.66 ms (measured 3.28 ms)
+
+## read twice within a round, or by both ranks (MB a rank)
+  head: verification and draft pass                   248.2 twice
+  mtp wkv: ingest and pass                              3.9 twice
+  wq_a                   on both ranks              163.8, half =   81.9 MB = 0.35 ms
+  wkv                    on both ranks               65.5, half =   32.8 MB = 0.14 ms
+  router gate            on both ranks              157.3, half =   78.6 MB = 0.34 ms
+  mHC mixing             on both ranks               78.6, half =   39.3 MB = 0.17 ms
+  indexer projections    on both ranks               34.6, half =   17.3 MB = 0.07 ms
+  compressor             on both ranks               36.7, half =   18.4 MB = 0.08 ms
+  drafter's replicated parts on both ranks             66.8, half =   33.4 MB = 0.14 ms
+
+## selected KV rows, read again by every layer that shares a selection (block_attn.zig attention: same pool, same sel[0])
+  299 KB a row a layer, 2.95 rows: read 33.5 MB a round, distinct at most 7.1 -> 26.5 MB = 0.115 ms; held at once 0.88 MB
+
+## experts read for rows that are thrown away
+  0.69 rejected rows a round x 761 MB a further row = 527 MB = 2.28 ms a round
+
+(not in the sums above: input and output scale vectors, 1.78 MB for one routed expert on every layer, both halves: at most 19 MB a round at 3 rows)

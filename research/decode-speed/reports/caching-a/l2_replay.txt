@@ -1,0 +1,27 @@
+one plain layer, 3 rows, 11 routed experts; us and MB are the replay's, not the machine's
+
+## today
+lru     bus fifo : 689 us a layer, DRAM 134.2 MB, fetched twice 0.7 (x40: 28 MB, 0.12 ms); from DRAM by {'prefetch x': 8.6, 'prefetch o': 16.8, 'prefetch f': 10.3} MB; prefetches behind the kernel's own load {'x still in L2': 7.4, 'f still in L2': 0.7}; MB {'of wq_b in L2 at its launch': 0.8, 'of gate up in L2 at its launch': 3.3}; L2 at the layer's end {'already consumed': 25.2}
+        us a launch: {'exchange': 12, 'mhc attn': 16, 'wq_a wkv': 16, 'exchange of q_a': 0, 'wq_b': 58, 'attention': 100, 'wo_a': 22, 'wo_b': 46, 'exchange 2': 12, 'mhc ffn': 16, 'router': 11, 'select': 10, 'gate up': 235, 'down': 132}
+lru     bus turns: 644 us a layer, DRAM 133.5 MB, fetched twice 0.0 (x40: 0 MB, 0.00 ms); from DRAM by {'prefetch x': 9.0, 'prefetch o': 16.8, 'prefetch f': 10.4} MB; prefetches behind the kernel's own load {'x still in L2': 6.9, 'f still in L2': 0.6}; MB {'of wq_b in L2 at its launch': 0.8, 'of gate up in L2 at its launch': 3.4}; L2 at the layer's end {'already consumed': 25.2}
+        us a launch: {'exchange': 12, 'mhc attn': 16, 'wq_a wkv': 16, 'exchange of q_a': 0, 'wq_b': 59, 'attention': 36, 'wo_a': 25, 'wo_b': 62, 'exchange 2': 12, 'mhc ffn': 16, 'router': 11, 'select': 10, 'gate up': 234, 'down': 132}
+micro25 bus fifo : 688 us a layer, DRAM 133.9 MB, fetched twice 0.5 (x40: 20 MB, 0.09 ms); from DRAM by {'prefetch x': 9.0, 'prefetch o': 16.8, 'prefetch f': 10.3} MB; prefetches behind the kernel's own load {'x still in L2': 7.0, 'x read again': 0.3, 'f still in L2': 0.7, 'f read again': 0.0}; MB {'of wq_b in L2 at its launch': 0.8, 'of gate up in L2 at its launch': 3.3}; L2 at the layer's end {'already consumed': 25.2}
+        us a launch: {'exchange': 12, 'mhc attn': 16, 'wq_a wkv': 16, 'exchange of q_a': 0, 'wq_b': 59, 'attention': 100, 'wo_a': 22, 'wo_b': 46, 'exchange 2': 12, 'mhc ffn': 16, 'router': 11, 'select': 10, 'gate up': 234, 'down': 132}
+micro25 bus turns: 641 us a layer, DRAM 135.4 MB, fetched twice 2.0 (x40: 80 MB, 0.35 ms); from DRAM by {'prefetch x': 10.9, 'prefetch o': 16.8, 'prefetch f': 10.4} MB; prefetches behind the kernel's own load {'x still in L2': 5.0, 'x read again': 1.9, 'f still in L2': 0.6, 'f read again': 0.0}; MB {'of wq_b in L2 at its launch': 0.8, 'of gate up in L2 at its launch': 3.4}; L2 at the layer's end {'already consumed': 25.1}
+        us a launch: {'exchange': 12, 'mhc attn': 16, 'wq_a wkv': 16, 'exchange of q_a': 0, 'wq_b': 65, 'attention': 36, 'wo_a': 22, 'wo_b': 56, 'exchange 2': 12, 'mhc ffn': 16, 'router': 11, 'select': 10, 'gate up': 234, 'down': 132}
+
+## changes: ms a round over 40 layers, lowest / middle / highest of 24 settings (2 replacement rules, 2 bus rules, launch gaps x0.6 to x1.5, hits at 400 or 800 GB/s)
+  X: wq_b strips last to first                     -1.39 / +0.02 / +1.48   middle with bus fifo +0.01, turns +0.13; fetched twice 0 to 108 MB a round
+  X budget 9 MB instead of 16                      -0.58 / -0.16 / +1.89   middle with bus fifo -0.16, turns -0.12; fetched twice 0 to 36 MB a round
+  O paced at 150 GB/s                              -1.84 / +0.17 / +0.99   middle with bus fifo -1.05, turns +0.73; fetched twice 0 to 280 MB a round
+  O paced at 200 GB/s, X budget 9 MB               -2.48 / -0.50 / +0.18   middle with bus fifo -1.96, turns -0.11; fetched twice 0 to 32 MB a round
+  X and F at 225 GB/s                              -1.44 / -0.73 / +1.35   middle with bus fifo -0.59, turns -0.73; fetched twice 0 to 44 MB a round
+  split: router alone (known)                      -0.50 / -0.22 / -0.06   middle with bus fifo -0.21, turns -0.22; fetched twice 0 to 132 MB a round
+  split: router, wkv, mHC                          -2.24 / -0.47 / -0.28   middle with bus fifo -0.47, turns -0.47; fetched twice 0 to 200 MB a round
+  split: those and wq_a, a 12 us exchange first    -2.95 / -0.63 / -0.49   middle with bus fifo -0.63, turns -0.62; fetched twice 0 to 168 MB a round
+  X budget 9 MB, split: router alone               -1.01 / -0.33 / +1.60   middle with bus fifo -0.25, turns -0.33; fetched twice 0 to 56 MB a round
+  X budget 9 MB, split: router, wkv, mHC, wq_a     -1.61 / -0.75 / +0.94   middle with bus fifo -0.47, turns -0.75; fetched twice 0 to 68 MB a round
+  the whole split less the router alone            -2.62 / -0.39 / -0.27
+
+## layer 0's front (mHC, wq_a + wkv, wq_b): nothing prefetches it today
+  cold 108 us, with a 16 MiB prefetch landed before it 63 us -> 0.045 ms; from a table by token id about 5 us (a guess for one gather) -> 0.103 ms

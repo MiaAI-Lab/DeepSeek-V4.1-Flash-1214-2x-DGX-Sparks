@@ -1,0 +1,10 @@
+W1/1: 24 replies, 2032 rounds, 2.95 rows a writer, window 2.9 rows: measured 35.19 ms; table at 220 tokens: verify 29.90 + draft 3.28 + host 0.3 = 33.48; left for all effects of the context +1.71 ms, half of it less the exchanges -0.77
+W1/2: 48 replies, 4175 rounds, 2.67 rows a writer, window 5.3 rows: measured 45.87 ms; table at 220 tokens: verify 40.42 + draft 3.87 + host 0.3 = 44.60; left for all effects of the context +1.28 ms, half of it less the exchanges -0.55
+W1/4: 96 replies, 9244 rounds, 2.39 rows a writer, window 9.6 rows: measured 62.65 ms; table at 220 tokens: verify 55.55 + draft 5.20 + host 0.3 = 61.05; left for all effects of the context +1.60 ms, half of it less the exchanges -0.71
+
+one writer by context, M: 96K 33.7, 168K 34.3, 196K 34.5, 350K 36.0, 393K 36.6; 0.98 ms per 100K tokens
+   196K: keys split = the search of 98K: 34.5 -> 33.7 ms, with four exchanges -0.70 ms (-2.0%)
+   300K: keys split = the search of 150K: 35.5 -> 34.2 ms, with four exchanges -1.28 ms (-3.6%)
+   393K: keys split = the search of 196K: 36.6 -> 34.5 ms, with four exchanges -2.02 ms (-5.5%)
+    96K: outside the measured range, at the mean slope -0.38 ms
+  1000K: outside the measured range, at the mean slope -4.80 ms

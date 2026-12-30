@@ -1,0 +1,96 @@
+rank 0 kernels 173043 rounds 153
+ round ms median 32.456478 p10 28.592175 p90 35.860619
+ used rounds 151 round 32.283 busy 31.893 idle 0.39
+  dsv41_x3ld_epi_guf_2_2_10            8.874
+  lanes_linear_kernel                  7.961
+  paced_kernel                         6.646
+  dsv41_x3ld_epi_dnb_2_2_10            4.478
+  tp_roce                              2.926
+  linear_kernel                        2.135
+  segments_kernel                      1.423
+  part_kernel                          0.879
+  packed_kernel                        0.798
+  tf_dsv41_engram_x8                   0.670
+  coef_kernel                          0.625
+  dsv41_x3ld_epi_guf_2_8_8             0.473
+  tf_dsv41_attn_wh_2_rows              0.460
+  seg_rot_in_kernel                    0.343
+  kv_norm_store                        0.273
+  dsv41_x3ld_epi_dnb_2_8_8             0.251
+  gather_cols_kernel                   0.236
+  _scores_b                            0.223
+  rot_in_kernel                        0.214
+  dsv41_ds_nuc64_chunk                 0.201
+  tf_dsv41_attn_wh_4_rows              0.192
+  gate_copy_kernel                     0.189
+  tf_dsv41_ix_wp                       0.184
+  dsv41_ds_markov_scores_full_fp_1...  0.166
+  boundary_kernel                      0.153
+  topk_b_kernel                        0.133
+  Kernel2                              0.131
+  topk_kernel                          0.123
+ gaps ms/round, count/round
+  paced_kernel -> embed_send_kernel                            0.165 1.0
+  _site -> gate_copy_kernel                                    0.107 2.0
+  vs_choose_kernel -> ds_accept_rows_kernel                    0.020 1.0
+  ds_stage_rows_kernel -> embed_send_kernel                    0.018 1.0
+  ds_accept_rows_kernel -> ds_stage_rows_kernel                0.017 1.0
+  dsv41_ds_conf_finalize -> carry_kernel                       0.013 1.0
+  lanes_linear_kernel -> paced_kernel                          0.005 44.7
+  lanes_linear_kernel -> lanes_linear_kernel                   0.005 42.0
+  dsv41_x3ld_epi_dnb_2_2_10 -> paced_kernel                    0.005 37.5
+  tp_roce -> end                                               0.004 0.3
+  dsv41_x3ld_epi_guf_2_2_10 -> dsv41_x3ld_epi_dnb_2_2_10       0.004 39.8
+  lanes_linear_kernel -> segments_kernel                       0.003 29.8
+  linear_kernel -> topk_kernel                                 0.003 1.0
+  paced_kernel -> end                                          0.002 0.3
+  boundary_kernel -> coef_kernel                               0.002 3.2
+  tf_dsv41_attn_wh_2_rows -> lanes_linear_kernel               0.001 4.2
+rank 1 kernels 161292 rounds 143
+ round ms median 32.418895 p10 28.826758 p90 35.728856
+ used rounds 142 round 32.314 busy 31.702 idle 0.612
+  dsv41_x3ld_epi_guf_2_2_10            8.998
+  lanes_linear_kernel                  7.987
+  paced_kernel                         6.693
+  dsv41_x3ld_epi_dnb_2_2_10            4.524
+  tp_roce                              2.739
+  linear_kernel                        2.134
+  segments_kernel                      1.468
+  packed_kernel                        0.797
+  tf_dsv41_engram_x8                   0.689
+  part_kernel                          0.686
+  coef_kernel                          0.630
+  dsv41_x3ld_epi_guf_2_8_8             0.483
+  tf_dsv41_attn_wh_2_rows              0.478
+  seg_rot_in_kernel                    0.357
+  kv_norm_store                        0.273
+  dsv41_x3ld_epi_dnb_2_8_8             0.250
+  gather_cols_kernel                   0.238
+  _scores_b                            0.232
+  rot_in_kernel                        0.229
+  dsv41_ds_nuc64_chunk                 0.206
+  tf_dsv41_ix_wp                       0.199
+  tf_dsv41_attn_wh_4_rows              0.176
+  boundary_kernel                      0.171
+  dsv41_ds_markov_scores_full_fp_1...  0.169
+  gate_copy_kernel                     0.143
+  Kernel2                              0.141
+  topk_b_kernel                        0.135
+  topk_kernel                          0.128
+ gaps ms/round, count/round
+  paced_kernel -> embed_send_kernel                            0.301 1.0
+  _site -> gate_copy_kernel                                    0.204 2.0
+  vs_choose_kernel -> ds_accept_rows_kernel                    0.020 1.0
+  ds_stage_rows_kernel -> embed_send_kernel                    0.014 1.0
+  ds_accept_rows_kernel -> ds_stage_rows_kernel                0.014 1.0
+  lanes_linear_kernel -> paced_kernel                          0.005 44.5
+  tp_roce -> end                                               0.005 0.3
+  lanes_linear_kernel -> lanes_linear_kernel                   0.005 41.9
+  dsv41_x3ld_epi_dnb_2_2_10 -> paced_kernel                    0.005 37.3
+  paced_kernel -> end                                          0.004 0.6
+  dsv41_ds_conf_finalize -> carry_kernel                       0.004 1.0
+  dsv41_x3ld_epi_guf_2_2_10 -> dsv41_x3ld_epi_dnb_2_2_10       0.004 39.9
+  lanes_linear_kernel -> segments_kernel                       0.003 29.5
+  linear_kernel -> topk_kernel                                 0.003 1.0
+  paced_kernel -> tp_roce                                      0.002 0.0
+  tf_dsv41_attn_wh_2_rows -> dsv41_kv_keep                     0.002 5.4

@@ -1,0 +1,575 @@
+Subject: [PATCH] dsv41 0171 Profile prompt pieces and pin the pricing table during measurement
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0201-dsv41-0201-profile-prompt-pieces.patch
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0205-dsv41-0205-profile-rows-and-sites.patch
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0240-dsv41-0240-tf-dsv41-calib-measure-prices-drafts-by-a.patch
+
+Controls
+  TF_DSV41_CALIB_FILE
+
+diff --git a/docs/environment.md b/docs/environment.md
+index fcc80a73..4a6b6bf0 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -298,7 +298,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
+ | `TF_DSV41_LANE_ALLOC` | DeepSeek-V4.1 CUDA serving: exactly `0` or `1`; default 0. `1` replaces the fixed DSpark row trim with the lane core's measured-width, shared-row and learned-copy allocation, prices and trims copy windows, and skips DSpark proposals for root copies. Rank 0 sends the selected windows to every rank; target verification and emitted token IDs are unchanged |
+ | `TF_DSV41_CALIB` | DeepSeek-V4.1 draft pricing, any case: `cached`, `default`, `real`, `measure` or `zig`; unset or blank is `cached` on CUDA, and on Metal reads `TF_DSV41_CALIB_FILE` when set or `default` otherwise. `default` prices rounds from the built-in table with nothing timed; `measure` times a table at start, reports it and prices the rounds from it; `zig` reads this engine's stored table for the same shape, and times and stores one when there is none; `cached` and `real` read a stored table. On Metal a stored table also matches the device and checkpoint that stored it. Checked at startup on Metal; on CUDA a malformed value is refused when the engine opens. [Metal measurements](dsv41-metal-draft-pricing.md) |
+ | `TF_DSV41_CALIB_DIR` | DeepSeek-V4.1 draft pricing: a directory path without control characters where stored tables are read and written; unset or blank is `~/.cache/tensorfold/dsv41-calib`. Checked at startup on Metal; unchecked on CUDA |
+-| `TF_DSV41_CALIB_FILE` | DeepSeek-V4.1 draft pricing: a path without control characters to one cost table file (JSON: `verify`, `draft`, optional `slot`) read directly instead of searching the directory, including on Metal when `TF_DSV41_CALIB` is unset or blank; unset or blank searches (or keeps `default` on Metal when `TF_DSV41_CALIB` is unset or blank). Checked at startup on Metal; unchecked on CUDA |
++| `TF_DSV41_CALIB_FILE` | DeepSeek-V4.1 draft pricing: a path without control characters to one cost table file (JSON: `verify`, `draft`, optional `slot`) read directly instead of searching the directory, including on Metal when `TF_DSV41_CALIB` is unset or blank; with `measure` on CUDA the engine still measures, stores and logs its own table and prices drafts by the file; unset or blank searches (or keeps `default` on Metal when `TF_DSV41_CALIB` is unset or blank). Checked at startup on Metal; unchecked on CUDA |
+ | `TF_DSV41_CALIB_SHAPE` | DeepSeek-V4.1 draft pricing, any case: `raw` or `fit`; naming it times every row from 1 to 16 as CUDA does (slow on Metal); unset times a sparse set on Metal and `raw` on CUDA |
+ | `TF_DSV41_CALIB_STAT` | DeepSeek-V4.1 draft pricing, any case: `median` or `min`, the statistic over a window's timed runs; unset is `min` on Metal and `median` on CUDA |
+ | `TF_DSV41_CALIB_REPS` | DeepSeek-V4.1 draft pricing: whole number 1 through 50 of timed runs per entry; unset is 3 passes on Metal (cut by the budget) and 5 on CUDA |
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f6dae87c..f8840568 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -76,6 +76,15 @@ fn defaults(gpa: Allocator, rows: usize) !Loaded {
+     return .{ .costs = try costs_mod.defaults(gpa, rows), .source = .default };
+ }
+ 
++/// TF_DSV41_CALIB=measure with TF_DSV41_CALIB_FILE: the engine measures, stores and logs itself as ever, but prices drafts by
++/// the named table, so that two starts plan the same rounds. Null: no file named, the measurement prices.
++pub fn fixedTable(gpa: Allocator, io: std.Io, k: Knobs) !?Loaded {
++    const f = trimmed(k.file) orelse return null;
++    var costs = try readEntry(gpa, io, f);
++    errdefer costs.deinit(gpa);
++    return .{ .costs = costs, .source = .cached, .path = try gpa.dupe(u8, f) };
++}
++
+ /// One entry's table as the ranks share it (calib.load, then Costs.encode / decode).
+ pub fn readEntry(gpa: Allocator, io: std.Io, path: []const u8) !Costs {
+     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24));
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 7ca1a2ab..500dc624 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -214,3 +214,30 @@ test "TF_DSV41_CALIB=measure / zig: the engine measures; a stored Zig table is r
+     defer other.deinit(gpa);
+     try std.testing.expectEqual(calib_env.Source.measure, other.source);
+ }
++
++test "TF_DSV41_CALIB=measure with TF_DSV41_CALIB_FILE: the named table prices, a missing or broken one ends the start" {
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    var buf: [256]u8 = undefined;
++    const root = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
++    const want: calib_env.Shape = .{ .slots = 4, .world = 2, .dspark = true };
++    var by: [costs_mod.max_draft_widths][costs_mod.max_draft_slots]f64 = @splat(@splat(0.0));
++    by[3] = .{ 3.07, 3.72, 4.17, 4.85 };
++    var verify = [_]f64{ 22.7, 26.2 };
++    const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.07, .slot = 5.21, .draft_by_w = by };
++    const path = try calib_env.store(gpa, io, root, want, c, .{ .method = .{}, .seconds = 1.0, .kept = &.{ 22.7, 26.2 }, .tokens = 220 }, 1_791_504_000);
++    defer gpa.free(path);
++    // still a start that measures, whatever file is named
++    var m = try calib_env.load(gpa, io, .{ .mode = "measure", .dir = root, .file = path }, want, 64);
++    defer m.deinit(gpa);
++    try std.testing.expectEqual(calib_env.Source.measure, m.source);
++    var n = (try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .dir = root, .file = path })).?;
++    defer n.deinit(gpa);
++    try std.testing.expectEqual(@as(f64, 3.07), n.costs.draft);
++    try std.testing.expectEqualSlices(f64, &.{ 22.7, 26.2 }, n.costs.verify);
++    try std.testing.expectEqualSlices(f64, &.{ 3.07, 3.72, 4.17, 4.85 }, &n.costs.draft_by_w[3]);
++    try std.testing.expectEqualStrings(path, n.path.?);
++    try std.testing.expect((try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .dir = root })) == null);
++    try std.testing.expect((try calib_env.fixedTable(gpa, io, .{ .mode = "measure", .file = "  " })) == null);
++    try std.testing.expectError(error.FileNotFound, calib_env.fixedTable(gpa, io, .{ .file = "no-such-table.json" }));
++}
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index a6100f1d..394d2d4e 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -390,7 +390,7 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     }
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(na + nb), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(na + nb), start, false);
+     // the commit: both micro-batches' rows as one segment, the carries from B's last rows (its roles in the workspace)
+     const both = ia.ptr[0 .. na + nb];
+     f.ids = both;
+@@ -514,7 +514,7 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         std.mem.swap(?cuda.DeviceBuffer, &f.gathered, &st.k4ws.gathered);
+     };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(n), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(n), start, false);
+     if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+     // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+     if (replay) f.slot.ced.extend(start, ids);
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index da705107..8457cbd5 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -66,7 +66,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(all.items.len), false);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(all.items.len), segs[0].start, false);
+     // each slot keeps its segment (carries, Engram tail, position, stash ids)
+     for (segs, row0) |sg, r0| {
+         try sw.run(sw.ctx, sg.slot);
+@@ -166,7 +166,7 @@ pub fn finishMulti(f: *Forward, slots: []const u32, out: []Replayed) !void {
+     st.taps_rows = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, segs[0].start, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(m.ids.len), true);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(m.ids.len), segs[0].start, true);
+     for (segs, row0, out[0..slots.len]) |sg, r0, *o| {
+         try sw.run(sw.ctx, sg.slot);
+         f.slot.pending = null;
+@@ -213,7 +213,7 @@ pub fn finish(f: *Forward) !void {
+     st.moe = 0;
+     f.runner.glue = .{ .ctx = f, .run = glueFn };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, t.r0, cs);
+-    if (f.runner.prof) |pr| pr.prefillRows(@intCast(t.m), true);
++    if (f.runner.prof) |pr| try pr.prefillRows(@intCast(t.m), t.r0, true);
+     f.last_rows = 0;
+     // TF_DSV41_PF_4K: the prompt is prefilled, its workspace goes back (TF_DSV41_STREAM_LAZY: and its stream scratch)
+     try k4Release(f);
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index b403b621..ccb13338 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -4,14 +4,15 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const calls = @import("block_calls.zig");
+ const run = @import("run.zig");
++const split = @import("profile_rows.zig");
+ 
+ pub const Profile = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+     path: []const u8,
+     events: std.ArrayList(cuda.Event) = .empty,
+-    /// this window's calls: name and the index of its start event
+-    open: std.ArrayList(struct { name: []const u8, at: usize }) = .empty,
++    /// this window's calls (they outlive it: `end` reads their names and sites) and the index of each one's start event
++    open: std.ArrayList(struct { call: *const calls.Call, at: usize }) = .empty,
+     used: usize = 0,
+     totals: std.StringArrayHashMapUnmanaged(Total) = .empty,
+     windows: u64 = 0,
+@@ -21,6 +22,9 @@ pub const Profile = struct {
+     /// the open window is a prefill segment (beginPrefill): its times go to `pf`
+     prefill: bool = false,
+     pf: Totals = .{},
++    /// the last prefill window's calls (`prefillRows` files them) and every segment's by its size and position
++    seg: split.Segment = .{},
++    splits: split.Splits = .{},
+ 
+     pub const Totals = struct {
+         calls: std.StringArrayHashMapUnmanaged(Total) = .empty,
+@@ -51,8 +55,8 @@ pub const Profile = struct {
+             }
+         }.f,
+         .prefillRows = struct {
+-            fn f(ptr: *anyopaque, rows: u64, tail: bool) void {
+-                self(ptr).prefillRows(rows, tail);
++            fn f(ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void {
++                return self(ptr).prefillRows(rows, start, tail);
+             }
+         }.f,
+         .before = struct {
+@@ -107,16 +111,17 @@ pub const Profile = struct {
+         p.prefill = true;
+     }
+ 
+-    /// The rows the last prefill window covered (`tail`: a CED decoder replay's).
+-    pub fn prefillRows(p: *Profile, rows: u64, tail: bool) void {
++    /// The rows the last prefill window covered, from prompt row `start` (`tail`: a CED decoder replay's).
++    pub fn prefillRows(p: *Profile, rows: u64, start: u64, tail: bool) !void {
+         if (tail) p.pf.tail_rows += rows else p.pf.rows += rows;
++        try p.splits.add(p.gpa, rows, start, tail, &p.seg);
+     }
+ 
+     /// Before a call: its start event on the stream.
+     pub fn before(p: *Profile, s: cuda.Stream, c: *const calls.Call) !void {
+         const at = p.used;
+         try (try p.event()).record(s);
+-        try p.open.append(p.gpa, .{ .name = c.name, .at = at });
++        try p.open.append(p.gpa, .{ .call = c, .at = at });
+     }
+ 
+     /// After a call: its end event.
+@@ -133,41 +138,56 @@ pub const Profile = struct {
+         if (p.prefill) {
+             p.pf.wall_ns += wall;
+             p.pf.windows += 1;
++            p.seg.reset();
++            p.seg.wall_ns = wall;
+         } else {
+             p.wall_ns += wall;
+             p.windows += 1;
+         }
++        const rows = rowsOf(p.open.items);
++        var kb: [256]u8 = undefined;
+         for (p.open.items) |o| {
++            const key = try keyOf(&kb, o.call, if (p.prefill) null else rows);
+             const ms = try p.events.items[o.at].elapsedMs(p.events.items[o.at + 1]);
+             const ns: u64 = @intFromFloat(@max(0.0, ms) * 1e6);
+-            const g = try map.getOrPut(p.gpa, o.name);
++            const g = try map.getOrPut(p.gpa, key);
+             if (!g.found_existing) {
+-                errdefer map.swapRemoveAt(g.index); // the key still borrows the window's name until dupe succeeds
+-                g.key_ptr.* = try p.gpa.dupe(u8, o.name);
++                errdefer map.swapRemoveAt(g.index); // the key still borrows the stack text until dupe succeeds
++                g.key_ptr.* = try p.gpa.dupe(u8, key);
+                 g.value_ptr.* = .{};
+             }
+             g.value_ptr.calls += 1;
+             g.value_ptr.ns += ns;
+             if (p.prefill) p.pf.gpu_ns += ns else p.gpu_ns += ns;
++            if (p.prefill) try p.seg.add(p.gpa, g.key_ptr.*, ns);
+         }
+         p.prefill = false;
+     }
+ 
++    /// The totals as one JSON object.
++    fn write(p: *const Profile, w: *std.Io.Writer) !void {
++        try w.print("{{\"windows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.windows, @as(f64, @floatFromInt(p.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.gpu_ns)) / 1e6 });
++        for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
++        try w.print("}}, \"prefill\": {{\"segments\": {d}, \"rows\": {d}, \"tail_rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.pf.windows, p.pf.rows, p.pf.tail_rows, @as(f64, @floatFromInt(p.pf.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.pf.gpu_ns)) / 1e6 });
++        for (p.pf.calls.keys(), p.pf.calls.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
++        try w.print("}}}}, \"prefill_by_rows\": ", .{});
++        try p.splits.write(w);
++        try w.print("}}\n", .{});
++    }
++
+     /// Writes the totals (JSON) and frees everything.
+     pub fn close(p: *Profile, io: std.Io) void {
+         var w: std.Io.Writer.Allocating = .init(p.gpa);
+         defer w.deinit();
+-        w.writer.print("{{\"windows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.windows, @as(f64, @floatFromInt(p.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.gpu_ns)) / 1e6 }) catch {};
+-        for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| w.writer.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 }) catch {};
+-        w.writer.print("}}, \"prefill\": {{\"segments\": {d}, \"rows\": {d}, \"tail_rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.pf.windows, p.pf.rows, p.pf.tail_rows, @as(f64, @floatFromInt(p.pf.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.pf.gpu_ns)) / 1e6 }) catch {};
+-        for (p.pf.calls.keys(), p.pf.calls.values(), 0..) |k, v, i| w.writer.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 }) catch {};
+-        w.writer.print("}}}}}}\n", .{}) catch {};
++        p.write(&w.writer) catch |e| std.log.err("profile: {s} is incomplete ({t})", .{ p.path, e });
+         if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p.path, .data = w.written() })) |_| {
+             std.log.info("profile: {s} written ({d} windows, {d} prefill segments)", .{ p.path, p.windows, p.pf.windows });
+         } else |e| std.log.err("profile: {s} not written ({t})", .{ p.path, e });
+         for (p.events.items) |*e| e.deinit();
+         p.events.deinit(p.gpa);
+         p.open.deinit(p.gpa);
++        p.splits.deinit(p.gpa);
++        p.seg.calls.deinit(p.gpa);
+         for (p.totals.keys()) |k| p.gpa.free(k);
+         p.totals.deinit(p.gpa);
+         for (p.pf.calls.keys()) |k| p.gpa.free(k);
+@@ -176,8 +196,100 @@ pub const Profile = struct {
+     }
+ };
+ 
++/// The window's rows: the first dimension of the residual streams ("w.x0" / "w.x1"); null when no call names them.
++fn rowsOf(open: anytype) ?i64 {
++    for (open) |o| for (o.call.args) |n| switch (n.arg) {
++        .t => |t| switch (t.role) {
++            .buf => |b| if (b.len == 4 and std.mem.startsWith(u8, b, "w.x") and t.shape.len == 2) return t.shape[0],
++            else => {},
++        },
++        else => {},
++    };
++    return null;
++}
++
++/// The first weight an argument names, without its layer: "s.L12.attn.wq_b.lanes" -> "attn.wq_b.lanes".
++fn siteOf(args: []const calls.Arg) ?[]const u8 {
++    for (args) |a| switch (a) {
++        .t => |t| {
++            const role = switch (t.role) {
++                .weight => |w| w,
++                .buf => |b| if (std.mem.startsWith(u8, b, "s.")) b[2..] else continue,
++                else => continue,
++            };
++            if (role.len < 2 or role[0] != 'L' or !std.ascii.isDigit(role[1])) return role;
++            const dot = std.mem.indexOfScalar(u8, role, '.') orelse return role;
++            return role[dot + 1 ..];
++        },
++        .list => |l| if (siteOf(l)) |s| return s,
++        else => {},
++    };
++    return null;
++}
++
++/// A call's line in the report: "<rows>r <kernel> <weight site>", so one kernel's sites and row counts stay apart.
++fn keyOf(buf: []u8, c: *const calls.Call, rows: ?i64) ![]const u8 {
++    var w: std.Io.Writer = .fixed(buf);
++    if (rows) |r| try w.print("{d:0>2}r ", .{@as(u64, @intCast(r))});
++    try w.writeAll(c.name);
++    if (c.side) try w.writeAll(" (side)");
++    for (c.args) |n| if (siteOf(&.{n.arg})) |s| {
++        try w.print(" {s}", .{s});
++        break;
++    };
++    return w.buffered();
++}
++
++test "profile: a call's line names its rows, kernel and weight site, the layer left out" {
++    const t = std.testing;
++    const x: calls.Arg = .{ .t = .{ .role = .{ .buf = "w.x0" }, .dt = .bf16, .shape = &.{ 6, 20480 }, .stride = &.{ 20480, 1 } } };
++    const w: calls.Arg = .{ .t = .{ .role = .{ .buf = "s.L12.attn.wq_b.lanes" }, .dt = .i32, .shape = &.{4}, .stride = &.{1} } };
++    const g: calls.Arg = .{ .t = .{ .role = .{ .weight = "L3.moe.gate" }, .dt = .bf16, .shape = &.{4}, .stride = &.{1} } };
++    const a: calls.Call = .{ .triton = false, .name = "tf_dsv41_dense3_v1.linear", .args = &.{ .{ .arg = .{ .i = 2 } }, .{ .arg = .{ .list = &.{ x, w } } } } };
++    const b: calls.Call = .{ .triton = false, .name = "tf_dsv41_router_gemv_v2.route", .args = &.{ .{ .arg = x }, .{ .arg = g } } };
++    const open = [_]struct { call: *const calls.Call, at: usize }{ .{ .call = &a, .at = 0 }, .{ .call = &b, .at = 2 } };
++    var buf: [256]u8 = undefined;
++    try t.expectEqual(@as(?i64, 6), rowsOf(&open));
++    try t.expectEqualStrings("06r tf_dsv41_router_gemv_v2.route moe.gate", try keyOf(&buf, &b, 6));
++    try t.expectEqualStrings("tf_dsv41_dense3_v1.linear attn.wq_b.lanes", try keyOf(&buf, &a, null));
++}
++
+ fn nowNs() u64 {
+     var ts: std.c.timespec = undefined;
+     _ = std.c.clock_gettime(.MONOTONIC, &ts);
+     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+ }
++
++test "the profile's file is one JSON object: the decode calls, the prefill's sums, and the prefill by piece size" {
++    const gpa = std.testing.allocator;
++    var p: Profile = .{ .gpa = gpa, .d = undefined, .path = "" };
++    defer {
++        p.totals.deinit(gpa);
++        p.pf.calls.deinit(gpa);
++        p.seg.calls.deinit(gpa);
++        p.splits.deinit(gpa);
++    }
++    try p.totals.put(gpa, "fused", .{ .calls = 40, .ns = 2_000_000 });
++    for ([_][2]u64{ .{ 2048, 0 }, .{ 512, 40960 } }) |x| {
++        p.seg.reset();
++        try p.seg.add(gpa, "rot", x[0] * 1000);
++        p.seg.wall_ns = x[0] * 1100;
++        const g = try p.pf.calls.getOrPutValue(gpa, "rot", .{});
++        g.value_ptr.calls += 1;
++        g.value_ptr.ns += x[0] * 1000;
++        p.pf.windows += 1;
++        try p.prefillRows(x[0], x[1], false);
++    }
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try p.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    const o = j.value.object;
++    try std.testing.expectEqual(@as(i64, 40), o.get("calls").?.object.get("fused").?.object.get("calls").?.integer);
++    try std.testing.expectEqual(@as(i64, 2560), o.get("prefill").?.object.get("rows").?.integer);
++    const by = o.get("prefill_by_rows").?.array.items;
++    try std.testing.expectEqual(@as(usize, 2), by.len);
++    try std.testing.expectEqual(@as(i64, 512), by[1].object.get("size").?.integer);
++    try std.testing.expectEqual(@as(i64, 32768), by[1].object.get("at").?.integer);
++}
+diff --git a/zig/src/families/deepseek_v41/profile_rows.zig b/zig/src/families/deepseek_v41/profile_rows.zig
+new file mode 100644
+index 00000000..316112b8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/profile_rows.zig
+@@ -0,0 +1,153 @@
++//! TF_DSV41_PROFILE's prefill segments apart by size and position: one bucket a (rows, 32K of context, pass), as JSON.
++
++const std = @import("std");
++
++pub const Total = struct { calls: u64 = 0, ns: u64 = 0 };
++pub const Calls = std.StringArrayHashMapUnmanaged(Total);
++
++/// One segment's calls summed by name (`names`: borrowed, they outlive the splits), its wall and GPU time.
++pub const Segment = struct {
++    calls: Calls = .empty,
++    wall_ns: u64 = 0,
++    gpu_ns: u64 = 0,
++
++    pub fn reset(s: *Segment) void {
++        s.calls.clearRetainingCapacity();
++        s.wall_ns = 0;
++        s.gpu_ns = 0;
++    }
++
++    pub fn add(s: *Segment, gpa: std.mem.Allocator, name: []const u8, ns: u64) !void {
++        const g = try s.calls.getOrPut(gpa, name);
++        if (!g.found_existing) g.value_ptr.* = .{};
++        g.value_ptr.calls += 1;
++        g.value_ptr.ns += ns;
++        s.gpu_ns += ns;
++    }
++};
++
++/// The sizes a planned piece has; another count is filed under the next one up, marked as partial.
++pub const sizes = [_]u64{ 128, 256, 512, 1024, 2048, 4096 };
++pub const span: u64 = 32768;
++
++pub const Key = struct {
++    /// index into `sizes`; sizes.len: more rows than the largest
++    size: u8,
++    /// the count is the size itself, not a shorter piece
++    full: bool,
++    /// the 32K of context the segment starts in
++    at: u32,
++    /// CED's decoder replay, not the encoder's pass
++    tail: bool,
++
++    pub fn of(rows: u64, start: u64, tail: bool) Key {
++        for (sizes, 0..) |s, i| if (rows <= s) return .{ .size = @intCast(i), .full = rows == s, .at = @intCast(start / span), .tail = tail };
++        return .{ .size = sizes.len, .full = false, .at = @intCast(start / span), .tail = tail };
++    }
++};
++
++pub const Bucket = struct { segments: u64 = 0, rows: u64 = 0, wall_ns: u64 = 0, gpu_ns: u64 = 0, calls: Calls = .empty };
++
++pub const Splits = struct {
++    by: std.AutoArrayHashMapUnmanaged(Key, Bucket) = .empty,
++
++    pub fn deinit(s: *Splits, gpa: std.mem.Allocator) void {
++        for (s.by.values()) |*b| b.calls.deinit(gpa);
++        s.by.deinit(gpa);
++    }
++
++    pub fn add(s: *Splits, gpa: std.mem.Allocator, rows: u64, start: u64, tail: bool, seg: *const Segment) !void {
++        const g = try s.by.getOrPut(gpa, .of(rows, start, tail));
++        if (!g.found_existing) g.value_ptr.* = .{};
++        const b = g.value_ptr;
++        for (seg.calls.keys(), seg.calls.values()) |k, v| {
++            const c = try b.calls.getOrPut(gpa, k);
++            if (!c.found_existing) c.value_ptr.* = .{};
++            c.value_ptr.calls += v.calls;
++            c.value_ptr.ns += v.ns;
++        }
++        b.segments += 1;
++        b.rows += rows;
++        b.wall_ns += seg.wall_ns;
++        b.gpu_ns += seg.gpu_ns;
++    }
++
++    /// `[{"size": 512, "full": true, "at": 0, "pass": "encoder", "segments": ..}, ..]`, in order of first use.
++    pub fn write(s: *const Splits, w: *std.Io.Writer) !void {
++        try w.writeAll("[");
++        for (s.by.keys(), s.by.values(), 0..) |k, *b, i| {
++            try w.print("{s}{{\"size\": {d}, \"full\": {}, \"at\": {d}, \"pass\": \"{s}\", \"segments\": {d}, \"rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{
++                if (i == 0) "" else ", ",             if (k.size < sizes.len) sizes[k.size] else 0, k.full,
++                @as(u64, k.at) * span,                if (k.tail) "replay" else "encoder",          b.segments,
++                b.rows,                               ms(b.wall_ns),                                ms(b.gpu_ns),
++            });
++            for (b.calls.keys(), b.calls.values(), 0..) |n, v, j| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (j == 0) "" else ", ", n, v.calls, ms(v.ns) });
++            try w.writeAll("}}");
++        }
++        try w.writeAll("]");
++    }
++};
++
++fn ms(ns: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1e6;
++}
++
++const t = std.testing;
++
++test "segments of two sizes, two positions and the replay are kept apart, and their sums are the whole" {
++    const gpa = t.allocator;
++    var s: Splits = .{};
++    defer s.deinit(gpa);
++    var seg: Segment = .{};
++    defer seg.calls.deinit(gpa);
++    // (rows, start, replay, gateup ns, down ns): 2,048 twice in the first 32K, once past it, 512 beside a writer, a last piece
++    const xs = [_][5]u64{ .{ 2048, 0, 0, 500, 300 }, .{ 2048, 30720, 0, 700, 100 }, .{ 2048, 32768, 0, 900, 50 }, .{ 512, 0, 0, 200, 150 }, .{ 1337, 34816, 0, 400, 80 }, .{ 127, 36000, 1, 30, 20 } };
++    var rows: u64 = 0;
++    var ns: u64 = 0;
++    for (xs) |x| {
++        seg.reset();
++        try seg.add(gpa, "gateup2", x[3]);
++        try seg.add(gpa, "down2", x[4]);
++        try seg.add(gpa, "down2", x[4]);
++        seg.wall_ns = x[3] + 2 * x[4] + 10;
++        try s.add(gpa, x[0], x[1], x[2] == 1, &seg);
++        rows += x[0];
++        ns += x[3] + 2 * x[4];
++    }
++    try t.expectEqual(@as(usize, 5), s.by.count());
++    const first = s.by.get(.of(2048, 0, false)).?;
++    try t.expectEqual(@as(u64, 2), first.segments);
++    try t.expectEqual(@as(u64, 4096), first.rows);
++    try t.expectEqual(@as(u64, 1200), first.calls.get("gateup2").?.ns);
++    try t.expectEqual(Total{ .calls = 4, .ns = 800 }, first.calls.get("down2").?);
++    try t.expectEqual(@as(u64, 2020), first.wall_ns);
++    // a 1,337-row last piece is not counted with the full 2,048-row ones of the same stretch
++    const part = s.by.get(.{ .size = 4, .full = false, .at = 1, .tail = false }).?;
++    try t.expectEqual(@as(u64, 1337), part.rows);
++    try t.expectEqual(@as(u64, 127), s.by.get(.of(100, 40000, true)).?.rows);
++    var r2: u64 = 0;
++    var n2: u64 = 0;
++    for (s.by.values()) |b| {
++        r2 += b.rows;
++        n2 += b.gpu_ns;
++    }
++    try t.expectEqual(rows, r2);
++    try t.expectEqual(ns, n2);
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try s.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    try t.expectEqual(@as(usize, 5), j.value.array.items.len);
++    try t.expectEqual(@as(i64, 32768), j.value.array.items[1].object.get("at").?.integer);
++    try t.expectEqualStrings("replay", j.value.array.items[4].object.get("pass").?.string);
++}
++
++test "no segment: an empty list" {
++    var s: Splits = .{};
++    defer s.deinit(t.allocator);
++    var w: std.Io.Writer.Allocating = .init(t.allocator);
++    defer w.deinit();
++    try s.write(&w.writer);
++    try t.expectEqualStrings("[]", w.written());
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097e..7fb7c1ff 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -17,7 +17,7 @@ pub const Timer = struct {
+     pub const VTable = struct {
+         begin: *const fn (ptr: *anyopaque) void,
+         beginPrefill: *const fn (ptr: *anyopaque) void,
+-        prefillRows: *const fn (ptr: *anyopaque, rows: u64, tail: bool) void,
++        prefillRows: *const fn (ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void,
+         before: *const fn (ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) anyerror!void,
+         after: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
+         end: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
+@@ -30,8 +30,8 @@ pub const Timer = struct {
+     pub fn beginPrefill(t: Timer) void {
+         t.vtable.beginPrefill(t.ptr);
+     }
+-    pub fn prefillRows(t: Timer, rows: u64, tail: bool) void {
+-        t.vtable.prefillRows(t.ptr, rows, tail);
++    pub fn prefillRows(t: Timer, rows: u64, start: u64, tail: bool) !void {
++        return t.vtable.prefillRows(t.ptr, rows, start, tail);
+     }
+     pub fn before(t: Timer, s: cuda.Stream, c: *const calls.Call) !void {
+         return t.vtable.before(t.ptr, s, c);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 45b11830..1c2e22ff 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -128,6 +128,10 @@ pub const Served = struct {
+             cal.source = .measured;
+             if (cal.path) |p| gpa.free(p);
+             cal.path = got.path;
++            if (try calib_env.fixedTable(gpa, io, knobs)) |fixed| {
++                cal.deinit(gpa);
++                cal = fixed;
++            }
+         }
+         s.costs = cal.costs;
+         std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index e3506965..4760959b 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -21,6 +21,8 @@ test {
+     _ = @import("mhc_pfdec_test.zig");
+     _ = @import("kv_glue_emit_test.zig");
+     _ = @import("pf4k_test.zig");
++    _ = @import("profile_rows.zig");
++    _ = @import("profile.zig");
+     _ = @import("pftbo_test.zig");
+     _ = @import("pfovl_test.zig");
+     _ = @import("streamrb_test.zig");

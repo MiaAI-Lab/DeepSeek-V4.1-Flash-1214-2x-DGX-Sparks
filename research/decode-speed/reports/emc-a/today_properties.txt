@@ -1,0 +1,19 @@
+200 requests, 8 starts: A1 A2 B1 B2 H1 H2 S1 S2
+warm       32 replies,   1 different texts, 1 of them in every start
+W1/1       24 replies,   3 different texts, 3 of them in every start
+W1/2       48 replies,  11 different texts, 3 of them in every start
+W1/4       96 replies,  63 different texts, 0 of them in every start
+W1/1 replies by rep: {'0': ['11ee23e51cee'], '1': ['55af92df5df0'], '2': ['58bc1a07f86a']}
+W1/2: 8 of 24 replies to a prompt as long as the solo one are byte for byte its reply (the file has no seeds)
+W1/2: 3 of 6 requests gave more than one text over the 8 starts
+W1/4: 0 of 24 replies to a prompt as long as the solo one are byte for byte its reply (the file has no seeds)
+W1/1 speed by reply: 63.12, 68.73, 60.95 tokens/s, median 63.1 (the quoted figure); all tokens over all time, as a log counts: 64.1
+the three texts spread by 6.2%: two settings with 200 texts each differ by +-0.62% by chance
+  A1: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.941 s, ms a round 35.20
+  A2: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.947 s, ms a round 35.23
+  B1: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.970 s, ms a round 35.31
+  B2: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.921 s, ms a round 35.12
+  H1: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.910 s, ms a round 35.08
+  H2: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.944 s, ms a round 35.21
+  S1: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.947 s, ms a round 35.23
+  S2: rounds 254, drafted 495, accepted 319, tokens 576, decode 8.931 s, ms a round 35.16

@@ -1,0 +1,95 @@
+M local tokenizer, no special tokens. Sorted files: first 2/3 by file train, rest test; no crossing boundaries.
+  notes files 62 train 198468 tokens, test 82048 tokens in 21 files
+  Zig files 150 train 397213 tokens, test 166938 tokens in 50 files
+C archived commit row/keep frequencies, independent of test texts: {2: 0.3263214670981661, 3: 0.4110032362459547, 4: 0.25836030204962246, 5: 0.002696871628910464, 6: 0.0016181229773462784} {1: 0.3106796116504854, 2: 0.3344120819848975, 3: 0.20819848975188782, 4: 0.14401294498381878, 5: 0.0016181229773462784, 6: 0.0010787486515641855}
+C bytes per ID residual, each site, both sites with one residual: 10240 33888 78016
+C site matrices skipped, T and D: 19824640 16056320
+G one W3 draft/verification, IDs distributed like these texts incl rejected rows; no prefetch for either entry.
+G pilot: use fixed-p6 W3 3.279 ms for miss replay; no extra gather, staging, overlap or graph penalty.
+C pilot 128 panels/rank: net MB,ms if h=0.8/0.9/1; h required at overhead 0/0.1/0.25 ms
+  0.8 -> 76.166 MB, +0.1464 ms; 0.00 ms cost -> 0.7554 hit required
+  0.9 -> 130.734 MB, +0.4743 ms; 0.10 ms cost -> 0.7859 hit required
+  1.0 -> 185.303 MB, +0.8022 ms; 0.25 ms cost -> 0.8316 hit required
+G joint pilot stress: remove ranks 16..20, add 21..25; shared Gumbels across old/new races.
+  G Zipf exponent, C survival given winner retained, M CPU Monte Carlo, M unconditional agreement
+   0 0.8000 0.8001 0.6002
+   1 0.9428 0.9432 0.8691
+   2 0.9940 0.9942 0.9847
+Train notes, held-out notes
+  C entries/MB incl u16 index | M anchor (also DS with noise), whole windows R2/3/4, mix | C MB,ms/pair
+    2048  160.035 |  84.8%  73.0%  63.9%  56.3%  64.8% | 12.768 + 13.497 = 26.265 0.1137
+    4096  319.812 |  91.8%  84.8%  78.7%  73.3%  79.3% | 15.611 + 14.619 = 30.230 0.1309
+    8192  639.366 |  96.5%  93.3%  90.4%  87.6%  90.6% | 17.844 + 15.365 = 33.209 0.1438
+   16384 1278.473 |  97.4%  95.0%  92.8%  90.6%  92.9% | 18.302 + 15.515 = 33.818 0.1464
+  C direct mapped 8192 slots/site incl tags, separate residuals: 723.059 MB.
+  G rejected IDs; flush each file | M windows, T/D hits | C MB/ms incl fills | same stream frozen T/D, MB/ms
+    train False | 37691 0.691 0.840 | 26.92 0.1166 | 0.926 0.966 33.62 0.1455
+    train True | 37691 0.399 0.595 | 17.19 0.0744 | 0.926 0.966 33.62 0.1455
+    uniform False | 37691 0.290 0.840 | 18.98 0.0822 | 0.433 0.966 23.92 0.1036
+  C pilot panels/rank, MB | M in pilot, all kept IDs in pilot (synthetic windows) | C hit needed, ms if h=90%
+     32  15.729 |  64.0%  42.0% |  69.3% 0.679
+     96  47.186 |  80.4%  63.8% |  73.5% 0.542
+    128  62.915 |  85.1%  71.5% |  75.5% 0.474
+    192  94.372 |  91.0%  82.0% |  79.7% 0.338
+  G fixed 32 dynamic panels/rank: last 29 distinct nonstatic + all <=3 proposal IDs; U_D=6.
+  static | M proxy bonus coverage for keep 1..4 | C weighted coverage | G slope 0/1/2: C h, net MB/ms
+     32 | 0.724 0.724 0.725 0.726 | 0.7246 | 0.457  -79.3/-0.841 | 0.639   19.6/-0.247 | 0.715   61.4/+0.005
+     64 | 0.801 0.802 0.802 0.802 | 0.8015 | 0.506  -68.6/-0.750 | 0.706   40.8/-0.092 | 0.791   87.1/+0.186
+     96 | 0.850 0.850 0.850 0.850 | 0.8501 | 0.537  -67.6/-0.717 | 0.749   48.5/-0.020 | 0.839   97.5/+0.275
+    128 | 0.887 0.887 0.887 0.887 | 0.8869 | 0.560  -70.6/-0.709 | 0.782   50.4/+0.018 | 0.875  101.6/+0.326
+Train Zig, held-out Zig
+  C entries/MB incl u16 index | M anchor (also DS with noise), whole windows R2/3/4, mix | C MB,ms/pair
+    2048  160.035 |  91.6%  84.6%  78.6%  73.2%  79.1% | 15.587 + 14.581 = 30.168 0.1306
+    4096  319.812 |  96.3%  93.0%  89.9%  87.0%  90.1% | 17.751 + 15.334 = 33.085 0.1432
+    8192  639.366 |  98.5%  97.1%  95.7%  94.5%  95.8% | 18.875 + 15.686 = 34.561 0.1496
+   16384 1278.473 |  98.8%  97.6%  96.5%  95.4%  96.6% | 19.022 + 15.731 = 34.753 0.1504
+  C direct mapped 8192 slots/site incl tags, separate residuals: 723.059 MB.
+  G rejected IDs; flush each file | M windows, T/D hits | C MB/ms incl fills | same stream frozen T/D, MB/ms
+    train False | 76683 0.846 0.927 | 31.39 0.1359 | 0.969 0.985 34.77 0.1505
+    train True | 76683 0.587 0.740 | 23.25 0.1007 | 0.969 0.985 34.77 0.1505
+    uniform False | 76683 0.375 0.927 | 22.05 0.0955 | 0.458 0.985 24.71 0.1070
+  C pilot panels/rank, MB | M in pilot, all kept IDs in pilot (synthetic windows) | C hit needed, ms if h=90%
+     32  15.729 |  69.6%  49.4% |  69.3% 0.679
+     96  47.186 |  84.9%  71.6% |  73.5% 0.542
+    128  62.915 |  88.4%  77.4% |  75.5% 0.474
+    192  94.372 |  93.0%  85.7% |  79.7% 0.338
+  G fixed 32 dynamic panels/rank: last 29 distinct nonstatic + all <=3 proposal IDs; U_D=6.
+  static | M proxy bonus coverage for keep 1..4 | C weighted coverage | G slope 0/1/2: C h, net MB/ms
+     32 | 0.845 0.846 0.846 0.847 | 0.8459 | 0.534  -37.6/-0.590 | 0.745   77.9/+0.104 | 0.835  126.7/+0.397
+     64 | 0.897 0.898 0.898 0.898 | 0.8976 | 0.567  -35.5/-0.551 | 0.791   87.0/+0.185 | 0.886  138.8/+0.497
+     96 | 0.927 0.927 0.928 0.928 | 0.9275 | 0.586  -40.9/-0.557 | 0.817   85.7/+0.204 | 0.916  139.2/+0.525
+    128 | 0.947 0.947 0.947 0.947 | 0.9471 | 0.598  -49.8/-0.584 | 0.835   79.4/+0.192 | 0.935  134.1/+0.521
+Train Zig, held-out notes
+  C entries/MB incl u16 index | M anchor (also DS with noise), whole windows R2/3/4, mix | C MB,ms/pair
+    2048  160.035 |  65.1%  43.5%  30.4%  21.8%  32.4% |  6.379 + 10.367 = 16.746 0.0725
+    4096  319.812 |  75.5%  58.1%  45.5%  36.2%  47.1% |  9.287 + 12.016 = 21.303 0.0922
+    8192  639.366 |  86.3%  74.9%  65.4%  57.3%  66.3% | 13.065 + 13.740 = 26.805 0.1160
+   16384 1278.473 |  90.5%  82.0%  74.5%  67.9%  75.2% | 14.808 + 14.411 = 29.220 0.1265
+  C pilot panels/rank, MB | M in pilot, all kept IDs in pilot (synthetic windows) | C hit needed, ms if h=90%
+     32  15.729 |  55.8%  33.1% |  69.3% 0.679
+     96  47.186 |  73.6%  53.9% |  73.5% 0.542
+    128  62.915 |  78.5%  61.0% |  75.5% 0.474
+    192  94.372 |  86.4%  73.8% |  79.7% 0.338
+  G fixed 32 dynamic panels/rank: last 29 distinct nonstatic + all <=3 proposal IDs; U_D=6.
+  static | M proxy bonus coverage for keep 1..4 | C weighted coverage | G slope 0/1/2: C h, net MB/ms
+     32 | 0.710 0.711 0.712 0.712 | 0.7110 | 0.449  -84.1/-0.869 | 0.627   13.0/-0.286 | 0.702   54.1/-0.039
+     64 | 0.774 0.775 0.775 0.775 | 0.7746 | 0.489  -77.8/-0.806 | 0.683   27.9/-0.170 | 0.765   72.6/+0.099
+     96 | 0.820 0.821 0.821 0.821 | 0.8206 | 0.518  -77.7/-0.778 | 0.723   34.3/-0.105 | 0.810   81.6/+0.179
+    128 | 0.859 0.859 0.859 0.860 | 0.8593 | 0.542  -80.1/-0.766 | 0.757   37.1/-0.062 | 0.848   86.7/+0.236
+Train notes, held-out Zig
+  C entries/MB incl u16 index | M anchor (also DS with noise), whole windows R2/3/4, mix | C MB,ms/pair
+    2048  160.035 |  52.1%  31.7%  19.7%  12.8%  21.8% |  4.297 +  8.296 = 12.593 0.0545
+    4096  319.812 |  63.5%  45.2%  32.1%  23.3%  34.0% |  6.705 + 10.118 = 16.823 0.0728
+    8192  639.366 |  78.0%  62.7%  50.5%  40.9%  51.9% | 10.224 + 12.418 = 22.642 0.0980
+   16384 1278.473 |  89.4%  80.3%  72.2%  64.9%  72.9% | 14.362 + 14.242 = 28.604 0.1238
+  C pilot panels/rank, MB | M in pilot, all kept IDs in pilot (synthetic windows) | C hit needed, ms if h=90%
+     32  15.729 |  61.7%  39.8% |  69.3% 0.679
+     96  47.186 |  79.1%  62.2% |  73.5% 0.542
+    128  62.915 |  82.6%  67.6% |  75.5% 0.474
+    192  94.372 |  88.5%  77.4% |  79.7% 0.338
+  G fixed 32 dynamic panels/rank: last 29 distinct nonstatic + all <=3 proposal IDs; U_D=6.
+  static | M proxy bonus coverage for keep 1..4 | C weighted coverage | G slope 0/1/2: C h, net MB/ms
+     32 | 0.826 0.826 0.827 0.827 | 0.8263 | 0.522  -44.3/-0.630 | 0.728   68.5/+0.047 | 0.816  116.2/+0.334
+     64 | 0.880 0.880 0.880 0.881 | 0.8802 | 0.556  -41.5/-0.587 | 0.776   78.7/+0.135 | 0.869  129.5/+0.440
+     96 | 0.907 0.907 0.907 0.908 | 0.9072 | 0.573  -47.9/-0.599 | 0.800   75.9/+0.145 | 0.895  128.3/+0.459
+    128 | 0.928 0.928 0.928 0.928 | 0.9280 | 0.586  -56.4/-0.624 | 0.818   70.2/+0.137 | 0.916  123.8/+0.459

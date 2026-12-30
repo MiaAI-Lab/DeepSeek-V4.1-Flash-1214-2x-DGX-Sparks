@@ -1,0 +1,566 @@
+Subject: [PATCH] dsv41: Join the residual on eligible cached CED prefills
+
+diff --git a/zig/src/families/deepseek_v41/ced.zig b/zig/src/families/deepseek_v41/ced.zig
+index 54704e2c..fa752167 100644
+--- a/zig/src/families/deepseek_v41/ced.zig
++++ b/zig/src/families/deepseek_v41/ced.zig
+@@ -51,6 +51,61 @@ pub fn savePoint(n: u64, cached: u64) ?u64 {
+ 
+ pub const Stash = ft.Stash;
+ 
++/// A single resumed encoder segment ending just past its final 16-token checkpoint.
++/// start and end are absolute positions. The verify token is never part of this range.
++pub fn joinTail(start: u64, end: u64, rows: u64, window: u64) u32 {
++    if (start < session_min or start % grid != 0 or end <= start or end - start > rows) return 0;
++    const tail = end % grid;
++    if (tail == 0 or tail > window or end - tail <= start) return 0;
++    return @intCast(tail);
++}
++
++/// A staged encoder must copy the union of the windows at the save point and at the live end.
++pub fn stageLo(lo: u64, trailing: u32) u64 {
++    return lo -| trailing;
++}
++
++/// The extra SWA rows are live in the running slot but must not enter the saved prompt.
++pub fn maskFuture(bytes: []u8, window: usize, at: u64, trailing: u32) !void {
++    const rows = 2 * window;
++    if (window == 0 or trailing > window or bytes.len % rows != 0) return error.BadWindow;
++    const stride = bytes.len / rows;
++    for (0..trailing) |j| {
++        const offset = ((at + j) % rows) * stride;
++        @memset(bytes[offset..][0..stride], 0);
++    }
++}
++
++test "joined prefill retains both windows and publishes only the aligned prefix" {
++    const t = std.testing;
++    for ([_]u64{ 64, 128, 95776 }) |start| {
++        for ([_]u64{ 16, 112, 128, 144, 384, 400, 416, 2032 }) |prefix| {
++            const cut = start + prefix;
++            for (0..16) |n| {
++                const end = cut + n;
++                const tail = joinTail(start, end, 2048, 128);
++                try t.expectEqual(@as(u32, @intCast(n)), tail);
++                try t.expectEqual(@as(?u64, cut), savePoint(end + 1, start));
++                const lo = stageLo(end -| 128, tail);
++                try t.expectEqual(cut -| 128, lo);
++                try t.expect(end - lo <= 256);
++                var snap: [256 * 2]u8 = @splat(17);
++                try maskFuture(&snap, 128, cut, tail);
++                for (lo..end) |pos| {
++                    const at = (pos % 256) * 2;
++                    const want: u8 = if (pos < cut) 17 else 0;
++                    try t.expectEqual(want, snap[at]);
++                    try t.expectEqual(want, snap[at + 1]);
++                }
++            }
++        }
++    }
++    try t.expectEqual(@as(u32, 0), joinTail(0, 799, 2048, 128));
++    try t.expectEqual(@as(u32, 0), joinTail(65, 799, 2048, 128));
++    try t.expectEqual(@as(u32, 0), joinTail(64, 79, 2048, 128));
++    try t.expectEqual(@as(u32, 0), joinTail(64, 64 + 2049, 2048, 128));
++}
++
+ /// A suffix rule: how many rows the decoder's first layer consumes, and whether those rows are the full forward's.
+ pub const Rule = struct { rows: u32, exact: bool };
+ 
+@@ -261,3 +316,26 @@ test "CED restore or rewind cannot reuse stale rows before the replacement segme
+         try t.expectEqualSlices(u32, &replacement, &got);
+     }
+ }
++
++test "joined CED save and live replay keep independent 127-row tails across ring wrap" {
++    const start = 95776;
++    var ids: [keep + 416]u32 = undefined;
++    for (&ids, 0..) |*id, i| id.* = @intCast(start - keep + i);
++    var got: [keep]u32 = undefined;
++    for ([_]usize{ 16, 112, 128, 400 }) |prefix| {
++        for (1..16) |extra| {
++            const cut = start + prefix;
++            var live = Stash{};
++            live.extend(start - keep, ids[0..keep]);
++            live.extend(start, ids[keep..][0..prefix]);
++            const snap = live;
++            live.extend(cut, ids[keep + prefix ..][0..extra]);
++            try std.testing.expect(snap.covers(cut - keep, cut));
++            snap.tail(cut - keep, cut, &got);
++            try std.testing.expectEqualSlices(u32, ids[prefix..][0..keep], &got);
++            try std.testing.expect(live.covers(cut + extra - keep, cut + extra));
++            live.tail(cut + extra - keep, cut + extra, &got);
++            try std.testing.expectEqualSlices(u32, ids[prefix + extra ..][0..keep], &got);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..ab9d934c 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,8 +227,10 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        const join_ced = try @import("sys").environment.read(bool, "TF_DSV41_PF_CED_JOIN", false);
++        const wire = protocol.prefillWire(vision.images, vision.bias, join_ced);
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_PF_CED_JOIN must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -353,6 +355,7 @@ pub const Model = struct {
+             m.f.opts.limit = c;
+             m.f.opts.rope_rows = c + 2048;
+         }
++        m.f.join_ced = join_ced;
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..31218771 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 154, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 16c0000e..df16c50b 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -53,6 +53,8 @@ pub const Forward = struct {
+     arena: std.heap.ArenaAllocator,
+     programs: std.AutoHashMapUnmanaged(u32, []const calls.Call) = .empty,
+     slot: Slot = .{},
++    join_ced: bool = false,
++    joined_rows: u32 = 0, // nonzero only for a single joined encoder operation
+     transaction: @import("cuda_transaction.zig").Transaction = .{},
+     /// pinned staging of the window's token ids, and their device copy (int64, the embedding step reads them)
+     ids_stage: hs.Stage = .{},
+@@ -254,6 +256,19 @@ pub const Forward = struct {
+         try ahead.appendSlice(f.gpa, next);
+     }
+ 
++    /// One encoder pass, with a prompt snapshot at the grid point just before its end.
++    pub fn prefillJoined(f: *Forward, ids: []const u32) !void {
++        if (!f.join_ced or f.joined_rows != 0 or f.sess == null or f.front_stage or
++            f.stage_rank != null or f.multi != null or f.vision != null or f.opts.pf_tbo or
++            f.opts.prefill_rows <= 0 or !(try hooks.prefill()).replaying(f)) return error.BadWindow;
++        const end = std.math.add(u64, f.slot.pos, ids.len) catch return error.BadWindow;
++        const tail = @import("ced.zig").joinTail(f.slot.pos, end, @intCast(f.opts.prefill_rows), f.cfg.window);
++        if (tail == 0) return error.BadWindow;
++        f.joined_rows = tail;
++        defer f.joined_rows = 0;
++        try f.prefill(ids);
++    }
++
+     /// The prompt `ids` from the slot's position: segments kept whole, a tail of at most 16 rows as decode windows.
+     pub fn prefill(f: *Forward, ids: []const u32) !void {
+         if (f.slot.pending != null) return error.BadWindow;
+@@ -267,9 +282,11 @@ pub const Forward = struct {
+             var at: usize = 0;
+             while (at < ids.len) : (at += frame) {
+                 const m = @min(frame, ids.len - at);
+-                msg[0] = op_prefill;
++                // Joined segments fit one frame. Include the absolute start so a stale follower refuses it.
++                if (f.joined_rows > 0 and ids.len > frame) return error.BadWindow;
++                msg[0] = if (f.joined_rows > 0) fwd_follow.op_ced_join else op_prefill;
+                 msg[1] = @intCast(ids.len);
+-                msg[2] = @intCast(at);
++                msg[2] = if (f.joined_rows > 0) @intCast(f.slot.pos) else @intCast(at);
+                 for (ids[at .. at + m], msg[3 .. 3 + m]) |t, *y| y.* = t;
+                 try f.link.?.send(msg[0 .. 3 + m]);
+             }
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 02d99713..e76e5fdf 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -34,6 +34,8 @@ pub const op_tree_drop: i64 = 20;
+ /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
+ pub const op_ced_finish: i64 = 44;
+ pub const op_sess_prompt: i64 = 45;
++/// [op, rows, start, ids...] is one replay encoder segment with an internal prompt save.
++pub const op_ced_join: i64 = 46;
+ /// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+ pub const op_sess_admit: i64 = 48;
+ /// 49: [op, id, position, key words, ids...] a resume inside entry `id`, whose position is given, after `ids`
+@@ -268,6 +270,16 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             try picks.resize(f.gpa, @intCast(msg[1]));
+             try f.greedy(picks.items);
+         },
++        op_ced_join => {
++            if (msg.len < 4 or msg[1] != msg.len - 3 or msg[2] != f.slot.pos or
++                msg[1] > f.opts.prefill_rows) return error.BadPlan;
++            prompt.clearRetainingCapacity();
++            for (msg[3..]) |id| {
++                if (id < 0 or id > std.math.maxInt(i32)) return error.BadPlan;
++                try prompt.append(f.gpa, @intCast(id));
++            }
++            try f.prefillJoined(prompt.items);
++        },
+         op_prefill => {
+             const total: usize = @intCast(msg[1]);
+             const at: usize = @intCast(msg[2]);
+@@ -387,13 +399,13 @@ fn recoverable(op: i64, err: anyerror) bool {
+     if (err == error.MissingTritonVariant) return true;
+     if (err != error.PoolExhausted) return false;
+     return switch (op) {
+-        op_window, op_prefill, op_pf_multi, @import("slots.zig").op_rows => true,
++        op_window, op_prefill, op_ced_join, op_pf_multi, @import("slots.zig").op_rows => true,
+         else => false,
+     };
+ }
+ test "follower refusals: only agreed pre-launch pool operations continue; device and transport errors remain fatal" {
+     const t = std.testing;
+-    for ([_]i64{ op_window, op_prefill, op_pf_multi, @import("slots.zig").op_rows }) |op| {
++    for ([_]i64{ op_window, op_prefill, op_ced_join, op_pf_multi, @import("slots.zig").op_rows }) |op| {
+         try t.expect(recoverable(op, error.PoolExhausted));
+         for ([_]anyerror{ error.CudaFailed, error.CudaContextLost, error.BackendFailed, error.PeerFailed, error.Timeout }) |err|
+             try t.expect(!recoverable(op, err));
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 394d2d4e..7c96dbb7 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -496,6 +496,12 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+         return e;
+     };
+     const cs = if (big) try block_prefill.ownCallsKeep(a, plain, K4.tag, &st.k4ws.keep) else plain;
++    if (f.joined_rows != 0 and (!replay or big or ids.len != st.ids.items.len or cs.len == 0 or
++        !std.mem.eql(u8, cs[cs.len - 1].name, "glue.ced_stash"))) return error.BadWindow;
++    if (f.joined_rows != 0) {
++        const sess = f.sess orelse return error.BadWindow;
++        if (sess.reserve) |reserve_ids| try reserve_ids(sess.ptr, ids);
++    }
+     if (big) try k4Acquire(f);
+     // the glue reads the ids (embedding, Engram) and the pending window (positions)
+     f.ids = ids;
+@@ -515,9 +521,29 @@ fn segmentPart(f: *Forward, ids: []const u32, head: bool, part: block_prefill.Pa
+     };
+     try longpf.window(&st.long, f.gpa, f.runner, f.kv, start, cs);
+     if (f.runner.prof) |pr| try pr.prefillRows(@intCast(n), start, false);
+-    if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
+-    // replay.encode: the stash's ids follow its rows (a segment that does not continue it starts it over)
+-    if (replay) f.slot.ced.extend(start, ids);
++    if (f.joined_rows > 0) {
++        const sess = f.sess orelse return error.BadWindow;
++        const cut = n - f.joined_rows;
++        // Commit the aligned prefix from its own last projection row. While f.quiet is
++        // set each rank snapshots locally, without a second op_sess_prompt on the link.
++        f.slot.pending = .{ .start = start, .n = cut };
++        try commit(f, cut);
++        f.slot.ced.extend(start, ids[0..cut]);
++        try sess.prompt(sess.ptr);
++
++        // The slot ring already contains both SWA windows. Only now can the new
++        // stash rows overwrite the oldest rows of the saved 127-row replay cone.
++        f.slot.pending = .{ .start = start, .n = n };
++        try pf_glue.stashRange(f, f.runner, &cs[cs.len - 1], true, cut, n);
++        f.ids = ids[cut..];
++        defer f.ids = ids;
++        f.slot.pending = .{ .start = start + cut, .n = f.joined_rows };
++        try pf_finish.commitAt(f, f.joined_rows, cut);
++        f.slot.ced.extend(start + cut, ids[cut..]);
++    } else {
++        if (big) try commitRoles(f, n, 0, K4.tag, n) else try commit(f, n);
++        if (replay) f.slot.ced.extend(start, ids);
++    }
+     f.last_rows = if (replay) 0 else n;
+     st.taps_at = start;
+     st.taps_rows = if (replay) 0 else n;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62..a88b2048 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -45,11 +45,19 @@ pub fn runPositions(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
+ /// ced_stash (`store`): a segment's last rows into the ring at row p % ring; ced_load: ring rows back to rows 0 .. n.
+ pub fn stashCopy(f: *Forward, r: *run.Runner, c: *const calls.Call, store: bool) !void {
+     const p = f.slot.pending orelse return error.BadGlue;
++    const n = if (store) p.n - f.joined_rows else p.n;
++    return stashRange(f, r, c, store, 0, n);
++}
++
++/// [row0, end) in the original encoder buffers. Source offsets remain relative to the full pass.
++pub fn stashRange(f: *Forward, r: *run.Runner, c: *const calls.Call, store: bool, row0: u32, end: u32) !void {
++    const p = f.slot.pending orelse return error.BadGlue;
++    if (row0 >= end or end > p.n) return error.BadGlue;
+     if (f.pf_stash) |h| try h.run(h.ctx); // the ring holds this slot's rows (slots.zig swaps it lazily)
+     const x = c.args;
+     if (x.len != 2 * ced.roles.len) return error.BadGlue;
+-    const k: u64 = @min(p.n, ced.ring);
+-    const a0: u64 = p.start + p.n - k;
++    const k: u64 = @min(end - row0, ced.ring);
++    const a0: u64 = p.start + end - k;
+     var sp: [2]ced.Span = undefined;
+     for (0..ced.roles.len) |j| {
+         const t = x[j].arg.t;
+@@ -220,7 +228,8 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         // blocks.stage_rows(dst, dst_ring, src, src_ring, lo, hi), a tensor at a time (values, scales)
+         const dst_ring: usize = @intCast(x[2].arg.i);
+         const src_ring: usize = @intCast(x[5].arg.i);
+-        const lo: u64 = @intCast(x[6].arg.i);
++        const low: u64 = @intCast(x[6].arg.i);
++        const lo = if (f.joined_rows > 0 and eql(u8, step, "stage_out")) ced.stageLo(low, f.joined_rows) else low;
+         const hi: u64 = @intCast(x[7].arg.i);
+         for (0..2) |j| {
+             const dst = x[j].arg.t;
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 203599bb..9bed2c98 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -278,6 +278,7 @@ pub const Seq = struct {
+     done: u64, // prompt tokens in the slot's state (prefill progress)
+     cached: u64 = 0, // the tokens its saved prefix gave it at admission
+     save_at: ?u64, // the replay point still to snapshot at
++    join_rows: u64 = 0, // target can snapshot inside its final text encoder pass
+     decoding: bool = false,
+     long: bool = false,
+     price: ?Price = null,
+@@ -302,7 +303,8 @@ pub const Seq = struct {
+ /// The most mark rows a sequence carries (kv/marks.zig max_cuts).
+ pub const max_cuts: usize = 8;
+ 
+-/// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
++/// A save is at the aligned end, or the last grid point inside a joined final piece.
++/// A damaged entry's planned piece does not run.
+ pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+ 
+ pub const Counts = struct {
+@@ -533,11 +535,16 @@ pub const Planner = struct {
+             if (x == oldest) reserved = 0;
+             const spend = budget -| reserved;
+             if (spend == 0) continue;
+-            const end = pieceEnd(x.done, x.target(), spend, grid);
++            var end = pieceEnd(x.done, x.target(), spend, grid);
+             // pieceEnd normally guarantees one grid step, even if it would
+             // consume the rows that this round has set aside for the oldest.
+             if (reserved != 0 and end - x.done > spend) continue;
+             const save = x.save_at != null and end == x.save_at.?;
++            // Spend only this request's remaining allowance. Keep the original save bit:
++            // the target publishes the grid point before committing the residual.
++            if (save and left <= x.join_rows and x.cached >= 64 and !x.damaged and x.n_cuts == 0 and
++                x.done % grid == 0 and left <= spend and end == snapshotPoint(x.n))
++                end = x.n - 1;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+             budget -|= end - x.done;
+@@ -772,3 +779,38 @@ test "TF_DSV41_PREFILL_OWE_ALONE: a long prompt read alone keeps going when a sh
+         try t.expect(if (owe) rounds >= 200 else rounds == 1);
+     }
+ }
++
++test "CED join charges the full piece, keeps the aligned save, and respects cuts and the row budget" {
++    const t = std.testing;
++    const cached = 95776;
++    const cut = cached + 400;
++    for (0..16) |tail| {
++        for (0..6) |arm| {
++            const limit: u64 = if (arm == 1) 400 else 512;
++            var p = Planner.init(t.allocator, .{ .rows = limit });
++            defer p.deinit();
++            var out: std.ArrayList(Piece) = .empty;
++            defer out.deinit(t.allocator);
++            var finals: std.ArrayList(usize) = .empty;
++            defer finals.deinit(t.allocator);
++            try p.seqs.append(t.allocator, .{
++                .key = 1,
++                .n = cut + tail + 1,
++                .submitted = 0,
++                .done = cached,
++                .cached = if (arm == 3) 0 else cached,
++                .save_at = cut,
++                .join_rows = if (arm == 2) 400 else 512,
++                .damaged = arm == 5,
++            });
++            if (arm == 4) p.setCuts(1, &.{cached + 384});
++            try p.plan(null, &out, &finals);
++            try t.expectEqual(@as(usize, 1), out.items.len);
++            const want: u64 = if (arm == 4) cached + 384 else if (arm == 0) cut + tail else cut;
++            try t.expectEqual(want, out.items[0].end);
++            try t.expectEqual(arm != 4, out.items[0].save);
++            try t.expectEqual(arm != 5, out.items[0].run);
++            try t.expectEqual(@as(usize, @intFromBool(arm != 5 and want == cut + tail)), finals.items.len);
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 8cdd5d76..ad06fde8 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -183,6 +183,7 @@ pub const SchedHost = struct {
+     fn began(ctx: *anyopaque, key: usize, damaged: bool) void {
+         const h = self(ctx);
+         _ = h.admits.remove(key);
++        if (h.p.seq(key)) |x| x.join_rows = if (damaged) 0 else h.gt.joinRowsBegun();
+         h.p.setCuts(key, h.gt.takeBegunCuts());
+         if (damaged) h.p.damaged(key);
+     }
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..08c03c32 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,14 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// Bit 2 advertises support for op_ced_join. Leave the original image frame intact when off.
++pub fn prefillWire(images: bool, bias: bool, join_ced: bool) [2]i64 {
++    var wire = imageWire(images, bias);
++    if (join_ced) wire[1] |= 4;
++    return wire;
++}
++
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+@@ -99,11 +107,12 @@ test "session protocol: solo uses no sockets and invalid ranks fail before contr
+     try std.testing.expectError(error.BadSessionProtocolRank, preflight(&plan));
+ }
+ 
+-test "session protocol: ranks with different image settings both refuse; the same settings agree" {
++test "session protocol: ranks with different image or CED settings both refuse; the same settings agree" {
+     const t = std.testing;
+     try t.expect(!std.mem.eql(i64, &imageWire(true, true), &imageWire(true, false)));
+     try t.expect(!std.mem.eql(i64, &imageWire(true, false), &imageWire(false, false)));
+-    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |other| {
++    try t.expectEqualDeep(imageWire(true, true), prefillWire(true, true, false));
++    for ([_][3]bool{ .{ true, true, false }, .{ true, false, false }, .{ false, false, false }, .{ true, true, true } }) |other| {
+         const listener = try tp.bootstrap.testListener();
+         defer tp.sock.close(listener.fd);
+         const deadline = tp.sock.nowNs() + timeout_ns;
+@@ -118,10 +127,10 @@ test "session protocol: ranks with different image settings both refuse; the sam
+         var follower = tp.planlink.PlanLink.init(1, 2, follower_fds);
+         defer follower.close();
+         var result: [2]?anyerror = .{ null, null };
+-        const thread = try std.Thread.spawn(.{}, run, .{ &follower, imageWire(other[0], other[1]), &result[1] });
++        const thread = try std.Thread.spawn(.{}, run, .{ &follower, prefillWire(other[0], other[1], other[2]), &result[1] });
+         run(&root, imageWire(true, true), &result[0]);
+         thread.join();
+-        const expected: ?anyerror = if (other[0] and other[1]) null else error.SessionProtocolMismatch;
++        const expected: ?anyerror = if (other[0] and other[1] and !other[2]) null else error.SessionProtocolMismatch;
+         for (result) |err| try t.expectEqual(expected, err);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 889aaf04..450e1bcd 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -200,6 +200,7 @@ pub const Sessions = struct {
+             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
+             const identity = @import("session_identity.zig");
+             const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
++            if (f.join_ced) h.update("pf-ced-join-v1");
+             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
+             var full: [32]u8 = undefined;
+             h.final(&full);
+@@ -380,6 +381,8 @@ pub const Sessions = struct {
+         for (s.pieces) |pc| {
+             const addr = (r.addressOf(pc.role) orelse return error.Unbound) + s.cur() * pc.stride;
+             try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = addr, .len = pc.len }, 0, p.bytes[at..][0..pc.len]);
++            if (s.f.joined_rows > 0 and rowmode.isRing(pc.role))
++                try ced.maskFuture(p.bytes[at..][0..pc.len], s.f.cfg.window, sl.pos, s.f.joined_rows);
+             at += pc.len;
+         }
+         return p;
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ae458387..f7771c5e 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -78,6 +78,7 @@ pub const GpuTarget = struct {
+     slot_marks: [16]iface.Marks = @splat(.{}),
+     /// TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the request's message cuts (kv/marks.zig); off: one, as before
+     session_marks: bool = false,
++    joined_tails: u64 = 0,
+     /// marks saved (the extra snapshots), for the log line
+     marks_saved: u64 = 0,
+     /// Per-slot prompt in pieces (`begin` to `finish`, `tail` or release): its model rows, session key and vision rows.
+@@ -228,6 +229,29 @@ pub const GpuTarget = struct {
+         return if (finish_) finish(p, slot, ids, sampling, draw) else prefill(p, slot, ids, sampling, draw);
+     }
+ 
++    fn canJoin(t: *const GpuTarget) bool {
++        const f = t.f;
++        if (t.sessions == null or !f.join_ced or t.session_marks or f.opts.world != 2 or f.opts.prefill_rows <= 0 or
++            f.opts.pf_tbo or f.stage_rank != null or f.front_stage or f.cfg.window < ced.grid) return false;
++        const st = pf.state(f);
++        return st.mode == .replay and !st.k4;
++    }
++
++    pub fn joinRowsBegun(t: *const GpuTarget) u64 {
++        const slot = t.begun orelse return 0;
++        const media = &t.slot_media[slot];
++        if (media.images.len != 0 or media.plan.n_cuts != 0 or !t.canJoin()) return 0;
++        return @intCast(t.f.opts.prefill_rows);
++    }
++
++    fn joinFinal(t: *GpuTarget, ids: []const u32) !void {
++        const start = t.f.slot.pos;
++        try t.f.prefillJoined(ids);
++        t.joined_tails += 1;
++        if (!quiet and (t.joined_tails == 1 or t.joined_tails % 256 == 0))
++            std.log.scoped(.dsv41).info("CED joined tails: {d}, start {d}, saved {d}, end {d}", .{ t.joined_tails, start, ced.snapshotPoint(t.f.slot.pos + 1), t.f.slot.pos });
++    }
++
+     // Only the leader sees the client. Stop between complete Forward operations, never while a
+     // follower is still expecting more rows of the same op_prefill. A poll is not a session cut.
+     fn prefillRange(t: *GpuTarget, ids: []const u32, cancel: ?lanes.stream.CancelCheck) !void {
+@@ -335,6 +359,15 @@ pub const GpuTarget = struct {
+             const moved_cuts = cut_buf[0..planned.kept];
+             var from: usize = at;
+             for (moved_cuts) |s_at| {
++                // With a cancellation hook, retain its poll between the save and the next dispatch.
++                if (hints.cancel == null and imgs.len == 0 and planned.saved_final and moved_cuts.len == 1 and
++                    t.canJoin() and ced.joinTail(at, at + sp.prefill, @intCast(t.f.opts.prefill_rows), t.f.cfg.window) != 0 and
++                    s_at == ced.snapshotPoint(eff_ids.len))
++                {
++                    try t.joinFinal(eff_ids[at .. at + sp.prefill]);
++                    from = at + sp.prefill;
++                    break;
++                }
+                 const cut: usize = @intCast(s_at);
+                 if (cut < from or cut > at + sp.prefill) return error.BadMark;
+                 try t.prefillRange(eff_ids[from..cut], hints.cancel);
+@@ -501,6 +534,15 @@ pub const GpuTarget = struct {
+         // (rows by `plan.key`, so a mark past an image holds its picture's words; without a key none passes the image)
+         const cuts = plan.cutsIn(start, end);
+         var from: u64 = start;
++        if (t.f.join_ced and save and end == last and end % ced.grid != 0) {
++            if (cuts.len != 0 or t.slot_media[slot].images.len != 0 or !t.canJoin() or !plan.keeps(ced.snapshotPoint(ids.len)))
++                return error.BadMark;
++            t.joinFinal(ids[start..end]) catch |err| {
++                if (err == error.PoolExhausted) t.abandon(slot);
++                return err;
++            };
++            return;
++        }
+         for (cuts) |c| {
+             if (c == end) break; // the piece's own end: its snapshot below
+             if (c < ced.session_min or !plan.keeps(c)) return error.BadMark;
+@@ -564,6 +606,8 @@ pub const GpuTarget = struct {
+         // a piece through a mark (TF_DSV41_SESSION_MARKS) stops there for its snapshot: one piece at a time. The
+         // round planner ends pieces at marks (kv/sched.zig `setCuts`), so this holds only for a planner without them
+         const marked = for (list) |q| {
++            // A snapshot inside the run needs its slot's live carries and stash.
++            if (t.f.join_ced and q.save and q.end % ced.grid != 0) break true;
+             if (q.slot < t.slot_media.len and (t.slot_media[q.slot].plan.crosses(q.start, q.end) or t.slot_media[q.slot].plan.reads(q.start, q.end))) break true;
+         } else false;
+         if (!marked and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a4b9cca8..75c28823 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -59,6 +59,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DSPARK_EMIT_J", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (J==W) or decoupled FULL Markov emission depth 1..W" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MOE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_CED_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MOE_BF16_Y", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_ROUTER_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_EXACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (bit-exact 2D-tiled prefill router GEMM; default 1)" },

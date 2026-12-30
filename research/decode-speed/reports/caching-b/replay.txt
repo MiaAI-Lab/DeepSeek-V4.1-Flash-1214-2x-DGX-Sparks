@@ -1,0 +1,96 @@
+M from data/requests.csv, batches.csv, W1/1. Starts are NOT new content.
+  per-start rounds/drafted/accepted [(254, 495, 319)] pooled ms/rd per start 35.199 35.314 35.226 35.079 35.212 35.162 35.122 35.226
+  server mean over starts ms/round 35.1925; median of client rates 63.0913
+  C distinct hashes each start [3, 3, 3, 3, 3, 3, 3, 3] all starts combined 3
+  C rows/round 2.9488 yield 2.2559 unused 0.6929
+  C ms to 70, client-scaled 3.4733; sums of server counters 2.9652
+M data/accept-20261222.jsonl: choices, one window start>90000 matched to drafted commit by round + slot
+  rounds 1854 budget [(1, 7), (2, 9), (3, 1804), (5, 34)]
+  commit R / counts by keep=1..R / median choice-to-commit, commit-to-next if continuous ms
+  2 [323, 282] 588 28.422 3.056
+  3 [204, 264, 294] 743 31.773 3.041
+  4 [49, 74, 90, 266] 460 35.369 3.054
+  5 [0, 0, 1, 1, 3] 0 n/a
+  6 [0, 0, 1, 0, 0, 2] 0 n/a
+  C total verification rows, kept, unused, unused on first miss 5455 4069 1386 878
+  C full accepts 847 first misses 576
+  C next starts exactly after keep 1828
+  C bonus position has a prior draft row (keep <= most) 1581
+  C bonus position has prior row, or not, on continuous most=3 intervals Counter({True: 1536, False: 255})
+M data/fixed-p{4,6}.json, 220-token calibration. C oracle cost differences on the old trace.
+  4 slots verify [22.908, 27.616, 30.093, 33.586] one sampled window [23.748, 27.743, 30.227, 34.364] draft w=3,5 3.32 3.693
+   verify clairvoyant R->keep 2.665 ms/rd of which first misses 1.901
+   sampled clairvoyant R->keep 2.519 ms/rd of which first misses 1.697
+  6 slots verify [22.802, 27.527, 30.03, 34.126] one sampled window [23.859, 27.776, 30.714, 33.674] draft w=3,5 3.279 3.611
+   verify clairvoyant R->keep 2.748 ms/rd of which first misses 1.926
+   sampled clairvoyant R->keep 2.504 ms/rd of which first misses 1.703
+C live benchmark unused rows = (495-319)/254. G marginal distinct expert count per unused row ->
+   0 new -> 0.00 MB, 0.000 ms/rd (clairvoyant, average widths)
+   2 new -> 355.57 MB, 1.539 ms/rd (clairvoyant, average widths)
+   3 new -> 533.35 MB, 2.309 ms/rd (clairvoyant, average widths)
+   4 new -> 711.13 MB, 3.078 ms/rd (clairvoyant, average widths)
+   5 new -> 888.92 MB, 3.848 ms/rd (clairvoyant, average widths)
+   6 new -> 1066.70 MB, 4.618 ms/rd (clairvoyant, average widths)
+C 3.6ms needs 4.68 new IDs per unused row if eliminated at every layer
+G deferred experts after 8/40 layers, 3 new IDs/layer/suffix row, redo on false alarm. N = 1791
+  cutoff, M triggers, correct (keep=1), C gross MB/rd, redo ms/rd, net ms/rd
+     q<0.10    0    0     0.000  0.0000   0.0000
+     q<0.15    0    0     0.000  0.0000   0.0000
+     q<0.20    1    0     0.344  0.0155  -0.0140
+     q<0.25   30   25    11.690  0.0792  -0.0286
+     q<0.30  120   82    46.071  0.5992  -0.3997
+     q<0.40  344  219   141.309  1.9944  -1.3827
+     q<0.50  592  347   267.833  3.9506  -2.7912
+  conf<0.10    0    0     0.000  0.0000   0.0000
+  conf<0.15    0    0     0.000  0.0000   0.0000
+  conf<0.20    3    3     1.031  0.0000   0.0045
+  conf<0.25   11    6     3.782  0.0775  -0.0612
+  conf<0.30   39   25    14.096  0.2188  -0.1577
+  conf<0.40  179  115    71.514  1.0139  -0.7043
+  conf<0.50  397  238   168.814  2.5364  -1.8056
+G recall 1/3 uniform over first misses, false alarms uniform over positives, full width replays
+  G dU=2 PPV 0.80 -> C gross 88.5 MB, replay 0.815 ms, net -0.432 ms/round before overhead
+  G dU=2 PPV 0.90 -> C gross 75.9 MB, replay 0.362 ms, net -0.034 ms/round before overhead
+  G dU=2 PPV 0.95 -> C gross 70.6 MB, replay 0.172 ms, net 0.134 ms/round before overhead
+  G dU=2 PPV 0.99 -> C gross 66.7 MB, replay 0.033 ms, net 0.256 ms/round before overhead
+  G dU=2 PPV 1.00 -> C gross 65.8 MB, replay 0.000 ms, net 0.285 ms/round before overhead
+  G dU=3 PPV 0.80 -> C gross 132.8 MB, replay 0.815 ms, net -0.240 ms/round before overhead
+  G dU=3 PPV 0.90 -> C gross 113.9 MB, replay 0.362 ms, net 0.131 ms/round before overhead
+  G dU=3 PPV 0.95 -> C gross 105.9 MB, replay 0.172 ms, net 0.287 ms/round before overhead
+  G dU=3 PPV 0.99 -> C gross 100.1 MB, replay 0.033 ms, net 0.400 ms/round before overhead
+  G dU=3 PPV 1.00 -> C gross 98.7 MB, replay 0.000 ms, net 0.427 ms/round before overhead
+  G dU=4 PPV 0.80 -> C gross 177.1 MB, replay 0.815 ms, net -0.048 ms/round before overhead
+  G dU=4 PPV 0.90 -> C gross 151.8 MB, replay 0.362 ms, net 0.295 ms/round before overhead
+  G dU=4 PPV 0.95 -> C gross 141.2 MB, replay 0.172 ms, net 0.439 ms/round before overhead
+  G dU=4 PPV 0.99 -> C gross 133.4 MB, replay 0.033 ms, net 0.545 ms/round before overhead
+  G dU=4 PPV 1.00 -> C gross 131.6 MB, replay 0.000 ms, net 0.570 ms/round before overhead
+M last proposal: eligible R2..4, continuous most=3; C product of logged q over shown guesses.
+  C charge 15.6002 ms per lost token (W1 server). Static R->R-1 at short sampled prices:
+  R2 n=588 q-prod min/mean 0.198/0.446 all kept 0.464; C price diff 3.917 ms
+  R3 n=743 q-prod min/mean 0.132/0.339 all kept 0.382; C price diff 2.938 ms
+  R4 n=460 q-prod min/mean 0.185/0.517 all kept 0.554; C price diff 2.960 ms
+  G always forecast dU exclusive final-row IDs in every remaining layer after L0..3; one ID 6.4143 MB.
+    dU | n re-priced / full matches lost | C gross MB; net ms/rd (also chronological thirds); static ms
+    2.0 |    0 /   0 |    0.000  0.0000 |  0.0000  0.0000  0.0000 |  0.0000
+    2.5 |   20 /   3 |    6.447  0.0018 |  0.0167  0.0167 -0.0282 |  0.0067
+    3.0 |   93 /  24 |   35.972 -0.0533 | -0.0061 -0.0161 -0.1378 | -0.0565
+    3.5 |  222 /  54 |  100.180 -0.0367 |  0.0210  0.0124 -0.1434 | -0.1010
+    4.0 |  366 /  97 |  188.756 -0.0278 |  0.0379 -0.0398 -0.0814 | -0.2253
+    4.5 |  541 / 151 |  313.883  0.0435 |  0.0829 -0.0442  0.0919 | -0.3823
+    5.0 |  719 / 209 |  463.508  0.1861 |  0.3557 -0.0406  0.2431 | -0.5590
+    6.0 |  995 / 308 |  769.720  0.6493 |  0.8651  0.4792  0.6038 | -0.9087
+  G high-cost stratum dU=5 occurs 1/4 of time, independent of outcomes; else dU=3. Trigger only on forecast high.
+  G TPR/FPR 1.00/0.00 -> C 115.88 MB/rd, +0.0465 ms/rd before guard; no observed routes
+  G TPR/FPR 0.75/0.10 -> C 107.77 MB/rd, -0.0114 ms/rd before guard; no observed routes
+  G TPR/FPR 0.75/0.25 -> C 139.05 MB/rd, -0.0807 ms/rd before guard; no observed routes
+  G TPR/FPR 1.00/1.00 -> C 324.46 MB/rd, -0.4159 ms/rd before guard; no observed routes
+C reusing unused predictions as next drafts: not KV. No IDs or probabilities for actual bonus matches.
+  M continuous most=3 leftover verify draws on mismatch [(1, 657), (2, 274), (3, 48)]
+  M full accepts with at least one remaining DS prediction AFTER the new pending row 273
+  C break-even mean accepted drafts for free proposals, fixed W1/1 rate from server, short calibration
+   0 recycled needs 0.529 matches
+   1 recycled needs 0.780 matches
+   2 recycled needs 0.969 matches
+   3 recycled needs 1.159 matches
+  M last windows flagged finished 0
+  C 1 redundant W3 per W1/1 reply, if any: at most 0.0387 ms per round

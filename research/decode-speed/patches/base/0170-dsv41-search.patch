@@ -1,0 +1,472 @@
+Subject: [PATCH] dsv41 0170 Issue source-layer search keys before the query
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0236-dsv41-0236-tf-dsv41-search-first-new-search-keys-fir.patch
+
+Controls
+  TF_DSV41_SEARCH_FIRST
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 68c14ec5..04b760e3 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -455,6 +455,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_IX_WP_KERNEL` | tool, test | other |
+ | `TF_DSV41_ATTN_WRITE` | tool, test | other |
+ | `TF_DSV41_ATTN_WRITE_FEW` | tool, test | other |
++| `TF_DSV41_SEARCH_FIRST` | tool, test | other |
+ | `TF_DSV41_INDEX_BOUND` | tool, test | other |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+ | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 0b58cbe3..fcc80a73 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -653,6 +653,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
+ | `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
++| `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI_PD_GU` | 1 or 2 (default 1): tiles the gate/up half of the fused expert kernel reads ahead; the same bits |
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0a497206..f261c75f 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -56,6 +56,9 @@ pub const Options = struct {
+     dspark_rows: i64 = 64,
+     /// TF_DSV41_BRANCHES: the attention sublayer's indexer / compressor chains tagged for the side stream
+     branches: bool = false,
++    /// TF_DSV41_SEARCH_FIRST (with `branches`): in a layer that makes new keys, the compressor and the keys go to the side
++    /// stream first and the query stays on main, so the search waits for the longer of the two and not for their sum
++    search_first: bool = false,
+     branch_rows: i64 = 64,
+     /// TF_DSV41_MHC_DEFER (with `r1`): its coefficient launch on the deferred stream, joined by the next mHC call
+     mhc_defer: bool = false,
+@@ -700,6 +703,7 @@ pub const Emitter = struct {
+     pub const join = block_attn.join;
+     pub const attention = block_attn.attention;
+     pub const index = block_index.index;
++    pub const indexQuery = block_index.indexQuery;
+     pub const scoreRows = block_index.scoreRows;
+     pub const blocked = block_index.blocked;
+     pub const blockPos = block_index.blockPos;
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 23ac2f5b..a2cb2583 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -180,6 +180,66 @@ pub fn join(e: *Emitter) void {
+     e.br_side = false;
+ }
+ 
++/// Side mark: a layer's new keys are up (`first` in `attention`); the prefill's marks are of other programs.
++const keys_mark = 1;
++
++/// The indexer's head weights (a bf16 GEMV over the normed input).
++fn headWeights(e: *Emitter, L: u32, x: Arg, iw: Arg) !void {
++    const IH: i64 = e.cfg.index_heads;
++    const D: i64 = e.cfg.hidden;
++    try e.ext("tf_dsv41_plain_bf16.gemm", &.{
++        x,
++        try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
++        iw,
++        .{ .i = e.n },
++        .{ .i = IH },
++        .{ .i = D },
++        .{ .i = D },
++        .{ .i = IH },
++    });
++}
++
++/// The compressor's pooled rows, normed.
++fn pooled(e: *Emitter, L: u32, comp: Arg, lat: Arg, cw: i64, ratio: i64) !void {
++    const n = e.n;
++    const hd: i64 = e.cfg.head_dim;
++    try e.triton("_pool_norm", .{ n, 1, 1 }, &.{
++        .{ .name = "BUF", .arg = comp },                                                  .{ .name = "b_stride", .arg = .{ .i = cw } },
++        .{ .name = "W", .arg = try e.weight("L{d}.attn.comp_norm", .{L}, .f32, &.{hd}) }, .{ .name = "LAT", .arg = lat },
++        .{ .name = "POS", .arg = try e.pos() },                                           .{ .name = "n", .arg = .{ .i = n } },
++        .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },                              .{ .name = "RATIO", .arg = .{ .i = ratio } },
++        .{ .name = "SL", .arg = .none },                                                  .{ .name = "PREV", .arg = .none },
++        .{ .name = "OFF", .arg = .{ .i = if (ratio == 2) 1 else 0 } },                    .{ .name = "ROWS", .arg = .{ .b = false } },
++        .{ .name = "PDL", .arg = .{ .b = false } },                                       .{ .name = "CARRY", .arg = if (ratio == 2) try e.buf("s.L{d}.carry", .{L}, .f32, &.{ 1, cw }) else .none },
++        .{ .name = "c_stride", .arg = .{ .i = if (ratio == 2) cw else 0 } },              .{ .name = "SPLIT", .arg = .{ .b = ratio == 2 } },
++    });
++}
++
++/// The indexer's keys from the pooled rows; `mark`: `keys_mark` behind them.
++fn newKeys(e: *Emitter, L: u32, lat: Arg, ratio: i64, mark: bool) !void {
++    const n = e.n;
++    const hd: i64 = e.cfg.head_dim;
++    const ID: i64 = e.cfg.index_dim;
++    const kp = try e.buf("L.ix_k", .{}, .bf16, &.{ n, ID });
++    const ix_wk = try e.fmt("L{d}.attn.ix_wk", .{L});
++    if (e.w.plain(ix_wk))
++        try e.plain(.{ .w = ix_wk, .x = lat, .y = kp, .k = @intCast(hd), .n = @intCast(ID) })
++    else
++        try e.upstream(ix_wk, lat, hd, ID, kp);
++    const kpg = try e.paging(ratio, false);
++    if (mark) e.br_mark = keys_mark;
++    try e.triton("_index_k", .{ n, 1, 1 }, &.{
++        .{ .name = "KP", .arg = kp },                                                    .{ .name = "k_stride", .arg = .{ .i = ID } },
++        .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_knorm", .{L}, .f32, &.{ID}) }, .{ .name = "CS", .arg = try e.ropeTable() },
++        .{ .name = "cs_stride", .arg = .{ .i = 64 } },                                   .{ .name = "IK", .arg = try e.indexKeys(L) },
++        .{ .name = "POS", .arg = try e.pos() },                                          .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },
++        .{ .name = "RATIO", .arg = .{ .i = ratio } },                                    .{ .name = "PT", .arg = kpg.pt },
++        .{ .name = "PSH", .arg = .{ .i = kpg.psh } },                                    .{ .name = "KFP8", .arg = .{ .b = true } },
++        .{ .name = "SL", .arg = .none },                                                 .{ .name = "PTS", .arg = .{ .i = 0 } },
++        .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
++    });
++}
++
+ pub fn attention(e: *Emitter, L: u32) !void {
+     const n = e.n;
+     const D: i64 = e.cfg.hidden;
+@@ -189,7 +249,6 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const H: i64 = try e.rankHeads();
+     const hd: i64 = e.cfg.head_dim;
+     const IH: i64 = e.cfg.index_heads;
+-    const ID: i64 = e.cfg.index_dim;
+     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+     const indexer = md == .full or md == .reindex;
+     const own_kv = md == .full;
+@@ -197,18 +256,12 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const skip_index = e.skipIndexFor(L);
+     // the indexer's head weights (a bf16 GEMV over the normed input)
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
++    // TF_DSV41_SEARCH_FIRST, a layer with new keys: fork, side compressor and keys, main x group and query; fork, side search,
++    // main q group and stores; join. The keys and the query need nothing of each other, the search needs both
++    const first = e.o.search_first and own_kv and e.branching();
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+-    if (indexer and !skip_index) e.fork();
+-    if (indexer and !skip_index) try e.ext("tf_dsv41_plain_bf16.gemm", &.{
+-        x,
+-        try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
+-        iw,
+-        .{ .i = n },
+-        .{ .i = IH },
+-        .{ .i = D },
+-        .{ .i = D },
+-        .{ .i = IH },
+-    });
++    if (indexer and !skip_index and !first) e.fork();
++    if (indexer and !skip_index and !first) try headWeights(e, L, x, iw);
+     e.onMain();
+     // x group: wq_a, wkv (+ the compressor's on a KV source)
+     const xg = try e.xGroup(L);
+@@ -217,9 +270,23 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const cw: i64 = if (ratio == 2) 2 * hd else hd;
+     // a KV source's compressor projection outlives its layer: keep() carries the accepted row (ratio 2)
+     const comp = if (ratio == 2) try e.buf("w.L{d}.comp", .{L}, .bf16, &.{ n, cw }) else try e.buf("L.comp", .{}, .bf16, &.{ n, cw });
++    const early_on = indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows);
++    const lat = try e.buf("L.lat", .{}, .bf16, &.{ n, hd });
++    if (first) {
++        e.fork();
++        for (xg.ws[2..], xg.ns[2..], 0..) |w, k, i| {
++            if (!e.w.plain(w)) return error.SearchFirstNeedsFloatCompressor; // fused with wq_a it cannot leave main
++            try e.plain(.{ .w = w, .x = x, .k = @intCast(D), .n = @intCast(k), .y = comp, .col = if (i == 1) @intCast(hd) else 0 });
++        }
++        try pooled(e, L, comp, lat, cw, ratio);
++        if (early_on) try e.kvStore(lat, L, ratio); // the early exchange reads the pool on the side stream
++        try newKeys(e, L, lat, ratio, true);
++        e.onMain();
++    }
+     var ps: [4]Proj = undefined;
+     var fused_n: usize = 0;
+     for (xg.ws, 0..) |w, i| {
++        if (first and i >= 2) break;
+         const p: Proj = .{ .w = w, .x = x, .k = @intCast(D), .n = @intCast(xg.ns[i]), .y = switch (i) {
+             0 => qa,
+             1 => kv,
+@@ -254,48 +321,27 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         try e.swaStore(L, kv, kvn); // `r1` (RMS_FOLD): its kv_norm with it, on the side
+         e.onMain();
+     }
++    if (first and !skip_index) {
++        try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
++        try headWeights(e, L, x, iw);
++    }
+     if (indexer) e.fork();
+-    if (own_kv) {
++    if (own_kv and !first) {
+         // the compressor: pooled rows, normed, into the pool; the indexer's keys from the same rows
+-        const lat = try e.buf("L.lat", .{}, .bf16, &.{ n, hd });
+-        try e.triton("_pool_norm", .{ n, 1, 1 }, &.{
+-            .{ .name = "BUF", .arg = comp },                                                  .{ .name = "b_stride", .arg = .{ .i = cw } },
+-            .{ .name = "W", .arg = try e.weight("L{d}.attn.comp_norm", .{L}, .f32, &.{hd}) }, .{ .name = "LAT", .arg = lat },
+-            .{ .name = "POS", .arg = try e.pos() },                                           .{ .name = "n", .arg = .{ .i = n } },
+-            .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },                              .{ .name = "RATIO", .arg = .{ .i = ratio } },
+-            .{ .name = "SL", .arg = .none },                                                  .{ .name = "PREV", .arg = .none },
+-            .{ .name = "OFF", .arg = .{ .i = if (ratio == 2) 1 else 0 } },                    .{ .name = "ROWS", .arg = .{ .b = false } },
+-            .{ .name = "PDL", .arg = .{ .b = false } },                                       .{ .name = "CARRY", .arg = if (ratio == 2) try e.buf("s.L{d}.carry", .{L}, .f32, &.{ 1, cw }) else .none },
+-            .{ .name = "c_stride", .arg = .{ .i = if (ratio == 2) cw else 0 } },              .{ .name = "SPLIT", .arg = .{ .b = ratio == 2 } },
+-        });
++        try pooled(e, L, comp, lat, cw, ratio);
+         try e.kvStore(lat, L, ratio);
+-        const kp = try e.buf("L.ix_k", .{}, .bf16, &.{ n, ID });
+-        const ix_wk = try e.fmt("L{d}.attn.ix_wk", .{L});
+-        if (e.w.plain(ix_wk))
+-            try e.plain(.{ .w = ix_wk, .x = lat, .y = kp, .k = @intCast(hd), .n = @intCast(ID) })
+-        else
+-            try e.upstream(ix_wk, lat, hd, ID, kp);
+-        const kpg = try e.paging(ratio, false);
+-        try e.triton("_index_k", .{ n, 1, 1 }, &.{
+-            .{ .name = "KP", .arg = kp },                                                    .{ .name = "k_stride", .arg = .{ .i = ID } },
+-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_knorm", .{L}, .f32, &.{ID}) }, .{ .name = "CS", .arg = try e.ropeTable() },
+-            .{ .name = "cs_stride", .arg = .{ .i = 64 } },                                   .{ .name = "IK", .arg = try e.indexKeys(L) },
+-            .{ .name = "POS", .arg = try e.pos() },                                          .{ .name = "EPS", .arg = .{ .f = dec(e.cfg.eps) } },
+-            .{ .name = "RATIO", .arg = .{ .i = ratio } },                                    .{ .name = "PT", .arg = kpg.pt },
+-            .{ .name = "PSH", .arg = .{ .i = kpg.psh } },                                    .{ .name = "KFP8", .arg = .{ .b = true } },
+-            .{ .name = "SL", .arg = .none },                                                 .{ .name = "PTS", .arg = .{ .i = 0 } },
+-            .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
+-        });
++        try newKeys(e, L, lat, ratio, false);
+     }
+     if (indexer) {
+         if (skip_index) {
+             const sel = try e.selection(L);
+             try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+         } else {
+-            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++            if (!first) try e.indexQuery(L, if (e.o.r1) qa else qn, qnorm);
++            try e.index(L, iw);
+         }
+     }
+-    const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
++    const early: ?Received = if (early_on)
+         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
+     else
+         null;
+@@ -306,6 +352,10 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     try e.prefetchO(L);
+     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
+     if (indexer) try e.swaStore(L, kv, kvn);
++    if (first and !early_on) {
++        e.br_wait = keys_mark; // the pooled rows are up; the search itself still runs
++        try e.kvStore(lat, L, ratio);
++    }
+     e.join(); // the attention core reads both streams' values
+     // attention over the SWA ring and (a compressed layer) the source's pool at the source's selection
+     const o = try e.buf("L.o", .{}, .bf16, &.{ n, H, hd });
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index d332c103..2645904b 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -72,8 +72,8 @@ pub fn draftAttnSplit(n: i64) i64 {
+     return if (n <= readSplitRows(&draft_attn_split_rows_cached, "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", 2)) 4 else 1;
+ }
+ 
+-/// The indexer: query projection and rope, scores over the keys, top-k (and a candidate source's blocks).
+-pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
++/// The indexer's query: projection and rope into "L.qi".
++pub fn indexQuery(e: *Emitter, L: u32, qn: Arg, qnorm: ?Norm) !void {
+     const n = e.n;
+     const IH: i64 = e.cfg.index_heads;
+     const ID: i64 = e.cfg.index_dim;
+@@ -89,6 +89,12 @@ pub fn index(e: *Emitter, L: u32, qn: Arg, iw: Arg, qnorm: ?Norm) !void {
+         try e.plain(.{ .w = wq, .x = x, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) });
+     } else try e.fusedNorm("qi", &.{.{ .w = wq, .x = qn, .y = qi, .k = e.cfg.q_lora, .n = @intCast(IH * ID) }}, qnorm);
+     try e.rope(qi, IH, ID, ID - 64);
++}
++
++/// The indexer behind `indexQuery`: scores over the keys, top-k (and a candidate source's blocks).
++pub fn index(e: *Emitter, L: u32, iw: Arg) !void {
++    const n = e.n;
++    const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, @as(i64, e.cfg.index_heads) * e.cfg.index_dim });
+     const reindex = e.cfg.mode(L) == .reindex;
+     const src = if (reindex) e.cfg.kvSource(L).? else L;
+     const ratio: i64 = e.cfg.compressRatio(src);
+diff --git a/zig/src/families/deepseek_v41/branches_test.zig b/zig/src/families/deepseek_v41/branches_test.zig
+index 40216771..ccbed3ef 100644
+--- a/zig/src/families/deepseek_v41/branches_test.zig
++++ b/zig/src/families/deepseek_v41/branches_test.zig
+@@ -161,3 +161,116 @@ test "TF_DSV41_MHC_DEFER on CED encoder replay: ced_stash joins deferred coefs b
+         }
+     }
+ }
++
++test "TF_DSV41_SEARCH_FIRST: the same launches in another order, the search behind keys and query, and nothing written on one stream while the other uses it" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    const cfg: Config = .{};
++    const float = try @import("float_linear.zig").floatWidths(a, &cfg, &w); // as served: the compressor's products are plain ones
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    // the served set of the decode's streams; 8,000 rows in: every index layer searches
++    var o: block.Options = .{ .world = 2, .limit = 1 << 20, .rope_rows = 1 << 20, .r1 = true, .expert_topp = 0.85, .index_bound = true, .branches = true, .branch_rows = 64, .mhc_defer = true, .mhc_proj_defer = 14, .mhc_proj_min_rows = 2, .pool = .{ .pts = 512, .comp_pages = 512, .ik_pages = 512 } };
++    var layers: usize = 0;
++    for (backbone) |L| layers += @intFromBool(cfg.mode(L) == .full);
++    try testing.expectEqual(@as(usize, 4), layers);
++    for ([_]i64{ 1, 2, 5, 12, 16, 24 }) |n| {
++        o.search_first = false;
++        const off = try block.emit(a, &cfg, &float, o, &backbone, n, 8000, true);
++        o.search_first = true;
++        const on = try block.emit(a, &cfg, &float, o, &backbone, n, 8000, true);
++        // the same launches with the same arguments, each as often
++        try testing.expectEqual(off.len, on.len);
++        const used = try a.alloc(bool, on.len);
++        @memset(used, false);
++        for (off) |x| {
++            const at = for (on, 0..) |y, i| {
++                if (!used[i] and std.mem.eql(u8, x.name, y.name) and std.meta.eql(x.grid, y.grid) and sameArgs(x.args, y.args)) break i;
++            } else return error.LaunchMissing;
++            used[at] = true;
++        }
++        // a search reads its keys, its query and its head weights: each is written before it, on its own stream or behind its fork
++        var searches: usize = 0;
++        for (on, 0..) |y, i| if (y.side and std.mem.startsWith(u8, y.name, "_scores")) {
++            searches += 1;
++            const fork = lastWhere(on[0 .. i + 1], struct {
++                fn f(c: calls.Call) bool {
++                    return c.fork;
++                }
++            }.f).?;
++            for ([_][]const u8{ "L.qi", "L.ix_w" }) |role| {
++                const made = lastUse(on[0..i], role).?;
++                try testing.expect(on[made].side or made < fork);
++            }
++        };
++        try testing.expect(searches >= 8);
++        var stores: usize = 0;
++        for (on) |y| stores += @intFromBool(y.wait == 1 and std.mem.eql(u8, y.name, "_kv_store") and !y.side);
++        try testing.expectEqual(layers, stores);
++        // read only wherever both streams touch them
++        const read_only = [_][]const u8{ "s.rope.main", "s.rope.comp", "s.kv.pt", "w.pos", "w.pos64", "w.out", "L.qa", "L.qn" };
++        for (try br.shared(a, on)) |k| {
++            const ok = for (read_only) |x| {
++                if (std.mem.eql(u8, x, k)) break true;
++            } else false;
++            if (!ok) std.debug.print("search first, {d} rows: role {s} touched by both streams in a fork region\n", .{ n, k });
++            try testing.expect(ok);
++        }
++        try testing.expectEqual(@as(usize, 0), (try br.sharedDeferred(a, on)).len);
++    }
++    // a compressor fused with wq_a cannot leave the main stream: said, not passed over
++    try testing.expectError(error.SearchFirstNeedsFloatCompressor, block.emit(a, &cfg, &w, o, &backbone, 5, 8000, true));
++}
++
++fn sameArgs(x: []const calls.Named, y: []const calls.Named) bool {
++    if (x.len != y.len) return false;
++    for (x, y) |p, q| if (!std.mem.eql(u8, p.name, q.name) or !sameArg(p.arg, q.arg)) return false;
++    return true;
++}
++
++fn sameArg(x: calls.Arg, y: calls.Arg) bool {
++    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
++    return switch (x) {
++        .i => |v| v == y.i,
++        .f => |v| v == y.f,
++        .b => |v| v == y.b,
++        .none => true,
++        .list => |v| v.len == y.list.len and for (v, y.list) |p, q| {
++            if (!sameArg(p, q)) break false;
++        } else true,
++        .t => |v| sameTensor(v, y.t),
++        .opaque_table => |v| sameTensor(v, y.opaque_table),
++    };
++}
++
++fn sameTensor(x: calls.Tensor, y: calls.Tensor) bool {
++    if (std.meta.activeTag(x.role) != std.meta.activeTag(y.role) or x.dt != y.dt or x.offset != y.offset) return false;
++    if (!std.mem.eql(i64, x.shape, y.shape) or !std.mem.eql(i64, x.stride, y.stride)) return false;
++    return switch (x.role) {
++        .empty => true,
++        inline else => |v, tag| std.mem.eql(u8, v, @field(y.role, @tagName(tag))),
++    };
++}
++
++fn lastWhere(cs: []const calls.Call, f: *const fn (calls.Call) bool) ?usize {
++    var i = cs.len;
++    while (i > 0) {
++        i -= 1;
++        if (f(cs[i])) return i;
++    }
++    return null;
++}
++
++/// The last call of `cs` with `role` among its tensors.
++fn lastUse(cs: []const calls.Call, role: []const u8) ?usize {
++    var i = cs.len;
++    while (i > 0) {
++        i -= 1;
++        for (cs[i].args) |x| if (x.arg == .t and x.arg.t.role == .buf and std.mem.eql(u8, x.arg.t.role.buf, role)) return i;
++    }
++    return null;
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 34d813e6..705ac5b9 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 152, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index ff225f38..45b11830 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -354,6 +354,7 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_MARKOV_SNAKE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MARKOV_SNAKE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
++        if (env.Process.get(.{}, "TF_DSV41_SEARCH_FIRST")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("SEARCH_FIRST\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 99df4ac5..fd1ae663 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -230,3 +230,8 @@ pub fn env(name: []const u8) ?[]const u8 {
+     const v = @import("sys").environment.Process.get(.{}, buf[0..name.len :0]) orelse return null;
+     return if (std.mem.trim(u8, v, " \t\r\n").len == 0) null else v;
+ }
++
++/// TF_DSV41_SEARCH_FIRST (unset / 0 off, 1 on; needs TF_DSV41_BRANCHES=1): block.Options.search_first.
++pub fn searchFirst(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_SEARCH_FIRST", get("TF_DSV41_SEARCH_FIRST"), false);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 86651d00..9956474f 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -116,6 +116,14 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
++    if (try pk.searchFirst(&env)) {
++        if (!f.opts.branches) {
++            std.log.scoped(.dsv41).err("TF_DSV41_SEARCH_FIRST=1 needs TF_DSV41_BRANCHES=1 (the side stream its keys go to)", .{});
++            return error.BadKnob;
++        }
++        f.opts.search_first = true;
++        if (rank == 0) std.log.scoped(.dsv41).info("branches: new search keys first on the side stream, the query on main (TF_DSV41_SEARCH_FIRST=1)", .{});
++    }
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f7c1ea3a..a4b9cca8 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -112,6 +112,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MARKOV_SNAKE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_SPLIT2_R5", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_ROT_VEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SEARCH_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

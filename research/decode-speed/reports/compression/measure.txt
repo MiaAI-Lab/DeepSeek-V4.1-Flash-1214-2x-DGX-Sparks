@@ -1,0 +1,38 @@
+## 1. weights already in EXL3: is anything left to squeeze?
+  head.trellis                                  7.9988 of 8 bits a byte, xz to 100.0%
+  layers.20.attn.wo_b.trellis                   7.9999 of 8 bits a byte, xz to 100.0%
+  layers.20.attn.wq_b.trellis                   7.9998 of 8 bits a byte, xz to 100.0%
+  layers.20.ffn.experts.200.w2.trellis          7.9999 of 8 bits a byte, xz to 100.0%
+  layers.20.ffn.shared_experts.w1.trellis       7.9999 of 8 bits a byte, xz to 100.0%
+  layers.36.ffn.experts.301.w3.trellis          7.9999 of 8 bits a byte, xz to 100.0%
+  layers.5.ffn.experts.17.w1.trellis            7.9999 of 8 bits a byte, xz to 100.0%
+## 2. 16-bit weights: bits a value really needs
+  layers.10.ffn.gate.weight        entropy 10.53 bits, rounded by the loader  0.0%, low mantissa bits zero [50.1, 6.3] | 12 bits: 0.010% of values outside, 1.3% of 128-blocks | 11 bits: 2.466% of values outside, 94.8% of 128-blocks
+  layers.20.ffn.gate.weight        entropy 10.48 bits, rounded by the loader  0.0%, low mantissa bits zero [50.0, 6.3] | 12 bits: 0.009% of values outside, 1.2% of 128-blocks | 11 bits: 2.592% of values outside, 94.3% of 128-blocks
+  layers.3.ffn.gate.weight         entropy 10.55 bits, rounded by the loader  0.0%, low mantissa bits zero [50.0, 6.2] | 12 bits: 0.009% of values outside, 1.2% of 128-blocks | 11 bits: 2.484% of values outside, 94.7% of 128-blocks
+  layers.39.ffn.gate.weight        entropy 10.53 bits, rounded by the loader  0.0%, low mantissa bits zero [50.0, 6.3] | 12 bits: 0.009% of values outside, 1.2% of 128-blocks | 11 bits: 2.713% of values outside, 94.9% of 128-blocks
+  layers.0.hc_attn_fn              entropy 12.11 bits, rounded by the loader 100.0%, low mantissa bits zero [49.9, 6.3] | 12 bits: 0.339% of values outside, 33.3% of 128-blocks | 11 bits: 10.008% of values outside, 100.0% of 128-blocks
+  layers.0.hc_ffn_fn               entropy 11.01 bits, rounded by the loader 100.0%, low mantissa bits zero [49.9, 6.3] | 12 bits: 0.079% of values outside, 9.5% of 128-blocks | 11 bits: 9.830% of values outside, 100.0% of 128-blocks
+  layers.20.hc_attn_fn             entropy 11.02 bits, rounded by the loader 100.0%, low mantissa bits zero [49.9, 6.3] | 12 bits: 0.016% of values outside, 2.1% of 128-blocks | 11 bits: 3.556% of values outside, 97.8% of 128-blocks
+  layers.20.hc_ffn_fn              entropy 10.78 bits, rounded by the loader 100.0%, low mantissa bits zero [50.1, 6.3] | 12 bits: 0.011% of values outside, 1.4% of 128-blocks | 11 bits: 3.403% of values outside, 97.4% of 128-blocks
+  layers.39.hc_attn_fn             entropy 10.73 bits, rounded by the loader 100.0%, low mantissa bits zero [50.0, 6.3] | 12 bits: 0.018% of values outside, 2.3% of 128-blocks | 11 bits: 4.253% of values outside, 98.3% of 128-blocks
+  layers.39.hc_ffn_fn              entropy 10.71 bits, rounded by the loader 100.0%, low mantissa bits zero [49.9, 6.2] | 12 bits: 0.016% of values outside, 2.0% of 128-blocks | 11 bits: 4.296% of values outside, 98.3% of 128-blocks
+  layers.1.engram.wkv.weight       entropy  7.27 bits, rounded by the loader  0.0%, low mantissa bits zero [100.0, 100.0] | 12 bits: 0.003% of values outside, 0.4% of 128-blocks | 11 bits: 2.561% of values outside, 94.8% of 128-blocks
+## 3. results that depend on tokens only: how often do they repeat?
+  notes written by models: 62 files, 280,516 tokens
+     10,000 entries: 2-token groups seen 62% (whole window 42%), 3-token groups seen 40% (whole window 26%), 4-token groups seen 28% (whole window 19%) -> Engram reads -29% = 0.20 ms after X8
+    100,000 entries: 2-token groups seen 73% (whole window 54%), 3-token groups seen 50% (whole window 34%), 4-token groups seen 36% (whole window 25%) -> Engram reads -38% = 0.26 ms after X8
+    the 2048 commonest tokens cover 88.2% (best case: ranked on this text)
+    the 4096 commonest tokens cover 95.1% (best case: ranked on this text)
+    the 8192 commonest tokens cover 99.2% (best case: ranked on this text)
+  Zig source: 150 files, 564,151 tokens
+     10,000 entries: 2-token groups seen 78% (whole window 60%), 3-token groups seen 56% (whole window 40%), 4-token groups seen 42% (whole window 30%) -> Engram reads -43% = 0.29 ms after X8
+    100,000 entries: 2-token groups seen 86% (whole window 72%), 3-token groups seen 68% (whole window 52%), 4-token groups seen 53% (whole window 39%) -> Engram reads -55% = 0.37 ms after X8
+    the 2048 commonest tokens cover 93.8% (best case: ranked on this text)
+    the 4096 commonest tokens cover 98.3% (best case: ranked on this text)
+    the 8192 commonest tokens cover 100.0% (best case: ranked on this text)
+## 4. what each could take off a round (MB a rank, ms at the probe's rate)
+  router and mHC, 16 to 12 bits                59.0 MB  0.26 ms
+  router and mHC, 16 to 11 bits                73.7 MB  0.32 ms
+  X8, for scale (measured 0.87 ms)            157.3 MB  0.68 ms
+  one more expert on each layer, for scale    256.6 MB  1.11 ms

@@ -1,0 +1,162 @@
+Subject: [PATCH] dsv41 0168 Alternate Markov reads and test two-way five-row draft attention
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+PlusTen P3311 (design only) https://github.com/PlusTen-AI/Deepseek-V4.1-1214-TP2/tree/c9582babc7542e0294637ffe85309f40becf1615
+Jay Leaton / Robert Wojciechowski https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/931f99a61364b697de1ab35459512032e0240027/zig/patches-upstream/0195-dsv41-draft-attn-split-rows.patch
+
+Controls
+  TF_DSV41_MARKOV_SNAKE
+  TF_DSV41_DRAFT_SPLIT2_R5
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 0cde01a5..0af6eca4 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -372,7 +372,7 @@ dsv41_ds_markov_scores_full(const float* __restrict__ lg, long long ld, int V, i
+                             const unsigned short* __restrict__ w1,
+                             const unsigned short* __restrict__ w2,
+                             int R_mk, float alpha, float beta,
+-                            float* __restrict__ out_scores) {
++                            float* __restrict__ out_scores, int reverse_blocks) {
+     __shared__ float s_w1[4][256];
+     __shared__ int s_valid[4];
+ 
+@@ -394,7 +394,10 @@ dsv41_ds_markov_scores_full(const float* __restrict__ lg, long long ld, int V, i
+     }
+     __syncthreads();
+ 
+-    const int col = blockIdx.x * 8 + warp;
++    // Keep token IDs and score addresses fixed. Visit the most recently
++    // read end of the weight matrix first on alternating draft steps.
++    const int tile = reverse_blocks ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
++    const int col = tile * 8 + warp;
+     if (col >= V) return;
+     const int cid = id0 + col;
+     const bool cid_ok = (cid >= 0 && cid < vocab);
+@@ -505,7 +508,7 @@ dsv41_ds_markov_scores_full_fp8(const float* __restrict__ lg, long long ld, int
+                                 const unsigned char* __restrict__ w2_q,
+                                 const unsigned char* __restrict__ w2_s,
+                                 int R_mk, float alpha, float beta,
+-                                float* __restrict__ out_scores) {
++                                float* __restrict__ out_scores, int reverse_blocks) {
+     __shared__ float s_w1[4][256];
+     __shared__ int s_valid[4];
+ 
+@@ -527,7 +530,10 @@ dsv41_ds_markov_scores_full_fp8(const float* __restrict__ lg, long long ld, int
+     }
+     __syncthreads();
+ 
+-    const int col = blockIdx.x * 8 + warp;
++    // Keep token IDs and score addresses fixed. Visit the most recently
++    // read end of the weight matrix first on alternating draft steps.
++    const int tile = reverse_blocks ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
++    const int col = tile * 8 + warp;
+     if (col >= V) return;
+     const int cid = id0 + col;
+     const bool cid_ok = (cid >= 0 && cid < vocab);
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 85f4f384..d332c103 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -68,6 +68,7 @@ pub fn attnSplitFor(n: i64, swa_only: bool) i64 {
+ }
+ 
+ pub fn draftAttnSplit(n: i64) i64 {
++    if (n == 5 and (@import("sys").environment.read(bool, "TF_DSV41_DRAFT_SPLIT2_R5", false) catch false)) return 2;
+     return if (n <= readSplitRows(&draft_attn_split_rows_cached, "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", 2)) 4 else 1;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 1f4bd9bb..72107d64 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 149, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 151, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 263b4cf3..5111ddb1 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -131,6 +131,7 @@ pub const Kernels = struct {
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        k.ops.markov_snake = try @import("sys").environment.read(bool, "TF_DSV41_MARKOV_SNAKE", false);
+         k.ops.router_match = try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_MATCH", false);
+         if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_ROUND", false)) {
+             k.ops.router_round = try k.mods[11].function(ops.rg.round_symbol);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index a8472fde..497c70b0 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -142,6 +142,7 @@ pub fn dsMarkovScoresFull(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slot
+     a.add(alpha);
+     a.add(beta);
+     a.add(out_scores);
++    a.add(@as(c_int, @intFromBool(o.f.markov_snake and step_i % 2 == 1)));
+     try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+ }
+ 
+@@ -186,6 +187,7 @@ pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_s
+     a.add(alpha);
+     a.add(beta);
+     a.add(out_scores);
++    a.add(@as(c_int, @intFromBool(o.f.markov_snake and step_i % 2 == 1)));
+     try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index d0942671..abbfc4ba 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,7 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    markov_snake: bool = false,
+     router_match: bool = false,
+     router_round: ?cuda.Function = null,
+     attn_wr: ?@import("kernels_attn_wr.zig").Set = null,
+@@ -108,6 +109,7 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.markov_snake = false;
+         f.router_match = false;
+         f.router_round = null;
+         f.attn_wr = null;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 128f196d..2a073857 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -351,6 +351,8 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE_FEW")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE_FEW\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ROUTER_ROUND")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_ROUND\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ROUTER_MATCH")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_MATCH\x00");
++        if (env.Process.get(.{}, "TF_DSV41_MARKOV_SNAKE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MARKOV_SNAKE\x00");
++        if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 701048d5..f0cb885c 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -109,6 +109,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_WRITE_FEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_ROUND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_MATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MARKOV_SNAKE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DRAFT_SPLIT2_R5", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

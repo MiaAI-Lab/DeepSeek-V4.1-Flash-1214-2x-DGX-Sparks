@@ -1,0 +1,2 @@
+same    dsv41_sampling_emc_topk: record 84 regs 9240 B, ptxas (84, 9240, 0, 0)
+34 dsv41_sampling records checked, 0 differ; 39 kernels compiled, 1 spill, stack frames: [('dsv41_draft_chain_search', 8), ('dsv41_ds_gumbel_top2_chunk', 32), ('dsv41_sampling_top3_certify', 48)]

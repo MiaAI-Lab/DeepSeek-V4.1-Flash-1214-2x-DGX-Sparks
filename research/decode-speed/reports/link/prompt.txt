@@ -1,0 +1,17 @@
+191894 rows in 124 pieces of 1548, GPU 68.8 s = 2788 rows/s; search with the rows in blocks (STREAM_RB=2)
+both ranks alike                                         GPU ms  share    half    new exchanges cost, ms    net, ms (low / mid / high)
+  mHC sites and their finish                               7008  10.2%    3504      119 /   397 /   992    +3385 /  +3107 /  +2512
+  router (its picks ride with the gathered input)          3071   4.5%    1535        0 /     0 /     0    +1535 /  +1535 /  +1535
+  search over the keys (rows in blocks, merge, top-k)      7428  10.8%    3714      109 /   137 /   196    +3605 /  +3577 /  +3518
+  wq_a + wkv, share of the dense launches (C)              1028   1.5%     514      909 /  1048 /  1346     -395 /   -534 /   -832
+  norms of q and kv, Engram fusion                          659   1.0%     329        0 /     0 /     0     +329 /   +329 /   +329
+  all of it                                               19193  27.9%    9597  = -13.9% time with free exchanges
+mHC, router and search by rows, exchanges paid: low -12.4% time = +14.1% rows/s, mid -11.9% time = +13.6% rows/s, high -11.0% time = +12.3% rows/s
+mHC and router alone:                           low -7.1% time, mid -6.7% time, high -5.9% time
+the same with STREAM_SEARCH=1 (M 2,901 -> 3,155): low -9.1% time = +10.0% rows/s, mid -8.6% time = +9.4% rows/s, high -7.6% time = +8.2% rows/s
+exchanges: 4960 calls, 0.979 ms each for 1548 rows x 10,240 B = 15.8 MB a rank -> 16.2 GB/s; 7.1% of the time
+  at the 24.5 GB/s the link carries (M: 196 Gb/s with both halves) they would take 3208 ms: at most 1647 ms = 2.4% to win from a faster path
+measured by others, same model on two Sparks:
+  PLI Labs 0220 alone (mHC by rows in one fused kernel, own-row projections), same engine family, 97K prompt: 34.0 to 34.1 -> 31.3 s = -8.1%; 42K: 14.7 -> 13.5 to 13.7 = -7.5%
+  PLI Labs 0225, search at 98,304 positions, a half each: 30.3 -> 14.9 ms a call; same bytes
+  PlusTen 1.0.13, another engine, all repeated work by rows, 8,192-row piece: 2,590 -> 2,272 ms = -12.3%; at 131,072: 2,825 -> 2,426 = -14.1%

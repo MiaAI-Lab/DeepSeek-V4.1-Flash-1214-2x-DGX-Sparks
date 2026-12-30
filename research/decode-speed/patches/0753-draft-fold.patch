@@ -1,0 +1,663 @@
+Subject: [PATCH] dsv41: 0753 one matrix a block for the drafter's context rows (TF_DSV41_DRAFT_FOLD)
+
+One 512 x 15,360 matrix a drafter block replaces main_proj, main_norm and the block's wkv when committed rows enter the
+drafter's rings: kv_norm divides each row by its size, so main_norm's division falls out. Off by default; bf16 (47 MB) is
+for comparing acceptance, fp8 (24 MB) for the gain. The matrices are made at boot on each rank from the weights already
+loaded, by unit rows through the engine's own main_proj and wkv, and the server refuses to start when random rows come out
+more than 2% (bf16) or 6% (fp8) apart from the old way. Drafts may differ; an emitted token never does.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 04b760e3..5e664c0a 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -390,6 +390,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_DRAFT_CAPTURE` | tool, test | other |
+ | `TF_DSV41_DRAFT_CHAIN` | tool, test | other |
+ | `TF_DSV41_DRAFT_DEPTH` | tool, test | other |
++| `TF_DSV41_DRAFT_FOLD` | tool, test | other |
+ | `TF_DSV41_DRAFT_GRAPHS` | tool, test | other |
+ | `TF_DSV41_DRAFT_GRAPHS_MAX` | tool, test | other |
+ | `TF_DSV41_DRAFT_OVERLAP` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4a6b6bf0..7d66b5c8 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -653,6 +653,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
+ | `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
++| `TF_DSV41_DRAFT_FOLD` | 0 or off, bf16 or fp8 (case-insensitive; default off; the same value on both ranks). The drafter projects a committed row for each of its blocks with one matrix, made at boot from `main_proj`, `main_norm` and the block's `wkv` and compared with them before serving, in bf16 (47 MB) or in 8 bits (24 MB). Drafts may differ, an emitted token never does. Turns `TF_DSV41_DRAFT_BATCH_PROJ` off. Needs the EXL3 checkpoint |
+ | `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..19f8b5fe 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,8 +227,10 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        var wire = protocol.imageWire(vision.images, vision.bias);
++        wire = protocol.withSetting(wire, protocol.draft_fold_bit, @backingInt(try @import("draft_fold.zig").read()));
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_DRAFT_FOLD must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -413,6 +415,7 @@ pub const Model = struct {
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
+         tr.step("forms", cuda.usage(false));
++        try @import("draft_fold.zig").load(gpa, &m.f, &m.weights);
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..7e980b9a 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("draft_fold_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/draft_fold.zig b/zig/src/families/deepseek_v41/draft_fold.zig
+new file mode 100644
+index 00000000..3c7f9613
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft_fold.zig
+@@ -0,0 +1,238 @@
++//! TF_DSV41_DRAFT_FOLD: main_proj, main_norm and a drafter block's wkv as one matrix, for the drafter's context rows.
++
++// kv_norm divides each row by its size, which cancels main_norm's division: wkv x diag(main_norm) x main_proj is left.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const codec = @import("handoff/codec.zig");
++const float_linear = @import("float_linear.zig");
++const layout = @import("dspark_layout.zig");
++const Arg = calls.Arg;
++const Config = @import("config.zig").Config;
++
++/// bf16: the product as it is (47 MB, to compare acceptance); fp8: in 8 bits with a scale a row (24 MB).
++pub const Mode = enum(u8) { off, bf16, fp8 };
++
++/// Set once at startup (serve_knobs_apply.zig), after both ranks agreed; outside block.Options, which names sessions.
++pub var mode: Mode = .off;
++
++pub fn read() !Mode {
++    return @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_DRAFT_FOLD", 0)));
++}
++
++/// Reads the setting; a checkpoint whose drafter it cannot fold is refused at start.
++pub fn install(cfg: *const Config, o: block.Options, rank: u32) !void {
++    mode = try read();
++    if (mode == .off) return;
++    if (o.format != .exl3 or !o.taps) {
++        std.log.scoped(.dsv41).err("TF_DSV41_DRAFT_FOLD={t} needs the EXL3 checkpoint and its drafter (TF_DSV41_DRAFTS)", .{mode});
++        return error.InvalidEnvironment;
++    }
++    if (rank == 0 and !@import("builtin").is_test) std.log.scoped(.dsv41).info("draft fold: {t}, one {d} x {d} matrix a drafter block; one projection a slot (no TF_DSV41_DRAFT_BATCH_PROJ)", .{ mode, cfg.head_dim, inputs(cfg) });
++}
++
++/// A taps row's width: every target layer's hidden row.
++pub fn inputs(cfg: *const Config) usize {
++    return cfg.dspark_targets.items().len * cfg.hidden;
++}
++
++pub fn role(buf: []u8, L: u32) ![]const u8 {
++    return std.fmt.bufPrint(buf, "s.L{d}.fold", .{L});
++}
++
++/// Block `L`'s context rows straight from the taps: kv [n, head_dim] = taps [n, inputs] x its matrix.
++pub fn project(e: *block.Emitter, L: u32, taps: Arg, kv: Arg) !void {
++    const k: i64 = @intCast(inputs(e.cfg));
++    const n: i64 = e.cfg.head_dim;
++    const name = try e.fmt("s.L{d}.fold", .{L});
++    const w = switch (mode) {
++        .off => return error.Unsupported,
++        .bf16 => try e.buf("{s}", .{name}, .bf16, &.{ n, k }),
++        .fp8 => try e.buf("{s}", .{name}, .u8, &.{@intCast(float_linear.engramFp8Bytes(@intCast(n), @intCast(k)))}),
++    };
++    try e.ext(if (mode == .fp8) "tf_dsv41_plain_bf16.engram_fp8" else "tf_dsv41_plain_bf16.gemm", &.{
++        taps, w, kv, .{ .i = e.n }, .{ .i = n }, .{ .i = k }, .{ .i = k }, .{ .i = n },
++    });
++}
++
++/// Rows a step of the build pushes through the old projections at once.
++pub const build_rows = 16;
++
++/// `norm` over one row of main_proj's output, without the division by the row's size.
++fn scaled(norm: []const f32, mp: []const u16, mx: []u16) void {
++    for (norm, mp, mx) |w, y, *x| x.* = codec.f32ToBf16(w * codec.bf16ToF32(y));
++}
++
++/// The matrices, column by column: unit taps rows through `dev`'s own main_proj and wkv. out[b]: bf16 [hd, K].
++pub fn build(gpa: std.mem.Allocator, K: usize, norm: []const f32, hd: usize, out: []const []u16, dev: anytype) !void {
++    const D = norm.len;
++    const taps = try gpa.alloc(u16, build_rows * K);
++    defer gpa.free(taps);
++    const mp = try gpa.alloc(u16, 2 * build_rows * D);
++    defer gpa.free(mp);
++    const mx = mp[build_rows * D ..];
++    const kv = try gpa.alloc(u16, build_rows * hd);
++    defer gpa.free(kv);
++    @memset(taps, 0);
++    var at: usize = 0;
++    while (at < K) : (at += build_rows) {
++        const n = @min(build_rows, K - at);
++        for (0..n) |r| taps[r * K + at + r] = codec.f32ToBf16(1);
++        try dev.mainProj(taps, mp[0 .. build_rows * D]);
++        for (0..build_rows) |r| scaled(norm, mp[r * D ..][0..D], mx[r * D ..][0..D]);
++        for (out, 0..) |m, b| {
++            try dev.wkv(b, mx, kv);
++            for (0..n) |r| for (0..hd) |i| {
++                m[i * K + at + r] = kv[r * hd + i];
++            };
++        }
++        for (0..n) |r| taps[r * K + at + r] = 0;
++    }
++}
++
++/// The largest share by which a row's direction in `a` differs from `b`'s: what is left of a difference after kv_norm.
++pub fn apart(a: []const u16, b: []const u16, hd: usize) f64 {
++    var worst: f64 = 0;
++    for (0..a.len / hd) |r| {
++        var aa: f64 = 0;
++        var bb: f64 = 0;
++        for (a[r * hd ..][0..hd], b[r * hd ..][0..hd]) |x, y| {
++            aa += std.math.pow(f64, codec.bf16ToF32(x), 2);
++            bb += std.math.pow(f64, codec.bf16ToF32(y), 2);
++        }
++        if (!(aa > 0 and bb > 0)) return std.math.inf(f64);
++        var d: f64 = 0;
++        for (a[r * hd ..][0..hd], b[r * hd ..][0..hd]) |x, y| d += std.math.pow(f64, codec.bf16ToF32(x) / @sqrt(aa) - codec.bf16ToF32(y) / @sqrt(bb), 2);
++        worst = @max(worst, @sqrt(d));
++    }
++    return worst;
++}
++
++/// A difference past this is a wrong matrix or kernel, not rounding: 8 bits alone make 0.039 (out/fold_rounding.py).
++pub fn apartMax(m: Mode) f64 {
++    return if (m == .fp8) 0.06 else 0.02;
++}
++
++/// Row counts compared at boot: every fp8 decode kernel, and a prompt's path past 16 rows, which rounds the taps too.
++const checked = [_]usize{ 1, 2, 3, 4, 6, 8, 16, 2 * build_rows };
++
++/// The build's programs and the largest check into the buffer plan.
++pub fn plan(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, p: anytype) !void {
++    if (mode == .off) return;
++    for (try steps(a, cfg, w, o)) |cs| try p.add(cs);
++    try p.add(try once(a, cfg, w, o, cfg.layers, checked[checked.len - 1]));
++}
++
++/// Block `L`'s matrix over the first `n` rows of "w.taps".
++fn once(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, L: u32, n: usize) ![]const calls.Call {
++    var e: block.Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = @intCast(n), .start = 0 };
++    try project(&e, L, try e.buf("w.taps", .{}, .bf16, &.{ e.n, @intCast(inputs(cfg)) }), try e.buf("L.kv", .{}, .bf16, &.{ e.n, cfg.head_dim }));
++    return e.out.items;
++}
++
++const Device = struct {
++    r: *@import("run.zig").Runner,
++    steps: []const []const calls.Call,
++    K: usize,
++    D: usize,
++    hd: usize,
++
++    fn at(d: Device, name: []const u8, rows: usize) !cuda.DeviceBuffer {
++        return .{ .d = d.r.d, .ptr = d.r.addressOf(name) orelse return error.Unbound, .len = 2 * rows };
++    }
++
++    pub fn mainProj(d: Device, taps: []const u16, mp: []u16) !void {
++        try cuda.DeviceBuffer.upload(try d.at("w.taps", taps.len), 0, std.mem.sliceAsBytes(taps));
++        try d.r.window(d.steps[0]);
++        try d.r.stream.synchronize();
++        try cuda.DeviceBuffer.download(try d.at("L.ds.mp", build_rows * d.D), 0, std.mem.sliceAsBytes(mp));
++    }
++
++    pub fn wkv(d: Device, b: usize, mx: []const u16, kv: []u16) !void {
++        try cuda.DeviceBuffer.upload(try d.at("w.ds.mx", build_rows * d.D), 0, std.mem.sliceAsBytes(mx));
++        try d.run(d.steps[1 + b], kv);
++    }
++
++    fn run(d: Device, cs: []const calls.Call, kv: []u16) !void {
++        try d.r.window(cs);
++        try d.r.stream.synchronize();
++        try cuda.DeviceBuffer.download(try d.at("L.kv", kv.len), 0, std.mem.sliceAsBytes(kv));
++    }
++};
++
++/// The programs the build runs and the serving never does: main_proj, then each block's wkv; for the buffer plan too.
++pub fn steps(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options) ![]const []const calls.Call {
++    return @import("dspark_emit.zig").emitFoldSteps(a, cfg, w, o, build_rows);
++}
++
++/// After the weights and forms are bound, on every rank alike: the matrices made, put up and compared with the old way.
++pub fn load(gpa: std.mem.Allocator, f: *@import("forward.zig").Forward, weights: *const @import("cuda_weights.zig").Weights) !void {
++    if (mode == .off) return;
++    const r = f.runner;
++    const cfg = f.cfg;
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const K = inputs(cfg);
++    const D: usize = cfg.hidden;
++    const hd: usize = cfg.head_dim;
++    var bs: [8]u32 = undefined;
++    const ls = layout.blocks(cfg, &bs);
++    const dev: Device = .{ .r = r, .steps = try steps(a, cfg, f.widths, f.opts), .K = K, .D = D, .hd = hd };
++    const norm = try a.alloc(f32, D);
++    const nt = weights.get("dspark.main_norm") orelse return error.Unbound;
++    try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = nt.ptr, .len = nt.len }, 0, std.mem.sliceAsBytes(norm));
++    const out = try a.alloc([]u16, ls.len);
++    for (out) |*m| m.* = try a.alloc(u16, hd * K);
++    try build(gpa, K, norm, hd, out, dev);
++    var nb: [32]u8 = undefined;
++    for (ls, out) |L, m| try put(r, r.addressOf(try role(&nb, L)) orelse return error.Unbound, m, hd, K);
++    // the same random rows both ways: the old steps with main_norm's division left out, then the matrix
++    const taps = try a.alloc(u16, 2 * build_rows * K);
++    var prng = std.Random.DefaultPrng.init(753);
++    for (taps[0 .. build_rows * K]) |*x| x.* = codec.f32ToBf16(prng.random().floatNorm(f32));
++    @memcpy(taps[build_rows * K ..], taps[0 .. build_rows * K]);
++    const mp = try a.alloc(u16, build_rows * D);
++    const mx = try a.alloc(u16, build_rows * D);
++    const old = try a.alloc(u16, 2 * build_rows * hd);
++    const new = try a.alloc(u16, 2 * build_rows * hd);
++    try dev.mainProj(taps[0 .. build_rows * K], mp);
++    for (0..build_rows) |i| scaled(norm, mp[i * D ..][0..D], mx[i * D ..][0..D]);
++    try cuda.DeviceBuffer.upload(try dev.at("w.taps", taps.len), 0, std.mem.sliceAsBytes(taps));
++    const log = std.log.scoped(.dsv41);
++    for (ls, out, 0..) |L, m, b| {
++        try dev.wkv(b, mx, old[0 .. build_rows * hd]);
++        @memcpy(old[build_rows * hd ..], old[0 .. build_rows * hd]);
++        var worst: f64 = 0;
++        for (checked) |n| {
++            try dev.run(try once(a, cfg, f.widths, f.opts, L, n), new[0 .. n * hd]);
++            const far = apart(new[0 .. n * hd], old[0 .. n * hd], hd);
++            if (!(far < apartMax(mode))) {
++                log.err("draft fold: block {d}'s rows are {d:.4} apart from main_proj and wkv in turn at {d} rows: refused", .{ L, far, n });
++                return error.DraftFold;
++            }
++            worst = @max(worst, far);
++        }
++        // the ranks' drafters read alike only if these are alike: the start's check of a test compares the two logs
++        log.info("draft fold: block {d} {t}, rows at most {d:.4} apart from main_proj and wkv in turn, matrix {x:0>16}", .{ L, mode, worst, std.hash.Wyhash.hash(753, std.mem.sliceAsBytes(m)) });
++    }
++}
++
++fn put(r: *@import("run.zig").Runner, to: u64, m: []const u16, hd: usize, K: usize) !void {
++    const bytes = std.mem.sliceAsBytes(m);
++    if (mode == .bf16) return cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = to, .len = bytes.len }, 0, bytes);
++    const quant = (r.kernels.ops.engram_fp8 orelse return error.Unsupported).quant_w;
++    var tmp = try cuda.DeviceBuffer.allocVia(r.d, bytes.len, null);
++    defer tmp.free();
++    try cuda.DeviceBuffer.upload(tmp, 0, bytes);
++    var args: cuda.Args = .{};
++    args.add(tmp.ptr);
++    args.add(to);
++    args.add(to + std.mem.alignForward(usize, hd * K, 256));
++    args.add(@as(c_int, @intCast(hd)));
++    args.add(@as(c_int, @intCast(K)));
++    try cuda.launch.launch(quant, .{ .grid = .{ .x = @intCast(hd) }, .block = .{ .x = 256 } }, r.stream, &args);
++    try r.stream.synchronize();
++}
+diff --git a/zig/src/families/deepseek_v41/draft_fold_test.zig b/zig/src/families/deepseek_v41/draft_fold_test.zig
+new file mode 100644
+index 00000000..6f628236
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft_fold_test.zig
+@@ -0,0 +1,158 @@
++//! TF_DSV41_DRAFT_FOLD: off is the base's drafter; on, an ingest reads the taps through one matrix a block.
++
++const std = @import("std");
++const testing = std.testing;
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const codec = @import("handoff/codec.zig");
++const draft_fold = @import("draft_fold.zig");
++const emit = @import("dspark_emit.zig");
++const Fixture = @import("slot_drafts_fixture.zig").Fixture;
++
++const served: block.Options = .{ .taps = true, .r1 = true, .rows = true, .branches = true, .mhc_defer = true, .kv_norm_store = true };
++
++fn text(a: std.mem.Allocator, cs: []const calls.Call) ![]const u8 {
++    var out: std.Io.Writer.Allocating = .init(a);
++    try std.json.Stringify.value(cs, .{}, &out.writer);
++    return out.written();
++}
++
++fn ingest(fx: *Fixture, n: i64, skip: i64) ![]calls.Call {
++    return emit.emitIngestAt(fx.arena.allocator(), &fx.cfg, &fx.w, fx.o, n, skip, .{ .ring_slots = 4, .slot = 1 });
++}
++
++test "draft fold off: the ingests, the batched projection and the passes keep the base's fingerprint" {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    for ([_]block.Options{ .{ .taps = true }, served }) |o| {
++        var fx: Fixture = .{ .arena = undefined };
++        try fx.init();
++        defer fx.arena.deinit();
++        fx.o = o;
++        const a = fx.arena.allocator();
++        for ([_]i64{ 1, 4, 16, 64 }) |n| {
++            h.update(try text(a, try ingest(&fx, n, 3)));
++            h.update(try text(a, try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, n, 3, "w.taps")));
++            h.update(try text(a, try emit.emitIngestBlocks(a, &fx.cfg, &fx.w, fx.o, n, 2, .{ .ring_slots = 4, .slot = 1 })));
++        }
++        for (1..3) |k| h.update(try text(a, try emit.emitPassSlots(a, &fx.cfg, &fx.w, fx.o, 3, @intCast(k), 4)));
++    }
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    try testing.expectEqualStrings("06e389ad51556a2110d538aa956f2fe21a97f8129536dcfe0d682a7c4550b7c7", &std.fmt.bytesToHex(digest, .lower));
++}
++
++test "draft fold: an ingest is one matrix and the old store a block, from the taps; the passes do not change" {
++    defer draft_fold.mode = .off;
++    var fx: Fixture = .{ .arena = undefined };
++    try fx.init();
++    defer fx.arena.deinit();
++    fx.o = served;
++    const a = fx.arena.allocator();
++    const pass = try text(a, try emit.emitPassSlots(a, &fx.cfg, &fx.w, fx.o, 3, 2, 4));
++    for ([_]draft_fold.Mode{ .bf16, .fp8 }) |mode| for ([_]i64{ 1, 4, 16, 64 }) |n| {
++        draft_fold.mode = .off;
++        const old = try ingest(&fx, n, 7);
++        draft_fold.mode = mode;
++        const new = try ingest(&fx, n, 7);
++        var stores: usize = 0;
++        for (old) |c| {
++            if (!std.mem.eql(u8, c.name, "tf_dsv41_kv_glue_v1.norm_store")) continue;
++            try testing.expectEqualStrings(try text(a, &.{c}), try text(a, new[2 * stores + 1 ..][0..1]));
++            const m = new[2 * stores];
++            try testing.expectEqualStrings(if (mode == .fp8) "tf_dsv41_plain_bf16.engram_fp8" else "tf_dsv41_plain_bf16.gemm", m.name);
++            try testing.expectEqual(@as(i64, 7 * 15360 * 2), m.args[0].arg.t.offset);
++            try testing.expectEqualSlices(i64, &.{ n, 15360 }, m.args[0].arg.t.shape);
++            // the matrix writes the very rows the store reads
++            try testing.expectEqualStrings(try text(a, &.{.{ .triton = false, .name = "", .args = new[2 * stores + 1].args[0..1] }}), try text(a, &.{.{ .triton = false, .name = "", .args = m.args[2..3] }}));
++            stores += 1;
++        }
++        try testing.expectEqual(@as(usize, 3), stores);
++        try testing.expectEqual(2 * stores, new.len);
++        try testing.expectEqualStrings(pass, try text(a, try emit.emitPassSlots(a, &fx.cfg, &fx.w, fx.o, 3, 2, 4)));
++    };
++}
++
++/// A small drafter on the host: main_proj [D, K] and two blocks' wkv [hd, D], rounded to bf16 as the kernels round.
++const Small = struct {
++    const K = 40;
++    const D = 24;
++    const hd = 8;
++    p: [D * K]f32,
++    v: [2][hd * D]f32,
++
++    fn mul(m: []const f32, x: []const u16, y: []u16, k: usize) void {
++        const n = m.len / k;
++        for (0..x.len / k) |r| for (0..n) |i| {
++            var s: f32 = 0;
++            for (m[i * k ..][0..k], x[r * k ..][0..k]) |w, v| s += w * codec.bf16ToF32(v);
++            y[r * n + i] = codec.f32ToBf16(s);
++        };
++    }
++    pub fn mainProj(d: *const Small, taps: []const u16, mp: []u16) !void {
++        mul(&d.p, taps, mp, K);
++    }
++    pub fn wkv(d: *const Small, b: usize, mx: []const u16, kv: []u16) !void {
++        mul(&d.v[b], mx, kv, D);
++    }
++};
++
++test "draft fold: the built matrix gives the direction of main_proj, main_norm and wkv in turn, a wrong one does not" {
++    var prng = std.Random.DefaultPrng.init(1);
++    const rnd = prng.random();
++    var d: Small = undefined;
++    for (&d.p) |*x| x.* = 0.01 * rnd.floatNorm(f32);
++    for (&d.v) |*v| for (v) |*x| {
++        x.* = 0.02 * rnd.floatNorm(f32);
++    };
++    var norm: [Small.D]f32 = undefined;
++    for (&norm) |*x| x.* = 0.5 + rnd.float(f32);
++    var m: [2][Small.hd * Small.K]u16 = undefined;
++    try draft_fold.build(testing.allocator, Small.K, &norm, Small.hd, &.{ &m[0], &m[1] }, &d);
++    const n = 6;
++    var taps: [n * Small.K]u16 = undefined;
++    for (&taps) |*x| x.* = codec.f32ToBf16(3 * rnd.floatNorm(f32));
++    var mp: [n * Small.D]u16 = undefined;
++    try d.mainProj(&taps, &mp);
++    // main_norm as the drafter runs it: each row over its own root mean square, times the weight
++    var mx: [n * Small.D]u16 = undefined;
++    for (0..n) |r| {
++        var s: f32 = 0;
++        for (mp[r * Small.D ..][0..Small.D]) |y| s += codec.bf16ToF32(y) * codec.bf16ToF32(y);
++        const inv = 1 / @sqrt(s / Small.D);
++        for (mp[r * Small.D ..][0..Small.D], &norm, mx[r * Small.D ..][0..Small.D]) |y, w, *x| x.* = codec.f32ToBf16(codec.bf16ToF32(y) * w * inv);
++    }
++    for (0..2) |b| {
++        var old: [n * Small.hd]u16 = undefined;
++        try d.wkv(b, &mx, &old);
++        var f: [Small.hd * Small.K]f32 = undefined;
++        for (&f, &m[b]) |*x, y| x.* = codec.bf16ToF32(y);
++        var new: [n * Small.hd]u16 = undefined;
++        Small.mul(&f, &taps, &new, Small.K);
++        try testing.expect(draft_fold.apart(&new, &old, Small.hd) < draft_fold.apartMax(.bf16));
++        for (&f, &m[1 - b]) |*x, y| x.* = codec.bf16ToF32(y);
++        Small.mul(&f, &taps, &new, Small.K);
++        try testing.expect(draft_fold.apart(&new, &old, Small.hd) > draft_fold.apartMax(.fp8));
++    }
++}
++
++test "draft fold: the plan holds what the boot pushes through: the old steps, a matrix a block, 32 rows of taps" {
++    defer draft_fold.mode = .off;
++    var fx: Fixture = .{ .arena = undefined };
++    try fx.init();
++    defer fx.arena.deinit();
++    const a = fx.arena.allocator();
++    for ([_]draft_fold.Mode{ .off, .bf16, .fp8 }) |mode| {
++        draft_fold.mode = mode;
++        var p: @import("buffers.zig").Plan = .{ .a = a };
++        try draft_fold.plan(a, &fx.cfg, &fx.w, served, &p);
++        if (mode == .off) {
++            try testing.expectEqual(@as(usize, 0), p.sizes.count());
++            continue;
++        }
++        try testing.expect(p.sizes.get("w.taps").? >= 32 * 15360 * 2);
++        try testing.expect(p.sizes.get("L.kv").? >= 32 * 512 * 2);
++        try testing.expect(p.sizes.get("w.ds.mx").? >= 16 * 5120 * 2);
++        const bytes: u64 = if (mode == .bf16) 2 * 512 * 15360 else 512 * 15360 + 4 * 512;
++        try testing.expectEqual(bytes, p.sizes.get("s.L40.fold").?);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 4527ebdb..e31bac5f 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -13,6 +13,7 @@ const dense = dk.dense;
+ const wide = @import("block_wide.zig");
+ const buffers = @import("buffers.zig");
+ const layout = @import("dspark_layout.zig");
++const draft_fold = @import("draft_fold.zig");
+ 
+ pub const ringRows = layout.ringRows;
+ pub const blocks = layout.blocks;
+@@ -112,24 +113,28 @@ const Ds = struct {
+ 
+     /// One ingest: `n` committed rows' taps (from row `skip` of "w.taps") into every block's ring.
+     fn ingest(d: *Ds, skip: i64) !void {
++        if (draft_fold.mode != .off) return d.ingestBlocks(0, try d.taps(skip));
+         try d.ingestProj(skip);
+-        try d.ingestBlocks(0);
++        try d.ingestBlocks(0, null);
++    }
++
++    fn taps(d: *Ds, skip: i64) !Arg {
++        const T: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * @as(i64, d.cfg().hidden);
++        return d.e.view(.{ .buf = d.sl.taps_role }, .bf16, &.{ d.e.n, T }, &.{ T, 1 }, skip * T * 2);
+     }
+ 
+     /// An ingest's first half: main_proj and main_norm of `n` taps rows (from row `skip`) into "w.ds.mx" rows [0, n).
+     fn ingestProj(d: *Ds, skip: i64) !void {
+         const e = d.e;
+         const D: i64 = d.cfg().hidden;
+-        const T: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+-        const taps = try e.view(.{ .buf = d.sl.taps_role }, .bf16, &.{ e.n, T }, &.{ T, 1 }, skip * T * 2);
+         const mp = try e.buf("L.ds.mp", .{}, .bf16, &.{ e.n, D });
+         const mx = try e.buf("w.ds.mx", .{}, .bf16, &.{ e.n, D });
+-        try d.mainProj(taps, mp);
++        try d.mainProj(try d.taps(skip), mp);
+         try d.rms(mp, try e.weight("dspark.main_norm", .{}, .f32, &.{D}), mx, D);
+     }
+ 
+-    /// An ingest's second half: each block's wkv, kv_norm and store of `n` "w.ds.mx" rows into slot `sl.slot`'s rings.
+-    fn ingestBlocks(d: *Ds, mx_row: i64) !void {
++    /// An ingest's second half: each block's wkv ("w.ds.mx") or fold matrix (`folded`: taps), kv_norm and ring store.
++    fn ingestBlocks(d: *Ds, mx_row: i64, folded: ?Arg) !void {
+         const e = d.e;
+         const D: i64 = d.cfg().hidden;
+         const hd: i64 = d.cfg().head_dim;
+@@ -140,7 +145,7 @@ const Ds = struct {
+             e.layer_ratio = 0;
+             const kv = try e.buf("L.kv", .{}, .bf16, &.{ e.n, hd });
+             const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ e.n, hd });
+-            try e.fused("x", &.{.{ .w = try e.fmt("L{d}.attn.wkv", .{L}), .x = mx, .y = kv, .k = @intCast(D), .n = @intCast(hd) }});
++            if (folded) |rows| try draft_fold.project(e, L, rows, kv) else try e.fused("x", &.{.{ .w = try e.fmt("L{d}.attn.wkv", .{L}), .x = mx, .y = kv, .k = @intCast(D), .n = @intCast(hd) }});
+             if (e.kvNormStoreOn()) {
+                 try d.normStore(kv, L, false);
+             } else {
+@@ -464,10 +469,34 @@ pub fn emitIngestProj(a: std.mem.Allocator, cfg: *const Config, w: *const block.
+ pub fn emitIngestBlocks(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, mx_row: i64, sl: Slots) ![]calls.Call {
+     var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0, .begin = .none };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = sl };
+-    try d.ingestBlocks(mx_row);
++    try d.ingestBlocks(mx_row, null);
+     return e.out.items;
+ }
+ 
++/// What draft_fold.zig makes its matrices with: main_proj of `n` taps rows, then each block's wkv of "w.ds.mx" rows.
++pub fn emitFoldSteps(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64) ![]const []const calls.Call {
++    var bs: [8]u32 = undefined;
++    const ls = blocks(cfg, &bs);
++    const out = try a.alloc([]const calls.Call, 1 + ls.len);
++    const D: i64 = cfg.hidden;
++    for (out, 0..) |*cs, i| {
++        const e = try a.create(E);
++        e.* = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++        var d: Ds = .{ .e = e, .st = .{ .n = n, .window = cfg.window } };
++        if (i == 0) {
++            try d.mainProj(try d.taps(0), try e.buf("L.ds.mp", .{}, .bf16, &.{ n, D }));
++        } else try e.fused("x", &.{.{
++            .w = try e.fmt("L{d}.attn.wkv", .{ls[i - 1]}),
++            .x = try e.buf("w.ds.mx", .{}, .bf16, &.{ n, D }),
++            .y = try e.buf("L.kv", .{}, .bf16, &.{ n, cfg.head_dim }),
++            .k = cfg.hidden,
++            .n = cfg.head_dim,
++        }});
++        cs.* = e.out.items;
++    }
++    return out;
++}
++
+ /// An ingest of `n` rows from row `skip` of `sl.taps_role` into slot `sl.slot`'s rings.
+ pub fn emitIngestAt(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, sl: Slots) ![]calls.Call {
+     var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index de78c54d..188d5ca6 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -66,6 +66,7 @@ pub const GpuPass = struct {
+     /// The buffer roles DSpark adds to the forward's plan (call before Runner.bind).
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, ingest_rows: u32) !void {
+         try p.add(try emit.emitIngest(a, f.cfg, f.widths, f.opts, ingest_rows, 0));
++        try @import("draft_fold.zig").plan(a, f.cfg, f.widths, f.opts, p);
+         try p.add(try emit.emitPass(a, f.cfg, f.widths, f.opts, f.cfg.dspark_block));
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 6b83b7c3..addab483 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -779,6 +779,7 @@ pub fn captureFromEnv() !bool {
+ pub const BatchProj = enum { off, on, check };
+ 
+ pub fn batchProjFromEnv() !BatchProj {
++    if (@import("draft_fold.zig").mode != .off) return .off; // no main_proj is left to batch
+     if (invalidLegacyBlank(@import("sys").environment.rawText("TF_DSV41_DRAFT_BATCH_PROJ"))) return error.BadDraftBatchProj;
+     const v = @import("sys").environment.read(u8, "TF_DSV41_DRAFT_BATCH_PROJ", 0) catch return error.BadDraftBatchProj;
+     return switch (v) {
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..c83b24ee 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 76, 46, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c2e22ff..cc73b0cf 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -359,6 +359,12 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
+         if (env.Process.get(.{}, "TF_DSV41_SEARCH_FIRST")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("SEARCH_FIRST\x00");
++        const folded = @import("draft_fold.zig").read() catch .off;
++        if (folded != .off) {
++            h.update("DRAFT_FOLD=");
++            h.update(@tagName(folded));
++            h.update("\x00");
++        }
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 9956474f..7874a4c4 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -124,6 +124,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         f.opts.search_first = true;
+         if (rank == 0) std.log.scoped(.dsv41).info("branches: new search keys first on the side stream, the query on main (TF_DSV41_SEARCH_FIRST=1)", .{});
+     }
++    try @import("draft_fold.zig").install(f.cfg, f.opts, rank);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..7abbff23 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,12 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with a setting that must be the same on both ranks at bit `at`; 0 (off) sends `wire` as it was.
++pub fn withSetting(wire: [2]i64, at: u6, value: u8) [2]i64 {
++    return .{ wire[0], wire[1] | @as(i64, value) << at };
++}
++pub const draft_fold_bit: u6 = 56;
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a4b9cca8..9424346a 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -197,6 +197,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
++    .{ .name = "TF_DSV41_DRAFT_FOLD", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "bf16", "fp8" }, .word_values = &.{ 0, 0, 1, 2 }, .fold = true, .trim = " \t", .forms = "0 or off, bf16 or fp8" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

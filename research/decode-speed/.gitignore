@@ -1,0 +1,6 @@
+__pycache__/
+data/accept-20261222.jsonl
+data/headers.json
+data/weights/
+data/texts/
+engine/

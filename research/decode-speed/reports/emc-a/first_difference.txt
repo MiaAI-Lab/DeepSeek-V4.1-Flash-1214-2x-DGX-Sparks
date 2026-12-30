@@ -1,0 +1,4 @@
+1854 drafted rounds, 3222 rows reached, kept 0.687, logged chance 0.667
+tokens/round at the archive's depths: today 2.180, EMC 2.256; rows a round reaches 1.760
+the shipped rule: a reached draft row changes its token with chance 0.0722, an emitted token 0.0564; first difference after 17.7 tokens on average, half the replies within 12, 95% within 53; a 1,024-token reply survives whole with chance 8.7e-26
+patch 0027's rule (unrelated noise): a reached draft row changes its token with chance 0.5549, an emitted token 0.4329; first difference after 2.3 tokens on average, half the replies within 2, 95% within 7; a 1,024-token reply survives whole with chance 2.9e-193

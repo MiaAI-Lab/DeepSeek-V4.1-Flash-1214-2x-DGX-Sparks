@@ -1,0 +1,22 @@
+1854 long solo rounds; drafts verified 3601, kept 2215, tokens/round 2.195
+  row 1: reached  1854, kept 0.689, mean q 0.667, mean conf 0.696
+  row 2: reached   996, kept 0.661, mean q 0.649, mean conf 0.684
+  row 3: reached   364, kept 0.747, mean q 0.712, mean conf 0.747
+log loss on verified rows: with margin 0.4763, without 0.5049, constant 0.6211
+ms outside the verify table at W1: 4.63 (35.2 measured less 30.57 from the table)
+rule         tokens/round  drafts/round  ms/round  tokens/s
+  today          2.228         2.12       35.71     62.38
+  blind          2.228         2.17       35.85     62.15
+  sequential     2.228         2.17       35.85     62.15
+hiding the margin and deciding row by row: -0.37% tokens/s at the same acceptance rule
+
+EMC stand-in: every row's odds lifted by s, decided by the sequential rule, against today's rule unlifted
+  s 1.00: row 1 acceptance 0.689 -> 0.689, tokens/round 2.228, tokens/s 62.15 (-0.37%)
+  s 1.10: row 1 acceptance 0.689 -> 0.705, tokens/round 2.281, tokens/s 63.28 (+1.45%)
+  s 1.20: row 1 acceptance 0.689 -> 0.719, tokens/round 2.330, tokens/s 64.32 (+3.11%)
+  s 1.27: row 1 acceptance 0.689 -> 0.727, tokens/round 2.363, tokens/s 65.00 (+4.20%)
+  s 1.30: row 1 acceptance 0.689 -> 0.731, tokens/round 2.377, tokens/s 65.29 (+4.66%)
+  s 1.40: row 1 acceptance 0.689 -> 0.742, tokens/round 2.420, tokens/s 66.21 (+6.14%)
+  s 1.50: row 1 acceptance 0.689 -> 0.753, tokens/round 2.462, tokens/s 67.08 (+7.54%)
+  s 1.70: row 1 acceptance 0.689 -> 0.771, tokens/round 2.541, tokens/s 68.72 (+10.16%)
+  s 2.00: row 1 acceptance 0.689 -> 0.794, tokens/round 2.641, tokens/s 70.89 (+13.64%)

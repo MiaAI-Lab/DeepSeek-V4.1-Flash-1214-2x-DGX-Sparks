@@ -1,0 +1,123 @@
+M from data/baseline-env.rank{0,1}: common settings used, no inference of runtime success
+R1=1 BRANCHES=1 BRANCHES_PRIO=side KV_NORM_STORE=1 L2PF=1 L2PF_O_MB=16 L2PF_F_MB=11 L2PF_X_MB=16 L2PF_HEAD_MB=16 L2PF_PACE_GBPS=150 L2PF_ENGRAM_LATE=1 L2PF_F2=1 DS_L2PF_MASK=15 DENSE_GB10=1 EXPERT_TOPP=0.85 X3LD_EPI=1 X3LD_EPI_GU_FILL=0 X3LD_EPI_PD_GU=1 X3LD_GRID_CAP=0 IX_WP_KERNEL=0 KV_SPLIT=0 ENGRAM_WKV_SHARD=1 ENGRAM_X8=0 MHC_DEFER=1 MHC_PFDEC=0 MHC_PROJ_MIN_ROWS=6 MHC_PROJ_DEFER=14 EMC=0 MARKOV_FULL=2 MARKOV_FP8=1 MARKOV_SNAKE=0 SPEC_DRAFT=1 DRAFT_OVERLAP=1 DSPARK_NARROW=3 DSPARK_WIDTH=5
+M headers.json: 192191 text tensors, no overlapping source extents (content equality not tested).
+M source matrix families >=100 kB (trellises before TP; not LPDDR traffic)
+embed.weight 1x1323827200 B BF16 (129280, 5120)
+head.trellis 1x496435200 B I16 (320, 8080, 96)
+layers.*.attn.compressor.wgate.weight 3x5242880 B F16 (512, 5120)
+layers.*.attn.compressor.wkv.weight 4x5242880 B F16 (512, 5120)
+layers.*.attn.indexer.weights_proj.weight 8x327680 B F16 (32, 5120)
+layers.*.attn.indexer.wk.weight 4x131072 B F16 (128, 512)
+layers.*.attn.indexer.wq_b.trellis 8x3932160 B I16 (80, 256, 96)
+layers.*.attn.wkv.trellis 40x1638400 B I16 (320, 32, 80)
+layers.*.attn.wo_a.slice.*.trellis 320x2621440 B I16 (256, 64, 80)
+layers.*.attn.wo_b.trellis 40x26214400 B I16 (512, 320, 80)
+layers.*.attn.wq_a.trellis 40x4096000 B I16 (320, 80, 80)
+layers.*.attn.wq_b.trellis 40x26214400 B I16 (80, 2048, 80)
+layers.*.engram.wkv.weight 2x314572800 B F16 (25600, 6144)
+layers.*.ffn.experts.*.w1.trellis 3686400x3072 4423680x12288
+layers.*.ffn.experts.*.w2.trellis 3686400x3072 4423680x12288
+layers.*.ffn.experts.*.w3.trellis 3686400x3072 4423680x12288
+layers.*.ffn.gate.weight 40x3932160 B F16 (384, 5120)
+layers.*.ffn.shared_experts.w1.trellis 40x7372800 B I16 (320, 144, 80)
+layers.*.ffn.shared_experts.w2.trellis 40x7372800 B I16 (144, 320, 80)
+layers.*.ffn.shared_experts.w3.trellis 40x7372800 B I16 (320, 144, 80)
+layers.*.hc_attn_fn 40x1966080 B F32 (24, 20480)
+layers.*.hc_ffn_fn 40x1966080 B F32 (24, 20480)
+mtp.*.attn.wkv.trellis 3x1310720 B I16 (320, 32, 64)
+mtp.*.attn.wo_a.slice.*.trellis 24x2097152 B I16 (256, 64, 64)
+mtp.*.attn.wo_b.trellis 3x20971520 B I16 (512, 320, 64)
+mtp.*.attn.wq_a.trellis 3x3276800 B I16 (320, 80, 64)
+mtp.*.attn.wq_b.trellis 3x20971520 B I16 (80, 2048, 64)
+mtp.*.ffn.experts.*.w1.trellis 384x5898240 B I16 (320, 144, 64)
+mtp.*.ffn.experts.*.w2.trellis 384x5898240 B I16 (144, 320, 64)
+mtp.*.ffn.experts.*.w3.trellis 384x5898240 B I16 (320, 144, 64)
+mtp.*.ffn.gate.weight 3x1310720 B F16 (128, 5120)
+mtp.*.ffn.shared_experts.w1.trellis 3x5898240 B I16 (320, 144, 64)
+mtp.*.ffn.shared_experts.w2.trellis 3x5898240 B I16 (144, 320, 64)
+mtp.*.ffn.shared_experts.w3.trellis 3x5898240 B I16 (320, 144, 64)
+mtp.*.hc_attn_fn 3x1966080 B F32 (24, 20480)
+mtp.*.hc_ffn_fn 3x1966080 B F32 (24, 20480)
+mtp.*.main_proj.trellis 1x39321600 B I16 (960, 320, 64)
+mtp.*.markov_head.markov_w1.weight 1x66191360 B BF16 (129280, 256)
+mtp.*.markov_head.markov_w2.weight 1x66191360 B F16 (129280, 256)
+
+C decimal MB per rank, one read of each matrix per launch, NOT DRAM counters.
+--- layers ---
+    matrix         MB/site x count -> total MB
+    qa         4.096000 x 40 -> 163.840000
+    kv         1.638400 x 40 -> 65.536000
+    qb         13.107200 x 40 -> 524.288000
+    oa         10.485760 x 40 -> 419.430400
+    ob         13.107200 x 40 -> 524.288000
+    router     3.932160 x 40 -> 157.286400
+    mixers     1.966080 x 40 -> 78.643200
+    shared_gu  7.372800 x 40 -> 294.912000
+    shared_d   3.686400 x 40 -> 147.456000
+    comp       5.242880 x 1 + 10.485760 x 3 -> 36.700160
+    ix_q       3.932160 x 8 -> 31.457280
+    ix_k       0.131072 x 4 -> 0.524288
+    ix_w       0.327680 x 8 -> 2.621440
+    engram     157.286400 x 2 -> 314.572800
+    U_gu        -> 171.048960
+    U_d         -> 85.524480
+    head        -> 248.217600
+    counts by routed (gate,up,down) bytes: [((1843200, 1843200, 1843200), 3072), ((2211840, 2211840, 2211840), 12288)]
+    fixed=3009.773568 MB; uniform ID unit=256.573440 MB per mean U across these layers
+    C nominal prefetch by site, incl. dense scales/bias, not additional compulsory bytes:
+    O {16777216: 40} total MB 671.088640
+    F {11306496: 40} total MB 452.259840
+    X {16777216: 39} total MB 654.311424
+    H {16777216: 1} total MB 16.777216
+    PF total 1794.437120 MB
+    R  feasible U       min..max MB at avg ID width    G U if k=5 uniform/no inter-row correlation
+    1     3.. 6         3779.49.. 4549.21                    5.00 ->  4292.64 MB
+    2     3..12         3779.49.. 6088.65                    9.93 ->  5558.80 MB
+    3     3..18         3779.49.. 7628.10                   14.81 ->  6808.48 MB
+    4     3..24         3779.49.. 9167.54                   19.61 ->  8041.89 MB
+--- mtp ---
+    matrix         MB/site x count -> total MB
+    qa         3.276800 x 3 -> 9.830400
+    kv         1.310720 x 3 -> 3.932160
+    qb         10.485760 x 3 -> 31.457280
+    oa         8.388608 x 3 -> 25.165824
+    ob         10.485760 x 3 -> 31.457280
+    router     1.310720 x 3 -> 3.932160
+    mixers     1.966080 x 3 -> 5.898240
+    shared_gu  5.898240 x 3 -> 17.694720
+    shared_d   2.949120 x 3 -> 8.847360
+    U_gu        -> 17.694720
+    U_d         -> 8.847360
+    head        -> 248.217600
+    counts by routed (gate,up,down) bytes: [((2949120, 2949120, 2949120), 384)]
+    fixed=386.433024 MB; uniform ID unit=26.542080 MB per mean U across these layers
+    C nominal prefetch by site, incl. dense scales/bias, not additional compulsory bytes:
+    O {16777216: 3} total MB 50.331648
+    F {7209472: 3} total MB 21.628416
+    X {15132672: 2} total MB 30.265344
+    H {16777216: 1} total MB 16.777216
+    PF total 119.002624 MB
+C MTP ingest main_proj 39.321600 MB, 3 wkv 3.932160 MB (also in pass), total 43.253760 MB
+C W2 per step 16.564000 MB (Q 16.547840 + scales 0.016160); W1 512 unique bytes/step/slot
+C W1 requests 4.136960 MB (one 512 B row x 8080 CTAs/step), W2 scale requests 2068480 B (scalar lanes)
+C W3 draft, one slot, J=W, W2 fully warm after first to always cold
+    G U=3 -> 525.8770 to 559.0050 MB/rank incl ingest, W2, both wkv applications
+    G U=6 -> 605.5033 to 638.6313 MB/rank incl ingest, W2, both wkv applications
+    G U=9 -> 685.1295 to 718.2575 MB/rank incl ingest, W2, both wkv applications
+C W5 draft, one slot, J=W, W2 fully warm after first to always cold
+    G U=3 -> 525.8770 to 592.1330 MB/rank incl ingest, W2, both wkv applications
+    G U=10 -> 711.6716 to 777.9276 MB/rank incl ingest, W2, both wkv applications
+    G U=15 -> 844.3820 to 910.6380 MB/rank incl ingest, W2, both wkv applications
+C su+sv side terms per live MoE id 37632 B, 1 head 0.1395 MB, 1 target layer dense 0.1188 MB (no ix)
+C one W3 draft at U=6; G target U -> C unique matrix + W2 first/last bounds (before PF reloads, attention, scales)
+    10 6181.011..6214.139 MB (26.758..26.901 ms at 231 GB/s)
+    13 6950.732..6983.860 MB (30.090..30.233 ms at 231 GB/s)
+    16 7720.452..7753.580 MB (33.422..33.565 ms at 231 GB/s)
+C 3.6 ms = 831.6 MB = 3.241 fewer target expert IDs/layer at mean widths
+C PF bytes if all sites active 1913.4397 MB. G reload fractions -> MB and ideal ms saved, not all removable.
+      0%    0.000 MB  0.000 ms
+      1%   19.134 MB  0.083 ms
+      5%   95.672 MB  0.414 ms
+     10%  191.344 MB  0.828 ms
+     20%  382.688 MB  1.657 ms
+C L2 24 MiB; if reserving the reported maximum 18 MiB for reuse across one gap: 0.0817 ms peak credit

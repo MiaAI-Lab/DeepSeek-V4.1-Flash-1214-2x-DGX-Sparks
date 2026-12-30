@@ -1,0 +1,205 @@
+Subject: [PATCH] dsv41 0169 Vectorize aligned prefill rotations with a scalar fallback
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+Jay Leaton / Robert Wojciechowski https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/931f99a61364b697de1ab35459512032e0240027/zig/patches-upstream/0014-x3gm-vectorize-rot_kernel-loads-and-stores-with-64-b.patch
+
+Controls
+  TF_DSV41_GM_ROT_VEC
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm.cu b/zig/kernels/cuda/exl3_block/x3gm.cu
+index 748872bb..9a0ef846 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm.cu
+@@ -285,6 +285,54 @@ __global__ void __launch_bounds__(256) rot_kernel(const TIN* __restrict__ x, int
+     }
+ }
+ 
++template <typename TIN>
++__device__ __forceinline__ void load4_vec(const TIN* p, bool aligned8, float (&out)[4]) {
++    if (aligned8) {
++        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
++        const TIN* v = reinterpret_cast<const TIN*>(&raw);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) out[j] = to_f<TIN>(v[j]);
++    } else {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) out[j] = to_f<TIN>(p[j]);
++    }
++}
++
++template <typename TIN, int MATS>
++__global__ void __launch_bounds__(256) rot_vec8_k(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
++                                                  const half* __restrict__ suh0, const half* __restrict__ suh1,
++                                                  half* __restrict__ out0, half* __restrict__ out1, int K, int slots,
++                                                  int items) {
++    const int item = blockIdx.x * 8 + (threadIdx.x >> 5);
++    if (item >= items) return;                                // warp-uniform
++    const int KB = K >> 7, p = item / KB, blk = item % KB, lane = threadIdx.x & 31;
++    const int e = pick[p];
++    if (e < 0) return;
++    const int off = blk * 128 + 4 * lane;
++    const TIN* xr = x + (size_t)(p / slots) * x_stride + off;
++    float xv[4];
++    load4_vec<TIN>(xr, (reinterpret_cast<uintptr_t>(xr) & 7) == 0, xv);
++#pragma unroll
++    for (int m = 0; m < MATS; ++m) {
++        const half* suh = (m ? suh1 : suh0) + (size_t)e * K + off;
++        float scale[4], v[4];
++        load4_vec<half>(suh, (reinterpret_cast<uintptr_t>(suh) & 7) == 0, scale);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xv[j] * scale[j];
++        tf_exl3::fwht128(v, lane);
++        alignas(8) half oh[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) oh[j] = __float2half_rn(v[j] * HAD);
++        half* dst = (m ? out1 : out0) + (size_t)p * K + off;
++        if ((reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
++            *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(oh);
++        } else {
++#pragma unroll
++            for (int j = 0; j < 4; ++j) dst[j] = oh[j];
++        }
++    }
++}
++
+ // Tests: W_q [K, N] fp16 of one trellis through decode_a (words staged in shared memory as the gm kernels stage them).
+ template <int K2>
+ __global__ void __launch_bounds__(32) dequant_kernel(const uint32_t* __restrict__ T, half* __restrict__ out, int N) {
+@@ -461,6 +509,13 @@ DSV41_X3GM_ROT(__nv_bfloat16, 1)
+ DSV41_X3GM_ROT(__nv_bfloat16, 2)
+ DSV41_X3GM_ROT(half, 1)
+ DSV41_X3GM_ROT(half, 2)
++#define DSV41_X3GM_VEC(T, M) template __global__ void dsv41_x3gm::rot_vec8_k<T, M>(const T* __restrict__, int, \
++    const int* __restrict__, const half* __restrict__, const half* __restrict__, half* __restrict__, \
++    half* __restrict__, int, int, int);
++DSV41_X3GM_VEC(__nv_bfloat16, 1)
++DSV41_X3GM_VEC(__nv_bfloat16, 2)
++DSV41_X3GM_VEC(half, 1)
++DSV41_X3GM_VEC(half, 2)
+ template __global__ void dsv41_x3gm::dequant_kernel<3>(const uint32_t* __restrict__, half* __restrict__, int);
+ template __global__ void dsv41_x3gm::dequant_kernel<4>(const uint32_t* __restrict__, half* __restrict__, int);
+ template __global__ void dsv41_x3gm::dequant_kernel<5>(const uint32_t* __restrict__, half* __restrict__, int);
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 7fcf9393..25465cc8 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -38,6 +38,10 @@ const entries = [_]Entry{
+     entry("dsv41_attn", "tf_dsv41_attn_wr_cl", 256, 90240, 5, true, 168, 0, 256),
+     entry("dsv41_attn", "tf_dsv41_attn_wr_cl_rows", 256, 90240, 5, true, 168, 0, 256),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE", 512, 0, 1, false, 99, 32896, 512),
++    entry("dsv41_x3gm", "_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", 256, 0, 1, false, 27, 0, 256),
++    entry("dsv41_x3gm", "_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii", 256, 0, 1, false, 32, 0, 256),
++    entry("dsv41_x3gm", "_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii", 256, 0, 1, false, 28, 0, 256),
++    entry("dsv41_x3gm", "_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi2EEEvPKT_iPKiPKS1_S8_PS1_S9_iii", 256, 0, 1, false, 32, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index de85fb6f..ac10a99f 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -135,9 +135,13 @@ pub var gm_sms_cap: usize = 0;
+ 
+ const gm_sym = struct {
+     const rot_bf16_1 = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii";
++    const vec_bf16_1 = "_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii";
+     const rot_bf16_2 = "_ZN10dsv41_x3gm10rot_kernelI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii";
++    const vec_bf16_2 = "_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii";
+     const rot_f16_1 = "_ZN10dsv41_x3gm10rot_kernelI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii";
++    const vec_f16_1 = "_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii";
+     const rot_f16_2 = "_ZN10dsv41_x3gm10rot_kernelI6__halfLi2EEEvPKT_iPKiPKS1_S8_PS1_S9_iii";
++    const vec_f16_2 = "_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi2EEEvPKT_iPKiPKS1_S8_PS1_S9_iii";
+ };
+ 
+ // -- Loaded functions -------------------------------------------------------------------------------------------
+@@ -190,6 +194,10 @@ pub const Functions = struct {
+     }
+ 
+     /// Resolves every instance (a wrong name fails here, not on a rare path) and opts x3gm into its shared memory.
++    pub fn vectorRotation(f: *Functions, x3gm: cuda.Module) !void {
++        f.gm_rot = .{ .{ try x3gm.function(gm_sym.vec_bf16_1), try x3gm.function(gm_sym.vec_bf16_2) }, .{ try x3gm.function(gm_sym.vec_f16_1), try x3gm.function(gm_sym.vec_f16_2) } };
++    }
++
+     pub fn resolve(experts: cuda.Module, x3ld: cuda.Module, x3pf: cuda.Module, x3gm: cuda.Module, x3gm_plan: cuda.Module, x3gm3: cuda.Module, router_glue: cuda.Module, x3ld_epi: cuda.Module, optin: u32) !Functions {
+         var f = try resolveBase(experts);
+         inline for (ld_cfgs, 0..) |c, ci| inline for (ranges, 0..) |r, ri| {
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index 2732d73a..33f1c19d 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -111,6 +111,10 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_ix_wp"), 64, 0, 1);
+     @import("catalog_geometry.zig").note(try m[25].function("tf_dsv41_top_cached"), 1024, 0, 1);
+     @import("catalog_geometry.zig").note(try m[11].function("_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE"), 512, 0, 1);
++    @import("catalog_geometry.zig").note(try m[3].function("_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li1EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii"), 256, 0, 1);
++    @import("catalog_geometry.zig").note(try m[3].function("_ZN10dsv41_x3gm10rot_vec8_kI13__nv_bfloat16Li2EEEvPKT_iPKiPK6__halfS9_PS7_SA_iii"), 256, 0, 1);
++    @import("catalog_geometry.zig").note(try m[3].function("_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi1EEEvPKT_iPKiPKS1_S8_PS1_S9_iii"), 256, 0, 1);
++    @import("catalog_geometry.zig").note(try m[3].function("_ZN10dsv41_x3gm10rot_vec8_kI6__halfLi2EEEvPKT_iPKiPKS1_S8_PS1_S9_iii"), 256, 0, 1);
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 72107d64..34d813e6 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 151, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 152, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 5111ddb1..4efe7174 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -128,6 +128,7 @@ pub const Kernels = struct {
+         const optin: u32 = @intCast(try ctx.attribute(.max_shared_memory_per_block_optin));
+         k.kv_glue = try kv_glue.Functions.resolve(k.mods[27]);
+         k.exl3 = try exl3.Functions.resolve(k.mods[0], k.mods[1], k.mods[2], k.mods[3], k.mods[19], k.mods[24], k.mods[26], k.mods[28], optin);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_GM_ROT_VEC", false)) try k.exl3.vectorRotation(k.mods[3]);
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index f188b27f..5561b190 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 96), checked);
++    try t.expectEqual(@as(usize, 100), checked);
+ }
+ 
+ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form gets the down launch's tables and a plane of blocks more" {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 2a073857..ff225f38 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -353,6 +353,7 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_ROUTER_MATCH")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_MATCH\x00");
+         if (env.Process.get(.{}, "TF_DSV41_MARKOV_SNAKE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MARKOV_SNAKE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
++        if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f0cb885c..f7c1ea3a 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -111,6 +111,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ROUTER_MATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARKOV_SNAKE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_SPLIT2_R5", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_GM_ROT_VEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

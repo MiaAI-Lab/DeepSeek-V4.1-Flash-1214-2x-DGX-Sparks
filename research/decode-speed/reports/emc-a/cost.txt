@@ -1,0 +1,2 @@
+top_k 20: 2.25 us a row (checksum 35258064)
+top_k 64: 14.01 us a row (checksum 34373400)

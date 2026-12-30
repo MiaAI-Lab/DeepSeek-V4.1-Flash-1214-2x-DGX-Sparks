@@ -1,0 +1,660 @@
+Subject: [PATCH] dsv41: 0752 L2 prefetches between the row window and the draft pass (TF_DSV41_ROUND_PREFETCH)
+
+Layer 0 and the first drafter block have no prefetch: no site runs before them. Off by default; draft launches the block's
+projections (its X table, 16 MB at most) behind the row window's head, layer0 launches layer 0's behind the draft pass, both
+does both, on the prefetch stream, outside every captured graph, and main never waits for them. Every word also logs the
+mean time of layer 0's graph, of the later layers and of the draft pass every 256 windows; time does only that, as the
+control. Prefetches write nothing, so no bit changes.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 04b760e3..f029b8fa 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -455,6 +455,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_IX_WP_KERNEL` | tool, test | other |
+ | `TF_DSV41_ATTN_WRITE` | tool, test | other |
+ | `TF_DSV41_ATTN_WRITE_FEW` | tool, test | other |
++| `TF_DSV41_ROUND_PREFETCH` | tool, test | other |
+ | `TF_DSV41_SEARCH_FIRST` | tool, test | other |
+ | `TF_DSV41_INDEX_BOUND` | tool, test | other |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4a6b6bf0..bcdb4787 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -653,6 +653,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
+ | `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
++| `TF_DSV41_ROUND_PREFETCH` | 0 or off, time, layer0, draft or both (case-insensitive; default off; the same value on both ranks). L2 prefetches between a row window and the draft pass, on the stream of `TF_DSV41_L2PF` and nothing waits for them: `draft` loads the first drafter block's projections behind the window's head, `layer0` layer 0's behind the draft pass, `both` does both. Each also logs the mean time of layer 0, the window and the draft pass every 256 windows; `time` does only that and is the run to compare with. Needs `TF_DSV41_L2PF=1`; layer 0's time needs `TF_DSV41_ROUND_GRAPH=1` |
+ | `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..1ee6ca6c 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -13,6 +13,7 @@ const fwd = @import("forward.zig");
+ const eh = @import("engram_host.zig");
+ const graphs = @import("graphs.zig");
+ const round_graph = @import("round_graph.zig");
++const round_prefetch = @import("round_prefetch.zig");
+ const rowtab = @import("rowtab.zig");
+ const rowmode = @import("rowmode.zig");
+ const slots_mod = @import("slots.zig");
+@@ -288,6 +289,7 @@ pub const Batch = struct {
+             m.armed = false;
+         };
+         pt.mark(.bookkeep);
++        try round_prefetch.windowStart(r, key.ctx);
+         if (b.g) |*g| {
+             const fp = b.fingerprint();
+             pt.mark(.fingerprint);
+@@ -301,6 +303,7 @@ pub const Batch = struct {
+                 const t0 = ph.nowNs();
+                 const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
+                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
++                if (pi == 0 and at != null) try round_prefetch.windowSplit(r);
+                 switch (out) {
+                     .captured => {
+                         const ns = ph.nowNs() - t0;
+@@ -314,9 +317,11 @@ pub const Batch = struct {
+                 if (outcomeLog(out, g)) std.log.scoped(.dsv41).info("row graphs: capture {d} ({d} rows, context bucket {d}, part {d}), {d} replayed", .{ g.cache.stats.captured, pk.rows, pk.ctx, pk.part, g.cache.stats.replayed });
+             }
+             if (at != null) b.stats.split += 1;
++            try round_prefetch.windowEnd(r);
+             return f.gatedEnd();
+         }
+         try r.timedWindow(cs);
++        try round_prefetch.windowEnd(r);
+         try f.gatedEnd();
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..370f8620 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -33,6 +33,7 @@ const gg = @import("grammar_gpu.zig");
+ const dspark_rows = @import("dspark_rows.zig");
+ const dspark_slots = @import("dspark_slots.zig");
+ const l2pf_mod = @import("l2pf.zig");
++const round_prefetch = @import("round_prefetch.zig");
+ const iface = @import("draft/iface.zig");
+ const cuda_stage = @import("cuda_stage.zig");
+ const stage = @import("stage_range.zig");
+@@ -227,8 +228,10 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        var wire = protocol.imageWire(vision.images, vision.bias);
++        wire = protocol.withSetting(wire, protocol.round_prefetch_bit, @backingInt(try round_prefetch.read()));
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_ROUND_PREFETCH must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -415,6 +418,7 @@ pub const Model = struct {
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
++        try round_prefetch.install(gpa, &m.f);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+         const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+         try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
+@@ -561,6 +565,7 @@ pub const Model = struct {
+         if (m.f.kv) |k| k.deinitAfterDrain();
+         if (m.carve) |c| kvs.closeCarveout(gpa, c); // the pool gave its spans back above
+         m.f.deinitAfterDrain();
++        round_prefetch.uninstall();
+         if (m.l2pf) |p| {
+             m.runner.l2pf = null;
+             p.deinit();
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..16ddf6e6 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("round_prefetch_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 3c026ff9..aac590d1 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -13,6 +13,7 @@ const dspark = @import("draft/dspark.zig");
+ const dsd = @import("dspark_dev.zig");
+ const ph = @import("phases.zig");
+ const core = @import("dspark_slots.zig");
++const round_prefetch = @import("round_prefetch.zig");
+ const SlotPass = core.SlotPass;
+ const self = core.SlotPass.self;
+ const propose = core.SlotPass.propose;
+@@ -229,6 +230,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         }
+     }
+     x.armed = @splat(null);
++    try round_prefetch.passStart(r);
+     // the accept's inputs: the armed slots' window ids at their rows, their (first row, rows, start)
+     const h: []i64 = @alignCast(std.mem.bytesAsSlice(i64, x.hscr.?.bytes[0 .. 8 * scr_len]));
+     for (slots[0..k], 0..) |sl, j| {
+@@ -305,6 +307,8 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         try d.settle(); // counted here on every rank (rank 0's collect does not count it again)
+     }
+     try d.mark();
++    // rank 0 launches the chain of a pass without its own only once the asks are known (takeDevice)
++    if (use_full or x.f.comm.rank() != 0) try round_prefetch.passEnd(r);
+     if (x.f.comm.rank() == 0 or x.f.link == null) {
+         x.dl = .{ .k = k, .width = n, .emit_j = eff_ej, .slots = undefined, .full = use_full, .full_params = fparams };
+         @memcpy(x.dl.?.slots[0..k], slots[0..k]);
+@@ -366,6 +370,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+     }
+     // the chain after the round's passes (enqueued at the pick), the round's event re-recorded after it
+     if (try x.launchChain(asks, dl.width) or x.dev.?.active == .graphs) try x.dev.?.mark();
++    try round_prefetch.passEnd(x.f.runner);
+     return true;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..c83b24ee 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 76, 46, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 16c0000e..07cf96dd 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -215,6 +215,8 @@ pub const Forward = struct {
+         for (buckets) |n| try p.add(try f.program(n));
+         if (f.stage_rank == null and !f.front_stage)
+             try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
++        if (f.stage_rank == null and !f.front_stage)
++            try @import("round_prefetch.zig").addTables(try @import("round_prefetch.zig").read(), &p, f.arena.allocator(), f.cfg, f.widths, f.opts);
+         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
+         return p;
+     }
+diff --git a/zig/src/families/deepseek_v41/round_prefetch.zig b/zig/src/families/deepseek_v41/round_prefetch.zig
+new file mode 100644
+index 00000000..b90264f4
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/round_prefetch.zig
+@@ -0,0 +1,228 @@
++//! TF_DSV41_ROUND_PREFETCH: L2 prefetches where one program hands over to the next, and the time of what they serve.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const block = @import("block.zig");
++const bp = @import("block_prefetch.zig");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++const fwd = @import("forward.zig");
++const run = @import("run.zig");
++
++const log = std.log.scoped(.dsv41);
++
++/// time: the timing alone (the control arm); layer0, draft: that prefetch and the timing; both: the two together.
++pub const Mode = enum(u8) { off, time, layer0, draft, both };
++
++/// layer0: layer 0's X behind the draft pass; draft: the first drafter block's X behind the window's head.
++pub const Site = enum { layer0, draft };
++
++pub fn read() !Mode {
++    return @fromBackingInt(@intCast(try @import("sys").environment.read(u8, "TF_DSV41_ROUND_PREFETCH", 0)));
++}
++
++pub fn has(mode: Mode, site: Site) bool {
++    return mode == .both or (mode == .layer0 and site == .layer0) or (mode == .draft and site == .draft);
++}
++
++/// The layer whose X table a site launches.
++pub fn layerOf(cfg: *const @import("config.zig").Config, site: Site) ?u32 {
++    var bs: [8]u32 = undefined;
++    const ds = @import("dspark_layout.zig").blocks(cfg, &bs);
++    return switch (site) {
++        .layer0 => 0,
++        .draft => if (ds.len > 0) ds[0] else null,
++    };
++}
++
++/// The one launch of a site: its table's paced prefetch, as the windows' own X sites issue theirs.
++pub fn emit(e: *block.Emitter, L: u32) ![]const calls.Call {
++    const from = e.out.items.len;
++    const rows = e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .x)), e.o.siteBudget(.x));
++    try bp.paced(e, try e.fmt("s.L{d}.pf.x", .{L}), rows);
++    return e.out.items[from..];
++}
++
++/// The tables the sites need and no window names, into the buffer plan (l2pf.zig fills them at boot).
++pub fn addTables(mode: Mode, p: *buffers.Plan, a: std.mem.Allocator, cfg: *const @import("config.zig").Config, w: *const block.Widths, o: block.Options) !void {
++    if (mode == .off or o.format == .release_fp8) return;
++    var e: block.Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = 1, .start = 0 };
++    for (std.enums.values(Site)) |site| if (has(mode, site)) try p.add(try emit(&e, layerOf(cfg, site) orelse continue));
++}
++
++/// The first position past which layer 0 runs its indexer, whose projection the short table leaves out; 0: always.
++fn shortEnd(cfg: *const @import("config.zig").Config, w: *const block.Widths, o: block.Options, a: std.mem.Allocator) u64 {
++    if (!bp.skipIxEnabled()) return 0;
++    const limit: u64 = @as(u64, @intCast(@max(0, cfg.compressRatio(0)))) * cfg.index_topk;
++    if (limit == 0) return 0;
++    const e: block.Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = 1, .start = @intCast(limit - 1) };
++    return if (bp.skipIndexFor(&e, 0)) limit else 0;
++}
++
++const sets = 8;
++const report_every = 256;
++
++/// A window's and its draft pass's timing events: head part, whole window, pass.
++const Set = struct { ev: [5]cuda.Event, have: [5]bool = @splat(false) };
++const At = enum(u3) { start, head, end, pass, passed };
++
++pub const State = struct {
++    gpa: std.mem.Allocator,
++    arena: std.heap.ArenaAllocator,
++    mode: Mode,
++    rank: u32,
++    calls: [2][]const calls.Call = @splat(&.{}),
++    /// layer 0's table without the indexer's projection, for windows that end at or before `short_end`
++    short: []const calls.Call = &.{},
++    short_end: u64 = 0,
++    /// where the window's head ended on the main stream (`draft` starts there), where the pass ended (`layer0`)
++    behind: [2]cuda.Event,
++    ended: bool = false,
++    next_end: u64 = 0,
++    ring: [sets]Set,
++    at: usize = 0,
++    windows: u64 = 0,
++    launched: [2]u64 = @splat(0),
++    /// sums in us and counts of (layer 0's graph, the whole window, the draft pass)
++    us: [3]f64 = @splat(0),
++    count: [3]u64 = @splat(0),
++
++    pub fn deinit(s: *State) void {
++        for (&s.behind) |*e| e.deinit();
++        for (&s.ring) |*r| for (&r.ev) |*e| e.deinit();
++        s.arena.deinit();
++        s.gpa.destroy(s);
++    }
++
++    fn mark(s: *State, r: *run.Runner, at: At) !void {
++        const x = &s.ring[s.at];
++        try x.ev[@backingInt(at)].record(r.stream);
++        x.have[@backingInt(at)] = true;
++    }
++
++    /// The window is one the prefetches serve (up to TF_DSV41_L2PF_ROWS rows).
++    fn started(s: *const State) bool {
++        return s.ring[s.at].have[@backingInt(At.start)];
++    }
++
++    /// Adds the oldest window's times, when the device is past them, and reuses its events for the next one.
++    fn turn(s: *State) !void {
++        s.at = (s.at + 1) % sets;
++        const x = &s.ring[s.at];
++        const spans = [_][2]At{ .{ .start, .head }, .{ .start, .end }, .{ .pass, .passed } };
++        for (spans, 0..) |p, i| {
++            const a = @backingInt(p[0]);
++            const b = @backingInt(p[1]);
++            if (!x.have[a] or !x.have[b] or !try x.ev[b].done()) continue;
++            s.us[i] += 1000.0 * @as(f64, try x.ev[a].elapsedMs(x.ev[b]));
++            s.count[i] += 1;
++        }
++        x.have = @splat(false);
++        s.windows += 1;
++        if (s.windows % report_every != 0) return;
++        log.info("round prefetch ({t}, rank {d}): {d} windows: layer 0 {d:.1} us ({d} timed), window {d:.1} us ({d}), draft pass {d:.1} us ({d}); launched layer0 {d}, draft {d}", .{
++            s.mode, s.rank, report_every, mean(s.us[0], s.count[0]), s.count[0], mean(s.us[1], s.count[1]), s.count[1], mean(s.us[2], s.count[2]), s.count[2], s.launched[0], s.launched[1],
++        });
++        s.us = @splat(0);
++        s.count = @splat(0);
++        s.launched = @splat(0);
++    }
++
++    fn launch(s: *State, r: *run.Runner, site: Site) !void {
++        const p = r.l2pf orelse return;
++        const i = @backingInt(site);
++        const cs = if (site == .layer0 and s.next_end <= s.short_end and s.short.len > 0) s.short else s.calls[i];
++        if (cs.len == 0) return;
++        // on the prefetch stream behind the event alone: main never waits for it, and no window finds a fork open
++        try p.stream.wait(s.behind[i]);
++        for (cs) |*c| try r.issueOn(p.stream, c, r.scratch);
++        s.launched[i] += 1;
++    }
++};
++
++fn mean(sum: f64, n: u64) f64 {
++    return if (n == 0) 0 else sum / @as(f64, @floatFromInt(n));
++}
++
++/// This process's sites; null: off (the served path then runs as before).
++pub var state: ?*State = null;
++
++/// After l2pf.install filled the tables: the launches built once, the events made; null when off or without L2PF.
++pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward) !void {
++    const mode = try read();
++    if (mode == .off) return;
++    const rank = f.opts.rank;
++    if (f.runner.l2pf == null and mode != .time) {
++        if (rank == 0) log.warn("round prefetch: TF_DSV41_ROUND_PREFETCH={t} has no effect, it needs TF_DSV41_L2PF=1", .{mode});
++        return;
++    }
++    const s = try gpa.create(State);
++    errdefer gpa.destroy(s);
++    s.* = .{ .gpa = gpa, .arena = .init(gpa), .mode = mode, .rank = rank, .behind = undefined, .ring = undefined };
++    errdefer s.arena.deinit();
++    for (&s.behind) |*e| e.* = try cuda.Event.init(f.runner.d, false);
++    for (&s.ring) |*r| {
++        r.* = .{ .ev = undefined };
++        for (&r.ev) |*e| e.* = try cuda.Event.init(f.runner.d, true);
++    }
++    const a = s.arena.allocator();
++    const e = try a.create(block.Emitter);
++    e.* = .{ .a = a, .cfg = f.cfg, .w = f.widths, .o = f.opts, .n = 1, .start = 0 };
++    for (std.enums.values(Site)) |site| if (has(mode, site)) {
++        const L = layerOf(f.cfg, site) orelse continue;
++        s.calls[@backingInt(site)] = try a.dupe(calls.Call, try emit(e, L));
++    };
++    if (has(mode, .layer0) and f.runner.addressOf("s.L0.pf.x.noix") != null) {
++        s.short_end = shortEnd(f.cfg, f.widths, f.opts, a);
++        const from = e.out.items.len;
++        try bp.paced(e, "s.L0.pf.x.noix", e.takeBudget(try e.srcSizes(try bp.l2pfSourcesNoIx(e, 0)), f.opts.siteBudget(.x)));
++        s.short = try a.dupe(calls.Call, e.out.items[from..]);
++    }
++    state = s;
++    const rg = try @import("round_graph.zig").current();
++    if (rank == 0 and !(rg.split and rg.head == 1)) log.warn("round prefetch: layer 0 is timed only with TF_DSV41_ROUND_GRAPH=1 and TF_DSV41_ROUND_GRAPH_HEAD=1", .{});
++    if (rank == 0) log.info("round prefetch: {t}; layer 0 {d}, first drafter block {d} launches a round; times every {d} windows", .{ mode, s.calls[0].len, s.calls[1].len, report_every });
++}
++
++pub fn uninstall() void {
++    if (state) |s| s.deinit();
++    state = null;
++}
++
++/// Around a row window: before its first graph, between its parts, behind its head. `end`: its context bucket.
++pub fn windowStart(r: *run.Runner, end: u64) !void {
++    const s = state orelse return;
++    try s.turn();
++    s.ended = false;
++    s.next_end = end;
++    if (r.l2pf == null or r.rows <= r.l2pf.?.rows) try s.mark(r, .start);
++}
++
++pub fn windowSplit(r: *run.Runner) !void {
++    const s = state orelse return;
++    if (s.started()) try s.mark(r, .head);
++}
++
++pub fn windowEnd(r: *run.Runner) !void {
++    const s = state orelse return;
++    if (!s.started()) return;
++    try s.mark(r, .end);
++    try s.behind[@backingInt(Site.draft)].record(r.stream);
++    s.ended = true;
++}
++
++/// A draft pass is certain: the first block's weights start behind the window's head, beside choice and ingest.
++pub fn passStart(r: *run.Runner) !void {
++    const s = state orelse return;
++    if (s.ended) try s.launch(r, .draft);
++    s.ended = false;
++    try s.mark(r, .pass);
++}
++
++/// The pass and its chain are launched: layer 0's weights start behind them, for the window that comes next.
++pub fn passEnd(r: *run.Runner) !void {
++    const s = state orelse return;
++    try s.mark(r, .passed);
++    try s.behind[@backingInt(Site.layer0)].record(r.stream);
++    try s.launch(r, .layer0);
++}
+diff --git a/zig/src/families/deepseek_v41/round_prefetch_test.zig b/zig/src/families/deepseek_v41/round_prefetch_test.zig
+new file mode 100644
+index 00000000..12d42183
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/round_prefetch_test.zig
+@@ -0,0 +1,174 @@
++//! TF_DSV41_ROUND_PREFETCH: off adds no table and touches no stream; on, each launch sits behind its own event only.
++
++const std = @import("std");
++const testing = std.testing;
++const cuda = @import("cuda");
++const abi = cuda.abi;
++const block = @import("block.zig");
++const bp = @import("block_prefetch.zig");
++const buffers = @import("buffers.zig");
++const calls = @import("block_calls.zig");
++const check = @import("calls_check.zig");
++const rp = @import("round_prefetch.zig");
++const run = @import("run.zig");
++const Config = @import("config.zig").Config;
++
++const opts: block.Options = .{ .r1 = true, .rows = true, .kv_norm_store = true, .short_idx_skip = true, .l2pf_budget_x = 16 << 20 };
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    return w;
++}
++
++test "round prefetch: off and time plan no table; the others plan the tables their launches read" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    const want = [_]struct { m: rp.Mode, roles: []const []const u8 }{
++        .{ .m = .off, .roles = &.{} },
++        .{ .m = .time, .roles = &.{} },
++        .{ .m = .layer0, .roles = &.{"s.L0.pf.x"} },
++        .{ .m = .draft, .roles = &.{"s.L40.pf.x"} },
++        .{ .m = .both, .roles = &.{ "s.L0.pf.x", "s.L40.pf.x" } },
++    };
++    for (want) |x| {
++        var p: buffers.Plan = .{ .a = a };
++        try rp.addTables(x.m, &p, a, &cfg, &w, opts);
++        try testing.expectEqual(x.roles.len, p.sizes.count());
++        for (x.roles, p.sizes.keys(), p.sizes.values()) |role, got, bytes| {
++            try testing.expectEqualStrings(role, got);
++            var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = opts, .n = 1, .start = 0 };
++            const L = rp.layerOf(&cfg, if (role[3] == '0') .layer0 else .draft).?;
++            const cs = try rp.emit(&e, L);
++            try testing.expectEqual(@as(usize, 1), cs.len);
++            try testing.expectEqualStrings("tf_dsv41_l2pace_v1.paced", cs[0].name);
++            // the row count l2pf.fill demands of a table: the sources within the site's budget
++            const rows = e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .x)), opts.siteBudget(.x));
++            try testing.expectEqual(@as(u64, @intCast(16 * rows)), bytes);
++        }
++    }
++}
++
++/// The driver's calls in order: r<event>@<stream>, w<event>@<stream>, and the launches (glue calls here) as "go".
++const Fake = struct {
++    var text: [4096]u8 = undefined;
++    var len: usize = 0;
++    var events: usize = 0;
++    fn put(comptime f: []const u8, args: anytype) void {
++        len += (std.fmt.bufPrint(text[len..], f, args) catch unreachable).len;
++    }
++    fn create(out: *abi.Event, _: c_uint) callconv(.c) i32 {
++        events += 1;
++        out.* = @ptrFromInt(events);
++        return 0;
++    }
++    fn destroy(_: abi.Event) callconv(.c) i32 {
++        events -= 1;
++        return 0;
++    }
++    fn record(e: abi.Event, s: abi.Stream) callconv(.c) i32 {
++        put("r{d}@{d} ", .{ @intFromPtr(e), @intFromPtr(s) });
++        return 0;
++    }
++    fn wait(s: abi.Stream, e: abi.Event, _: c_uint) callconv(.c) i32 {
++        put("w{d}@{d} ", .{ @intFromPtr(e), @intFromPtr(s) });
++        return 0;
++    }
++    fn query(_: abi.Event) callconv(.c) i32 {
++        return 0;
++    }
++    fn elapsed(out: *f32, a: abi.Event, b: abi.Event) callconv(.c) i32 {
++        out.* = @as(f32, @floatFromInt(@intFromPtr(b))) - @as(f32, @floatFromInt(@intFromPtr(a)));
++        return 0;
++    }
++    fn glue(_: *anyopaque, _: *run.Runner, c: *const calls.Call) anyerror!void {
++        put("{s} ", .{c.name});
++    }
++    fn take() []const u8 {
++        defer len = 0;
++        return std.mem.trimEnd(u8, text[0..len], " ");
++    }
++};
++
++/// One round as batch.zig and dspark_slots_device.zig run it; `rows` in its window.
++fn round(r: *run.Runner, rows: u32, end: u64) !void {
++    r.rows = rows;
++    try rp.windowStart(r, end);
++    try rp.windowSplit(r);
++    try rp.windowEnd(r);
++    try rp.passStart(r);
++    try rp.passEnd(r);
++}
++
++test "round prefetch: each launch waits on the prefetch stream for its event, main waits for nothing" {
++    var d: cuda.Driver = undefined;
++    d.api.cuEventCreate = Fake.create;
++    d.api.cuEventDestroy_v2 = Fake.destroy;
++    d.api.cuEventRecord = Fake.record;
++    d.api.cuStreamWaitEvent = Fake.wait;
++    d.api.cuEventQuery = Fake.query;
++    d.api.cuEventElapsedTime = Fake.elapsed;
++    var r: run.Runner = .{ .gpa = testing.allocator, .d = &d, .stream = .{ .d = &d, .handle = @ptrFromInt(8) }, .kernels = undefined, .triton = undefined, .weights = undefined };
++    defer r.deinit();
++    var none: u8 = 0;
++    r.glue = .{ .ctx = &none, .run = Fake.glue };
++    var side: run.Runner.Side = .{ .stream = .{ .d = &d, .handle = @ptrFromInt(16) }, .fork = undefined, .join = undefined, .rows = 16 };
++    r.l2pf = &side;
++    // off: not one driver call
++    try testing.expect(rp.state == null);
++    try round(&r, 4, 100);
++    try testing.expectEqualStrings("", Fake.take());
++
++    const one = struct {
++        fn call(name: []const u8) calls.Call {
++            return .{ .triton = false, .glue = true, .name = name, .args = &.{} };
++        }
++    };
++    const s = try testing.allocator.create(rp.State);
++    s.* = .{ .gpa = testing.allocator, .arena = .init(testing.allocator), .mode = .both, .rank = 0, .behind = undefined, .ring = undefined };
++    for (&s.behind) |*e| e.* = try cuda.Event.init(&d, false);
++    for (&s.ring) |*x| {
++        x.* = .{ .ev = undefined };
++        for (&x.ev) |*e| e.* = try cuda.Event.init(&d, true);
++    }
++    s.calls = .{ &.{one.call("L0")}, &.{one.call("L40")} };
++    s.short = &.{one.call("L0short")};
++    s.short_end = 1024;
++    rp.state = s;
++    // events 1 and 2: behind the pass, behind the head; 8 to 12: the second set's times
++    try round(&r, 4, 2048);
++    try testing.expectEqualStrings("r8@8 r9@8 r10@8 r2@8 w2@16 L40 r11@8 r12@8 r1@8 w1@16 L0", Fake.take());
++    try testing.expect(!side.open); // no window finds a fork it has to join
++    try round(&r, 4, 1024);
++    try testing.expect(std.mem.endsWith(u8, Fake.take(), "w1@16 L0short"));
++    // a window past TF_DSV41_L2PF_ROWS: nothing behind its head, no window time
++    try round(&r, 17, 2048);
++    try testing.expectEqualStrings("r21@8 r22@8 r1@8 w1@16 L0", Fake.take());
++    // a second pass of the same round does not load the block twice
++    try rp.passStart(&r);
++    try testing.expect(std.mem.indexOf(u8, Fake.take(), "L40") == null);
++    // the times come back once the ring turns: 1000 us an event number
++    for (0..8) |_| try round(&r, 4, 2048);
++    try testing.expect(s.count[0] >= 2 and s.us[0] == 1000.0 * @as(f64, @floatFromInt(s.count[0])));
++    try testing.expect(s.count[2] >= 3);
++    _ = Fake.take();
++    // without a split graph the window is timed all the same, layer 0 is not
++    s.count = @splat(0);
++    for (0..9) |_| {
++        r.rows = 4;
++        try rp.windowStart(&r, 2048);
++        try rp.windowEnd(&r);
++    }
++    try testing.expect(s.count[1] > s.count[0]);
++    // the timing arm launches nothing
++    s.calls = @splat(&.{});
++    s.short = &.{};
++    try round(&r, 4, 2048);
++    try testing.expect(std.mem.indexOf(u8, Fake.take(), "@16 L") == null);
++    rp.uninstall();
++    try testing.expectEqual(@as(usize, 0), Fake.events);
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7fb7c1ff..f51fecb0 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -320,7 +320,7 @@ pub const Runner = struct {
+         if (r.dfr) |d| d.open = false;
+     }
+ 
+-    fn issueOn(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
++    pub fn issueOn(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
+         if (c.glue) {
+             const g = r.glue orelse return error.NoGlue;
+             return g.run(g.ctx, r, c);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c2e22ff..9502d66b 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -359,6 +359,12 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
+         if (env.Process.get(.{}, "TF_DSV41_SEARCH_FIRST")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("SEARCH_FIRST\x00");
++        const between = @import("round_prefetch.zig").read() catch .off;
++        if (between != .off) {
++            h.update("ROUND_PREFETCH=");
++            h.update(@tagName(between));
++            h.update("\x00");
++        }
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..4b4b3093 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,12 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with a setting that must be the same on both ranks at bit `at`; 0 (off) sends `wire` as it was.
++pub fn withSetting(wire: [2]i64, at: u6, value: u8) [2]i64 {
++    return .{ wire[0], wire[1] | @as(i64, value) << at };
++}
++pub const round_prefetch_bit: u6 = 51;
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a4b9cca8..fb857a30 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -197,6 +197,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
++    .{ .name = "TF_DSV41_ROUND_PREFETCH", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "time", "layer0", "draft", "both" }, .word_values = &.{ 0, 0, 1, 2, 3, 4 }, .fold = true, .trim = " \t", .forms = "0 or off, time, layer0, draft or both" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

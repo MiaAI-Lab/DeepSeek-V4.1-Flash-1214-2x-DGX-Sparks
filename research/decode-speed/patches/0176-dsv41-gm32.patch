@@ -1,0 +1,491 @@
+Subject: [PATCH] dsv41: Use 32-member v3 expert passes on short prefills and replay
+
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index 0d7f2a9d..8cf6c520 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -417,6 +417,9 @@ DSV41_X3GM3(1, 1, 2, 8, 4, 4, 8, 1)
+ DSV41_X3GM3(1, 1, 1, 8, 4, 4, 8, 0)
+ DSV41_X3GM3(1, 1, 1, 8, 4, 4, 8, 1)
+ DSV41_X3GM3(1, 1, 1, 8, 2, 6, 8, 1)
++// PF_GM32 uses a separate 32-member plan. Both kernels keep eight warps per CTA.
++DSV41_X3GM3(2, 2, 2, 4, 2, 4, 4, 1)
++DSV41_X3GM3(1, 1, 1, 4, 4, 4, 4, 1)
+ 
+ // TF_DSV41_GM_AHEAD: the served pair (gate/up 1, down 9 of v3_variants) with its weights asked into L2 AHD stages ahead
+ #define DSV41_X3GM3A(MATS, XM, MTL, NG, KS, NSA, NGR, LEAN, AHD) \
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 3e0c546b..0bfd1580 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -10,7 +10,7 @@
+ const registry = @import("registry.zig");
+ const limits = @import("limits.zig");
+ 
+-const Entry = struct { launch: limits.CudaLaunch, measured: limits.Usage };
++const Entry = struct { launch: limits.CudaLaunch, measured: limits.Usage, optional_shared: bool = false };
+ 
+ fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32, dynamic: u32, cluster: u32, opt_in: bool, regs: u32, static: u32, bound: u32) Entry {
+     return .{
+@@ -19,8 +19,17 @@ fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32,
+     };
+ }
+ 
++// Observed on SM 121 with the 13.3 standalone v3 kernels. Recheck on the final fatbin.
++fn gm32(comptime symbol: []const u8, regs: u32) Entry {
++    var e = entry("dsv41_x3gm3", symbol, 256, 36864, 1, true, regs, 288, 256);
++    e.optional_shared = true;
++    return e;
++}
++
+ // Launch geometry from the wrappers, then registers, static bytes and the compiled thread bound.
+ const entries = [_]Entry{
++    gm32("_ZN10dsv41_x3gm10gm3_kernelILi2ELi2ELi2ELi4ELi2ELi4ELi4ELi1EEEvNS_4ArgsE", 127),
++    gm32("_ZN10dsv41_x3gm10gm3_kernelILi1ELi1ELi1ELi4ELi4ELi4ELi4ELi1EEEvNS_4ArgsE", 125),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi3ELi4EEEvNS_4ArgsE", 128, 0, 1, false, 80, 5376, 128),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi5ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 10368, 256),
+     entry("dsv41_router_gemv", "_ZN8dsv41_rg13narrow_kernelILi6ELi8EEEvNS_4ArgsE", 256, 0, 1, false, 80, 12416, 256),
+@@ -127,7 +136,7 @@ const entries = [_]Entry{
+ 
+ pub const records = blk: {
+     var out: [entries.len]registry.CudaRecord = undefined;
+-    for (entries, &out) |e, *r| r.* = .{ .launch = e.launch, .usage = registry.none };
++    for (entries, &out) |e, *r| r.* = .{ .launch = e.launch, .usage = registry.none, .optional_shared = e.optional_shared };
+     break :blk out;
+ };
+ 
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index ac10a99f..0b68c29a 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -109,6 +109,7 @@ pub const v3Of = gmk.v3Of;
+ pub const gmV3 = gmk.gmV3;
+ pub const gmFp8 = gmk.gmFp8;
+ pub const v3_default = gmk.v3_default;
++pub const v3_small = gmk.v3_small;
+ pub const gmTuned2 = gmk.gmTuned2;
+ pub const gm2WidthsOk = gmk.gm2WidthsOk;
+ pub const gm2GuSymbol = gmk.gm2GuSymbol;
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index 24bc94c4..408e50dd 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -78,8 +78,13 @@ pub const v3_variants = [_]V3{
+     .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 2, 6, 8 }, .lean = 1 },
+     .{ .mats = 2, .xm = 2, .t = .{ 2, 8, 2, 4, 4 }, .lean = 1, .ahead = 4 }, // TF_DSV41_GM_AHEAD: variant 1 with its weights ahead
+     .{ .mats = 1, .xm = 1, .t = .{ 1, 8, 4, 4, 8 }, .lean = 1, .ahead = 8 }, // and variant 9
++    // Only for plans capped at 32. Keep v3Of's 64-member sweep separate.
++    .{ .mats = 2, .xm = 2, .t = .{ 2, 4, 2, 4, 4 }, .lean = 1 },
++    .{ .mats = 1, .xm = 1, .t = .{ 1, 4, 4, 4, 4 }, .lean = 1 },
+ };
+ 
++pub const v3_small = .{ .gu = v3_variants.len - 2, .dn = v3_variants.len - 1 };
++
+ pub fn gm3Symbol(comptime v: V3) [:0]const u8 {
+     if (v.ahead > 0) return std.fmt.comptimePrint("_ZN10dsv41_x3gm11gm3a_kernelILi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ v.mats, v.xm, v.t[0], v.t[1], v.t[2], v.t[3], v.t[4], v.lean, v.ahead });
+     return std.fmt.comptimePrint("_ZN10dsv41_x3gm10gm3_kernelILi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ v.mats, v.xm, v.t[0], v.t[1], v.t[2], v.t[3], v.t[4], v.lean });
+@@ -88,7 +93,7 @@ pub fn gm3Symbol(comptime v: V3) [:0]const u8 {
+ /// v3's variants for one projection: gate / up at one or two inputs (xm), or down.
+ pub fn v3Of(mats: u32, xm: u32, out: []usize) []usize {
+     var n: usize = 0;
+-    for (v3_variants, 0..) |v, i| if (v.mats == mats and v.xm == xm) {
++    for (v3_variants, 0..) |v, i| if (v.mats == mats and v.xm == xm and v.t[1] == 8) {
+         out[n] = i;
+         n += 1;
+     };
+@@ -529,3 +534,15 @@ test "gmFp8Shape matches Smem2Fp8 device shared memory" {
+     try std.testing.expectEqual(GmShape{ .threads = 512, .smem = 79872 }, gmFp8Shape(2, 2, .{ 1, 16, 4, 3, 4 }));
+     try std.testing.expectEqual(GmShape{ .threads = 256, .smem = 36864 }, gmFp8Shape(1, 1, .{ 1, 8, 4, 4, 8 }));
+ }
++
++test "32-member v3 tiles stay out of 64-member plan sweeps" {
++    for ([_]usize{ v3_small.gu, v3_small.dn }) |i| {
++        const v = v3_variants[i];
++        var indices: [v3_variants.len]usize = undefined;
++        try std.testing.expect(std.mem.indexOfScalar(usize, v3Of(v.mats, v.xm, &indices), i) == null);
++        const shape = gm2Shape(v.mats, v.xm, v.t);
++        try std.testing.expectEqual(@as(u32, 32), v.t[1] * 8);
++        try std.testing.expectEqual(@as(u32, 256), shape.threads);
++        try std.testing.expectEqual(@as(u32, 36864), shape.smem);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 8e779d6e..54453665 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -148,6 +148,8 @@ pub const Options = struct {
+     gm_v2: knob_types.GmMode = .off,
+     /// TF_DSV41_GM_GU2 (with gm_v2 `one`): a 4,096-row segment's gate / up at the 128-member tile GU2
+     gm_gu2: bool = false,
++    /// A 32-member plan and its v3 tile pair for short TP2 prefill and decoder replay.
++    pf_gm32: bool = false,
+     /// TF_DSV41_INDEX_BUDGET_MIB (bytes): indexer scores + sort keys a launch; past it, row blocks (same bits)
+     index_budget: i64 = 256 << 20,
+     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index c1f6899b..26931540 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 156, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 158, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 7c96dbb7..240f8364 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -33,6 +33,8 @@ pub const State = struct {
+     ids: std.ArrayList(u32) = .empty,
+     /// gm_plan's width-masked picks (int32 [P])
+     masked: ?cuda.DeviceBuffer = null,
++    /// Synchronous route diagnostics. Never enable for a timed comparison.
++    gm_hist: bool = false,
+     /// the segment's layers and the MoE blocks seen: gm_ticket starts each layer's MoE, gm_plan reads its K2 table
+     layers: []const u32 = &.{},
+     moe: usize = 0,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index a88b2048..61aa1d26 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -259,6 +259,9 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         const down = x[7].arg.b;
+         const bm: usize = @intCast(x[8].arg.i);
+         const Et: usize = @intCast(x[9].arg.i);
++        if (st.gm_hist and st.tbo == null and k2 == 0 and Et == 384 and (bm == 32 or bm == 64) and
++            P > 0 and P <= 128 * 6 and dim(pk, 1) == 6)
++            try logGroups(f, r, try r.tensorAddr(pk), P, bm);
+         // k2 0 (x3gm._run_v2's one plan, gm2pf.zig): every pick, no width mask
+         if (k2 == 0) return r.kernels.experts(r.stream).gmPlan(try r.tensorAddr(pk), P, Et, bm, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), try r.tensorAddr(x[4].arg.t), try r.tensorAddr(x[5].arg.t));
+         var nb: [64]u8 = undefined;
+@@ -284,3 +287,69 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     }
+     return Forward.glueFn(ctx, r, c);
+ }
++
++const Groups = struct {
++    // sizes[k] counts routed experts with exactly k members, including idle experts.
++    sizes: [129]u16 = @splat(0),
++    passes32: u32 = 0,
++    passes64: u32 = 0,
++    masked: u32 = 0,
++
++    fn measure(picks: []const i32) !Groups {
++        var counts: [384]u16 = @splat(0);
++        var result = Groups{};
++        for (picks) |expert| {
++            if (expert == counts.len) {
++                result.masked += 1;
++                continue;
++            }
++            if (expert < 0 or expert >= counts.len) return error.BadGlue;
++            counts[@intCast(expert)] += 1;
++        }
++        for (counts) |n| {
++            if (n >= result.sizes.len) return error.BadGlue;
++            result.sizes[n] += 1;
++            result.passes32 += (n + 31) / 32;
++            result.passes64 += (n + 63) / 64;
++        }
++        return result;
++    }
++};
++
++/// Diagnostic only. A device read per MoE layer skews latency measurements.
++fn logGroups(f: *Forward, r: *run.Runner, ptr: u64, pairs: usize, pass: usize) !void {
++    const st = pf.state(f);
++    const phase: []const u8 = if (st.mode != .replay) "full" else if (st.layer >= try ced.decoderStart(f.cfg)) "replay" else "encoder";
++    var picks: [128 * 6]i32 = undefined;
++    const data = std.mem.sliceAsBytes(picks[0..pairs]);
++    try r.stream.synchronize();
++    try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = ptr, .len = data.len }, 0, data);
++    const stats = try Groups.measure(picks[0..pairs]);
++    var buf: [129 * 8]u8 = undefined;
++    var pos: usize = 0;
++    for (stats.sizes, 0..) |n, size| {
++        if (n == 0) continue;
++        const bin = try std.fmt.bufPrint(buf[pos..], " {d}={d}", .{ size, n });
++        pos += bin.len;
++    }
++    std.log.scoped(.dsv41).info("gm_hist rank={d} phase={s} layer={d} rows={d} cap={d} passes32={d} passes64={d} extra={d} masked={d} sizes{s}", .{
++        f.comm.rank(), phase, st.layer, pairs / 6, pass, stats.passes32, stats.passes64, stats.passes32 - stats.passes64, stats.masked, buf[0..pos],
++    });
++}
++
++test "gm_hist counts idle and masked slots and the extra passes at 33 and 65 members" {
++    var picks: [32 + 33 + 64 + 65 + 1]i32 = undefined;
++    @memset(picks[0..32], 0);
++    @memset(picks[32..65], 1);
++    @memset(picks[65..129], 2);
++    @memset(picks[129..194], 383);
++    picks[194] = 384;
++    const groups = try Groups.measure(&picks);
++    try std.testing.expectEqual(@as(u16, 380), groups.sizes[0]);
++    for ([_]usize{ 32, 33, 64, 65 }) |k| try std.testing.expectEqual(@as(u16, 1), groups.sizes[k]);
++    try std.testing.expectEqual(@as(u32, 1), groups.masked);
++    try std.testing.expectEqual(@as(u32, 8), groups.passes32);
++    try std.testing.expectEqual(@as(u32, 5), groups.passes64);
++    try std.testing.expectError(error.BadGlue, Groups.measure(&.{-1}));
++    try std.testing.expectError(error.BadGlue, Groups.measure(&.{385}));
++}
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index 442831fb..76618170 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -42,7 +42,7 @@ pub fn ofLaunches(names: anytype) Mode {
+     var gu2: usize = 0;
+     while (names.next()) |n| {
+         if (std.mem.eql(u8, n, "tf_dsv41_x3gm_v1.rot")) rot += 1;
+-        if (std.mem.eql(u8, n, "tf_dsv41_x3gm_v1.gateup2")) gu2 += 1;
++        if (std.mem.eql(u8, n, "tf_dsv41_x3gm_v1.gateup2") or std.mem.eql(u8, n, "tf_dsv41_x3gm_v1.gateup32")) gu2 += 1;
+     }
+     if (gu2 == 0) return .off;
+     return if (gu2 > rot) .split else .one;
+@@ -75,7 +75,15 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
+     std.debug.assert(m != .off);
+     if (r.widths) |w| if ((w[0] | w[1]) & ~k2s != 0 or w[0] == 0 or w[1] == 0) return error.Unsupported;
+     const L = r.L;
+-    const tmax = @divFloor(r.P, bm) + r.Et + 1;
++    const eligible = e.o.pf_gm32 and m == .one and e.o.world == 2 and !e.o.pf_moe_bf16_y and
++        !e.o.pf_tbo and !e.o.pf4k and e.o.image_rows == 0 and r.D == 5120 and r.I == 1152 and
++        r.Et == 384 and r.P == 6 * e.n;
++    const small = eligible and e.n > 0 and e.n <= 128;
++    const pass: i64 = if (small) 32 else bm;
++    // A larger segment can be the template for every scratch role. For 129..255 rows
++    // its 64-member table alone would be too short for the 128-row replay's 32-member plan.
++    const slots = @divFloor(r.P, pass);
++    const tmax = (if (e.o.pf_gm32 and m == .one) @max(slots, 128 * 6 / 32) else slots) + r.Et + 1;
+     const tab = [3]Arg{
+         try e.buf("s.L{d}.gm.tg", .{L}, .i64, &.{r.Et}),
+         try e.buf("s.L{d}.gm.tu", .{L}, .i64, &.{r.Et}),
+@@ -84,13 +92,13 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
+     const k2g = try e.buf("s.L{d}.gm.k2g", .{L}, .i32, &.{r.Et + 1});
+     const k2d = try e.buf("s.L{d}.gm.k2d", .{L}, .i32, &.{r.Et + 1});
+     if (m == .one) {
+-        const p = try planOf(e, r, "g", 0, 0, false, tmax, bm);
++        const p = try planOf(e, r, "g", 0, 0, false, tmax, pass);
+         if (gu2On(e, r)) {
+             // TF_DSV41_GM_GU2: 128-member passes over their own plan (same stable expert order as down's plan)
+             const h = try planOf(e, r, "h", 0, 0, false, @divFloor(r.P, bm2) + r.Et + 1, bm2);
+-            try gateupCfg(e, r, tab, k2g, h, 0, cfg_gu2);
+-        } else try gateup(e, r, tab, k2g, p, 0);
+-        return down(e, r, tab[2], k2d, p, 0);
++            try gateupCfg(e, r, tab, k2g, h, 0, cfg_gu2, false);
++        } else try gateupCfg(e, r, tab, k2g, p, 0, cfg_gu, small);
++        return down(e, r, tab[2], k2d, p, 0, small);
+     }
+     const w = r.widths orelse return error.NoWidth;
+     for (0..2) |dn| {
+@@ -98,7 +106,7 @@ pub fn emit(e: *E, m: Mode, r: Routed) !void {
+         for (0..32) |kk| {
+             if (w[dn] >> @intCast(kk) & 1 == 0) continue;
+             const p = try planOf(e, r, if (dn == 1) "d" else "g", j, @intCast(kk), dn == 1, tmax, bm);
+-            if (dn == 0) try gateup(e, r, tab, k2g, p, j) else try down(e, r, tab[2], k2d, p, j);
++            if (dn == 0) try gateupCfg(e, r, tab, k2g, p, j, cfg_gu, false) else try down(e, r, tab[2], k2d, p, j, false);
+             j += 1;
+         }
+     }
+@@ -122,12 +130,8 @@ fn ticketAt(e: *E, r: Routed, i: i64) !Arg {
+ }
+ 
+ /// x3gm.cpp gateup2 (inputs, tables, plan, ticket, scales, xd, K, N, shx, cfg, use_ticket, limit, tables)
+-fn gateup(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64) !void {
+-    return gateupCfg(e, r, tab, k2g, p, j, cfg_gu);
+-}
+-
+-fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64) !void {
+-    try e.ext("tf_dsv41_x3gm_v1.gateup2", &.{
++fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i64, small: bool) !void {
++    try e.ext(if (small) "tf_dsv41_x3gm_v1.gateup32" else "tf_dsv41_x3gm_v1.gateup2", &.{
+         r.xg,                                                        r.xu,
+         tab[0],                                                      tab[1],
+         k2g,                                                         p[0],
+@@ -143,8 +147,8 @@ fn gateupCfg(e: *E, r: Routed, tab: [3]Arg, k2g: Arg, p: [5]Arg, j: i64, cfg: i6
+ }
+ 
+ /// x3gm.cpp down2(xd, td, k2e, order, pe, poff, pcnt, npass, ticket, svh_d, y, K, N, cfg, use_ticket, tables)
+-fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64) !void {
+-    try e.ext("tf_dsv41_x3gm_v1.down2", &.{
++fn down(e: *E, r: Routed, td: Arg, k2d: Arg, p: [5]Arg, j: i64, small: bool) !void {
++    try e.ext(if (small) "tf_dsv41_x3gm_v1.down32" else "tf_dsv41_x3gm_v1.down2", &.{
+         r.xd,                               td,
+         k2d,                                p[0],
+         p[1],                               p[2],
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 8bb204e8..ce6cef36 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -354,7 +354,7 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         try o.gmDown(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.usz(10), try c.usz(11), try c.u(12), try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+         return true;
+     }
+-    if (is(func, "gateup2")) {
++    if (is(func, "gateup2") or is(func, "gateup32")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xg", "xu", "tg", "tu", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_g", "svh_u", "suh_d", "xd", "K", "N", "shx", "cfg", "use_ticket", "limit", "tables" } };
+         const shx = try c.boolean(17, false);
+         const cfg = try c.usz(18);
+@@ -362,6 +362,9 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         const N = try c.usz(16);
+         const xg_t = try c.tensor(0);
+         const P = try dim(xg_t, 0);
++        const small = is(func, "gateup32");
++        if (small and (shx or cfg != 1 or K != 5120 or N != 1152 or P == 0 or P > 128 * 6 or
++            P % 6 != 0 or !gmV3Enabled() or o.f.gm_fp8 != null)) return error.WrongArgument;
+         if (o.f.gm_fp8 != null and pfMoeFp8RotEligible(P, K) and (N & 127) == 0) {
+             const sc_off = pfMoeFp8ScaleOff(P, K);
+             const xg_ptr = xg_t.ptr;
+@@ -370,20 +373,23 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+             return true;
+         }
+         if (gmV3Enabled() and cfg != exl3.gu2_cfg) {
+-            const v = gm_v3_pick.gu[if (shx) 0 else 1];
++            const v: usize = if (small) exl3.v3_small.gu else gm_v3_pick.gu[if (shx) 0 else 1];
+             try o.gm3Gateup(v, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+         } else {
+             try o.gm2Gateup(try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), try c.ptr(11), try c.ptr(12), try c.ptr(13), try c.ptr(14), K, N, shx, cfg, try c.boolean(19, true), @floatCast(try c.float(20)), try c.boolean(21, false));
+         }
+         return true;
+     }
+-    if (is(func, "down2")) {
++    if (is(func, "down2") or is(func, "down32")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xd", "td", "k2e", "order", "pe", "poff", "pcnt", "npass", "ticket", "svh_d", "y", "K", "N", "cfg", "use_ticket", "tables" } };
+         const K = try c.usz(11);
+         const N = try c.usz(12);
+         const xd_t = try c.tensor(0);
+         const y_t = try c.tensor(10);
+         const P = try dim(xd_t, 0);
++        const small = is(func, "down32");
++        if (small and (try c.usz(13) != 0 or K != 1152 or N != 5120 or P == 0 or P > 128 * 6 or
++            P % 6 != 0 or !gmV3Enabled() or o.f.gm_fp8 != null)) return error.WrongArgument;
+         if (o.f.gm_fp8 != null and P >= 64 and (K & 63) == 0 and (N & 127) == 0) {
+             if (scratch) |sc| {
+                 const xd8_bytes = (P * K + 255) & ~@as(usize, 255);
+@@ -403,7 +409,7 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         }
+         if (y_t.dtype == .bf16) return error.WrongArgument;
+         if (gmV3Enabled()) {
+-            try o.gm3Down(gm_v3_pick.dn, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
++            try o.gm3Down(if (small) exl3.v3_small.dn else gm_v3_pick.dn, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
+         } else {
+             try o.gm2Down(xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.usz(13), try c.boolean(14, true), try c.boolean(15, false));
+         }
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index d943f742..516dd137 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 102), checked);
++    try t.expectEqual(@as(usize, 104), checked);
+ }
+ 
+ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form gets the down launch's tables and a plane of blocks more" {
+diff --git a/zig/src/families/deepseek_v41/pfovl_test.zig b/zig/src/families/deepseek_v41/pfovl_test.zig
+index c024caed..cea14c00 100644
+--- a/zig/src/families/deepseek_v41/pfovl_test.zig
++++ b/zig/src/families/deepseek_v41/pfovl_test.zig
+@@ -423,3 +423,37 @@ test "shared W2 absorbs the six FP32 slots on both ranks for whole FP8 projectio
+         }
+     }
+ }
++
++test "the 32-member plan selects both expert kernels, including replay-sized segments, on both ranks" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    const layers = [_]u32{ 1, 2, 3 };
++    for ([_]u32{ 0, 1 }) |rank| {
++        for ([_]i64{ 1, 15, 16, 32, 127, 128, 129, 512 }) |n| {
++            for ([_]bool{ false, true }) |enabled| {
++                const opts: block.Options = .{ .rank = rank, .gm_v2 = .one, .pf_gm32 = enabled };
++                const cs = try bp.emitPrefill(a, &cfg, &w, opts, &layers, n, 0, false);
++                const small = enabled and n <= 128;
++                const pass: i64 = if (small) 32 else 64;
++                const plans = count(cs, "glue.gm_plan");
++                try testing.expect(plans > 0);
++                try testing.expectEqual(if (small) plans else 0, count(cs, "tf_dsv41_x3gm_v1.gateup32"));
++                try testing.expectEqual(if (small) plans else 0, count(cs, "tf_dsv41_x3gm_v1.down32"));
++                try testing.expectEqual(if (small) 0 else plans, count(cs, "tf_dsv41_x3gm_v1.gateup2"));
++                try testing.expectEqual(if (small) 0 else plans, count(cs, "tf_dsv41_x3gm_v1.down2"));
++                for (cs) |c| {
++                    if (!std.mem.eql(u8, c.name, "glue.gm_plan")) continue;
++                    try testing.expectEqual(pass, c.args[8].arg.i);
++                    for (c.args[2..5]) |arg| {
++                        const capacity = arg.arg.t.shape[0];
++                        try testing.expect(capacity >= @divFloor(n * 6, pass) + 384 + 1);
++                        if (enabled) try testing.expect(capacity >= 409);
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 4d1ba3c2..6706ed73 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -129,6 +129,18 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+     f.opts.gm_gu2 = try gmGu2(&env);
++    pf.state(f).gm_hist = try @import("sys").environment.read(bool, "TF_DSV41_PF_GM_HIST", false);
++    if (try @import("sys").environment.read(bool, "TF_DSV41_PF_GM32", false)) {
++        const ex = &f.runner.kernels.exl3;
++        f.opts.pf_gm32 = f.opts.world == 2 and f.opts.gm_v2 == .one and !f.opts.pf_tbo and !big and
++            !f.opts.pf_moe_bf16_y and ex.gm_fp8 == null and try dk.exl3.gmV3() and
++            ex.gm3[dk.exl3.v3_small.gu].per_sm > 0 and ex.gm3[dk.exl3.v3_small.dn].per_sm > 0;
++        if (f.opts.pf_gm32) {
++            std.log.scoped(.dsv41).info("x3gm: 32-member passes enabled for eligible 1..128-row segments", .{});
++        } else {
++            std.log.scoped(.dsv41).warn("PF_GM32 unavailable for this configuration, retaining the existing expert plan", .{});
++        }
++    }
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+diff --git a/zig/src/families/deepseek_v41/session_identity.zig b/zig/src/families/deepseek_v41/session_identity.zig
+index 95cfef1a..9a2ac55e 100644
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -28,7 +28,7 @@ fn hashValue(h: *std.crypto.hash.sha2.Sha256, item: anytype) void {
+             inline for (@typeInfo(T).@"struct".field_names) |field| {
+                 // An opt-in kernel adds an identity component only while active.
+                 // Preserve existing sessions when the experiment is disabled.
+-                const include = if (comptime std.mem.eql(u8, field, "pf_w2_combine")) @field(item, field) else true;
++                const include = if (comptime (std.mem.eql(u8, field, "pf_w2_combine") or std.mem.eql(u8, field, "pf_gm32"))) @field(item, field) else true;
+                 if (include) {
+                     bytes(h, field);
+                     hashValue(h, @field(item, field));
+@@ -78,3 +78,11 @@ test "disabled pf_w2_combine keeps the original session identity" {
+     try std.testing.expectEqualSlices(u8, &original, &off);
+     try std.testing.expect(!std.mem.eql(u8, &original, &on));
+ }
++
++test "disabled pf_gm32 keeps the original session identity" {
++    const original = semantics(.{ .rows = @as(u32, 512) });
++    const off = semantics(.{ .rows = @as(u32, 512), .pf_gm32 = false });
++    const on = semantics(.{ .rows = @as(u32, 512), .pf_gm32 = true });
++    try std.testing.expectEqualSlices(u8, &original, &off);
++    try std.testing.expect(!std.mem.eql(u8, &original, &on));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 38a03a9f..49031068 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -62,6 +62,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_MOE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_CED_JOIN", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MHC_STORES", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_GM32", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_GM_HIST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_MOE_BF16_Y", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_ROUTER_TC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_EXACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (bit-exact 2D-tiled prefill router GEMM; default 1)" },

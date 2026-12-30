@@ -1,0 +1,73 @@
+Subject: [PATCH] dsv41: 0153 fix PTX memory-model multi-CTA race in router_gemv and x3ld_epi
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index c301fc48..858b0bdd 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -103,10 +103,10 @@ __device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int prot
+     }
+ }
+ 
+-__device__ __forceinline__ int atomic_add_release_gpu(int* p, int v) {
++__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* p, int v) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+     int old;
+-    asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+     return old;
+ #else
+     __threadfence();
+@@ -276,8 +276,9 @@ __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int
+     __shared__ int last_sh;
+     int* psh = sh;
+     const int lane = tid & 31, warp = tid >> 5;
++    fence_acq_gpu();
+     __syncthreads();                                 // every thread is past the main loop's shared memory
+-    if (tid == 0) last_sh = atomic_add_release_gpu(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
++    if (tid == 0) last_sh = atomic_add_acq_rel_gpu(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
+     __syncthreads();
+     if (!last_sh) return;
+     fence_acq_gpu();
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 3143c392..72698bd8 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -14,10 +14,10 @@ using tf_exl3_experts::fwht128;
+ using tf_exl3_experts::HAD_SCALE;
+ using tf_exl3_experts::store_out;
+ 
+-__device__ __forceinline__ int atomic_add_release_gpu(int* p, int v) {
++__device__ __forceinline__ int atomic_add_acq_rel_gpu(int* p, int v) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+     int old;
+-    asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
+     return old;
+ #else
+     __threadfence();
+@@ -270,6 +270,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             st_f4_evict_last(a.y + (size_t)p * N + n, out4);
+         }
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
++        fence_acq_gpu();
+         __syncthreads();
+         if (threadIdx.x < nr) {
+             int last = 0;
+@@ -282,8 +283,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     live += eq >= 0 && eq < a.E;
+                 }
+                 int* tk = a.ticket + (size_t)r * nb_cnt + nb;
+-                last = atomic_add_release_gpu(tk, 1) == live - 1;
+-                if (last) *tk = 0;
++                last = atomic_add_acq_rel_gpu(tk, 1) == live - 1;
+             }
+             last_sh[threadIdx.x] = last;
+         }
+@@ -298,6 +298,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                 fenced = true;
+             }
+             const int r = rows_sh[i] / slots;
++            if (threadIdx.x == 0) a.ticket[(size_t)r * nb_cnt + nb] = 0;
+             float acc1 = 0.f;
+             for (int q = 0; q < slots; ++q) {
+                 const float w = a.wts[r * slots + q];
