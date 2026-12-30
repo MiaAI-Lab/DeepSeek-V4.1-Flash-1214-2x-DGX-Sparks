@@ -2,6 +2,22 @@
 
 On December 28, 2026 UTC, a cold prompt of 96K tokens was read **0.31% slower without `PF_MHC_STORES`** than with it, on two DGX Sparks. The replies were the same.
 
+## On `main`
+
+Measured on December 29 and 30, 2026 UTC. Run `python3 -IB on_main.py` in this folder to recompute the numbers from `starts-on-main.csv`; it prints all 14 settings.
+
+| On `main`, 96K prompt | Without it, tokens/s | With it, tokens/s | Change |
+|---|---:|---:|---:|
+| **`PF_MHC_STORES=1`** | 2,978.0 | **2,988.6** | **+0.36%** |
+
+12 starts with it and 12 without. The standard error is 0.07 percentage points. All 10 sampled replies had the same tokens and rounds in all 24 starts.
+
+The engine was `main` with my ten open patches (`0174`, `0175`, `0177` to `0180`, `0182` to `0185`) in one image. Each of the 14 settings was on in 12 of the 24 starts and off in 12, and any two were on together in 6, so the others cancel out. This patch was not started alone.
+
+One cold prompt of 95,855 tokens and 10 replies a start, a fixed table of draft costs, otherwise the setup below.
+
+## On our own build
+
 Run `python3 -IB reproduce.py` in this folder to recompute the tables from `prompts.csv`.
 
 **All three prompt patches together**, four fresh starts in the order off, on, on, off: **+1.41%**.
