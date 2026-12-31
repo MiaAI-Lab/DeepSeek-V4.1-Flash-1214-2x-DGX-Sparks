@@ -76,6 +76,41 @@ import vision as _vision  # noqa: E402
 from vision import Aligner, ViT  # noqa: E402
 print(f"[vision_encoder] image_processor={ip.__file__} vision={_vision.__file__}", flush=True)
 
+
+def _file_digest(path):
+    """sha256 of a file's bytes, or of its absence: a missing file is part of what the identity says."""
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _identity(generation):
+    """This process's encoder identity in weight generation `generation` (see patch 0209)."""
+    h = hashlib.sha256()
+    h.update(_START_NONCE)
+    for part in ([os.path.abspath(__file__), ip.__file__, _vision.__file__] +
+                 [os.path.join(a.model, n) for n in ("config.json", "model.safetensors.index.json")]):
+        h.update(f"{part}\0{_file_digest(part)}\0".encode())
+    h.update(json.dumps(sorted(vars(a).items()), default=str).encode())
+    h.update(str(generation).encode())
+    return h.hexdigest()
+
+
+def _new_generation():
+    """The weights were dropped or are about to be read again: whatever they encode next is a new encoder."""
+    global _generation, _IDENTITY
+    _generation += 1
+    _IDENTITY = _identity(_generation)
+
+
+_START_NONCE = os.urandom(16)
+_generation = 0
+_loaded_once = False
+_IDENTITY = _identity(_generation)
+print(f"[vision_encoder] identity={_IDENTITY[:16]}", flush=True)
+
 # The reference calls scaled_dot_product_attention on 3D strided views ([heads, n, d] after a
 # transpose), which only the MATH backend takes (42 ms per layer at 3.8k patches on GB10). The same
 # function on a contiguous 4D view runs the flash kernel (0.65 ms); outputs agree to bf16 rounding.
@@ -198,9 +233,12 @@ def load():
     full copy of the ~1 GiB vision weights alongside the GPU copy on unified-memory GB10 hosts,
     and advises the kernel to drop read-once safetensors shard pages afterward.
     """
-    global _model
+    global _model, _loaded_once
     if _model is not None:
         return _model
+    if _loaded_once:
+        _new_generation()  # the files may have changed since the last load
+    _loaded_once = True
     from safetensors import safe_open
 
     t0 = time.time()
@@ -526,6 +564,11 @@ def handle_frame(s):
     blobs = ()
     try:
         req = json.loads(recv_exact(s, n))
+        if req == {"identity": True}:
+            # As the ping: no lock, no idle timer. The engine asks before each prepared-image cache lookup.
+            ident = json.dumps({"ok": True, "identity": _IDENTITY}).encode()
+            s.sendall(struct.pack("<I", len(ident)) + ident + struct.pack("<Q", 0))
+            return True
         if req == {"ping": True}:
             # Never take the encoder or decoder locks or extend the idle unload timer.
             pong = b'{"ok":true}'
@@ -570,6 +613,7 @@ def maybe_unload_idle():
         if _model is not None and time.monotonic() - _last > a.idle_unload_s:
             _model = None
             _cache_clear()
+            _new_generation()
             gc.collect()
             torch.cuda.empty_cache()
             log("idle: weights unloaded")
