@@ -1,0 +1,185 @@
+From 09bf4611f891d13bd9a56e47c9df24bc41aad8cf Mon Sep 17 00:00:00 2001
+From: dpav02 <123611+dpav02@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:20:29 -0500
+Subject: [PATCH] dsv41: 0202 size the lanes' window by what the target takes
+
+0172 widened the lanes' window from 16 rows to 32 and 0188 to 48 (64 opt-in),
+whatever the target takes. With several slots that is the row batch
+(TF_DSV41_ROWS_CAP, 64 in the recipe). With one slot it is the plain target,
+whose buffer plan stops at 16 rows, so a round with a longer copy or a longer
+run of grammar-forced text fails with WindowRows and the reply ends there. The
+Metal backend also stops at 16.
+
+copyMaxRowsFor(target_rows) caps copyMaxRows() at the target's own rows, and
+both serving engines size lanes.Config with it. A target that takes 48 or 64
+rows keeps them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../deepseek_v41/draft/lanes_test.zig         | 79 +++++++++++++++++++
+ .../families/deepseek_v41/draft/lookup.zig    |  5 ++
+ zig/src/families/deepseek_v41/draft/twin.zig  |  2 +
+ .../families/deepseek_v41/serve_engine.zig    |  3 +-
+ zig/src/families/deepseek_v41/serve_lanes.zig |  2 +-
+ 5 files changed, 89 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/lanes_test.zig b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+index 81e6911d..03fa6cb5 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes_test.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+@@ -2,6 +2,7 @@
+ const std = @import("std");
+ const lanes = @import("lanes");
+ const twin = @import("twin.zig");
++const lookup = @import("lookup.zig");
+ const ln = @import("lanes.zig");
+ const costs_mod = @import("costs.zig");
+ const depth = @import("depth.zig");
+@@ -328,3 +329,81 @@ test "draft_temp_adapt preserves exact serial parity at T>0 with spec active" {
+         }
+     }
+ }
++
++/// Who fills a lone stream's window past the head's block: the host's own suffix copies (TF_DSV41_COPY_DRAFTER=0),
++/// the copy drafter over an OpenAI `prediction`, or the grammar's forced text (beside the copy drafter).
++const Filler = enum { own, prediction, grammar };
++
++/// One stream alone on a target of `target_rows` rows a window, the lanes `window` rows wide as the server sizes them.
++/// `want`: the reply (the prediction, or the grammar's text and its stop token); `table`: the cost table's rows.
++fn loneRun(target_rows: u32, window: u32, case: Case, filler: Filler, want: []const u32, table: u32, widest: *usize) ![]u32 {
++    const t = try twin.Twin.init(gpa, cyclic, 1);
++    defer t.deinit();
++    t.max_rows = target_rows;
++    const d = try twin.Drafter.init(gpa, t, 1);
++    defer d.deinit();
++    var c = try costs_mod.defaults(gpa, table);
++    defer c.deinit(gpa);
++    for (c.verify, 0..) |*v, r| v.* = 20.0 + 0.01 * @as(f64, @floatFromInt(r)); // rows nearly free: drafts pay
++    const x = try ln.Lanes.init(gpa, t.target(), d.pass(), c, .{ .shape = d.shape, .slots = 1 });
++    defer x.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    var cfg = try lanes.Config.init(gpa, try x.model(arena.allocator(), 64), window, window - 1);
++    defer cfg.deinit(gpa);
++    var clock: lanes.fake.FixedClock = .{};
++    var e = lanes.Engine.init(gpa, &cfg, x.backend(), clock.clock());
++    defer e.deinit();
++    x.attach(&e);
++    const pl = lookup.Planner.init(.{ .plan = true, .copy_drafter = true }, &x.policy.depth.costs, true);
++    var own = try lanes.SuffixLookup.init(gpa, .{ .min_match = 4 });
++    defer own.deinit();
++    var planned = try lookup.Proposer.initWithPrediction(&pl, gpa, case.prompt, if (filler == .prediction) want else &.{}, &.{});
++    defer planned.deinit();
++    var seq: lanes.grammar.Sequence = .{ .want = want[0 .. want.len - 1], .stop = want[want.len - 1], .gpa = gpa };
++    defer seq.log.deinit(gpa);
++    var bits: lanes.grammar.Constraint = .init(seq.rules(), cyclic.vocab / 32, null);
++    var s = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = case.prompt, .max_new = case.max_new, .sampling = case.sampling, .drafts = true, .proposer = if (filler == .own) own.proposer() else planned.proposer(), .grammar = if (filler == .grammar) &bits else null });
++    defer s.deinit(gpa);
++    try e.addStream(&s);
++    while (e.activeCount() > 0) try e.step();
++    widest.* = t.widest;
++    return gpa.dupe(u32, s.emitted());
++}
++
++const cyclic: twin.Dims = .{ .bigram = 12.0, .head = 0.0, .vocab = 256, .seed = 11 }; // a reply that repeats a 27-token span
++
++test "lone window: lanes sized by copyMaxRowsFor never pass a one-slot target's rows, and the reply stays serial" {
++    const t = std.testing;
++    const wide = lookup.copyMaxRows();
++    try t.expect(wide > 16); // the default since 0172/0188
++    try t.expectEqual(@as(u32, 16), lookup.copyMaxRowsFor(16));
++    try t.expectEqual(wide, lookup.copyMaxRowsFor(64));
++    var forced: [41]u32 = undefined; // a grammar that leaves one token at every step, the last its stop token
++    for (&forced, 0..) |*x, i| x.* = @intCast((i * 37 + 5) % 256);
++    for ([_]?lanes.Sampling{ null, .{ .seed = 42, .temperature = 0.3, .top_k = 4, .top_p = 0.9 } }) |sampling| {
++        const case: Case = .{ .prompt = &p3, .sampling = sampling, .max_new = 240 };
++        const free = try serial(case, cyclic);
++        defer gpa.free(free);
++        for ([_]Filler{ .own, .prediction, .grammar }) |filler| {
++            const want: []const u32 = if (filler == .grammar) &forced else free;
++            var widest: usize = 0;
++            // lanes wider than the target: the round fails, and the server ends the reply with it
++            try t.expectError(error.WindowRows, loneRun(16, wide, case, filler, want, 64, &widest));
++            const got = try loneRun(16, lookup.copyMaxRowsFor(16), case, filler, want, 64, &widest);
++            defer gpa.free(got);
++            try t.expectEqualSlices(u32, want, got);
++            try t.expectEqual(@as(usize, 16), widest); // drafts still fill the target's window
++            // a target that takes wide windows keeps them
++            const full = try loneRun(64, lookup.copyMaxRowsFor(64), case, filler, want, 64, &widest);
++            defer gpa.free(full);
++            try t.expectEqualSlices(u32, want, full);
++            try t.expect(widest > 16);
++        }
++        // a 16-row cost table (what a one-slot boot measures) already keeps the copy drafter at 16 rows
++        var widest: usize = 0;
++        const narrow = try loneRun(16, wide, case, .prediction, free, 16, &widest);
++        defer gpa.free(narrow);
++        try t.expectEqualSlices(u32, free, narrow);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index 5ca2d262..288646c5 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -49,6 +49,11 @@ pub fn copyMaxRows() u32 {
+     return costs_mod.copy_rows_max;
+ }
+ 
++/// 0202: the lanes' window over a target that takes `target_rows`: a round with more fails (WindowRows on one slot).
++pub fn copyMaxRowsFor(target_rows: u32) u32 {
++    return @max(1, @min(copyMaxRows(), target_rows));
++}
++
+ pub fn bandOf(length: i64) usize {
+     var b: usize = 0;
+     for (bands, 0..) |x, i| if (length >= x.least) {
+diff --git a/zig/src/families/deepseek_v41/draft/twin.zig b/zig/src/families/deepseek_v41/draft/twin.zig
+index 24d7675d..57ba53b5 100644
+--- a/zig/src/families/deepseek_v41/draft/twin.zig
++++ b/zig/src/families/deepseek_v41/draft/twin.zig
+@@ -48,6 +48,7 @@ pub const Twin = struct {
+     rows: u64 = 0, // all rows submitted to those passes (tests)
+     window_hash: u64 = 14695981039346656037, // FNV-1a over each pass's row count (tests)
+     widest: usize = 0, // the most rows one forward held
++    max_rows: usize = std.math.maxInt(usize), // a wider window is refused, as GpuTarget.window does (tests)
+     trees: u64 = 0, // windows with parents: draft trees (tests)
+ 
+     pub fn init(gpa: Allocator, dims: Dims, slots: usize) !*Twin {
+@@ -243,6 +244,7 @@ pub const Twin = struct {
+             rows += g.tokens.len;
+             t.trees += @intFromBool(g.parents != null);
+         }
++        if (rows > t.max_rows) return error.WindowRows;
+         t.widest = @max(t.widest, rows);
+         for (segments, choices) |g, c| {
+             const s = &t.slots[g.slot];
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 8fe1ecc7..9006f157 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -152,7 +152,8 @@ pub const Served = struct {
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        const win_max: u32 = lookup.copyMaxRows();
++        // one slot runs the plain target (its buffer plan's rows), several run the row batch (TF_DSV41_ROWS_CAP)
++        const win_max: u32 = lookup.copyMaxRowsFor(if (m.rows) |b| b.cap else m.gt.max_rows);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index 2ed2d647..324dd76e 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -166,7 +166,7 @@ pub const Served = struct {
+         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        const win_max: u32 = lookup.copyMaxRows();
++        const win_max: u32 = lookup.copyMaxRowsFor(backend.forward_rows);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = backend.forward_rows;
+         // drafts sized from cost tables, not the wall clock, so HTTP == CLI replay (TF_DSV41_DRAFT_TIMED=1: measured)
+-- 
+2.54.0 (Apple Git-157)
+
