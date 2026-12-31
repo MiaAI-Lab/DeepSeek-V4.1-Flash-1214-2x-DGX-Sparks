@@ -286,6 +286,8 @@ STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 # (same keys and scores in every list). prepare.sh compares both on this GPU first; 0 (default) keeps the Triton kernel. Changing it needs prepare.sh.
 STREAM_SEARCH="${STREAM_SEARCH:-0}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+# SERVING_METRICS=1: rank 0 publishes the serving metrics of 0206/0207 on /metrics (TENSORFOLD_PHASE_METRICS=1).
+SERVING_METRICS="${SERVING_METRICS:-0}"
 VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
 _VISION_IDLE_UNLOAD_EXPLICIT=0
 [[ -n "${VISION_IDLE_UNLOAD_S:-}" ]] && _VISION_IDLE_UNLOAD_EXPLICIT=1
