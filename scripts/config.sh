@@ -158,6 +158,10 @@ PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
+# 0208: a long prompt's snapshot every PREFILL_SAVE_ROWS rows while it prefills, only the deepest kept (in RAM or parked
+# on the session disk), so a retry resumes there. Unset or 0 = off; else a multiple of 16, at least 64. 0208 also always
+# keeps the rows a prompt reached when its client cancels mid-prefill; this setting does not turn that off.
+PREFILL_SAVE_ROWS="${PREFILL_SAVE_ROWS:-${TF_DSV41_PREFILL_SAVE_ROWS:-}}"
 # 0119: optional share of the time prefill pieces get while other streams decode (above 0, at most 1; unset = the engine's 0.5)
 PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-}}"
 # 0155: 0 = prompt pieces read while nobody decodes owe no debt to later joiners (1 = legacy debt)
@@ -564,6 +568,7 @@ dsv41_engine_env() {
   [[ -z "$PREPARED_KEY" ]] || _out+=("TF_DSV41_PREPARED_KEY=$PREPARED_KEY")
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
+  [[ -z "$PREFILL_SAVE_ROWS" ]] || _out+=("TF_DSV41_PREFILL_SAVE_ROWS=$PREFILL_SAVE_ROWS")
   [[ -z "$PREFILL_SHARE" ]] || _out+=("TF_DSV41_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$PREFILL_OWE_ALONE" ]] || _out+=("TF_DSV41_PREFILL_OWE_ALONE=$PREFILL_OWE_ALONE")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
