@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
-#   1. Preflight: docker, GPU, ssh to WORKER, CX7 link detection
+#   1. Preflight: container runtime, GPU, ssh to WORKER, CX7 link detection
 #   2. Engine image (zig/Dockerfile: tensorfold-dsv41, tf-dsv41, tf-dsv41-token-map, tf-dsv41-assets,
 #      tf-dsv41-engram-pack, libtfgrammar.so, tp_mailbox.fatbin) built locally and synced to WORKER
 #   3. Local EXL3 (mul1) weights at MODEL_DIR verified and synced to WORKER_MODEL_DIR over CX7
@@ -36,21 +36,20 @@ exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"
 
 log "Preflight checks on both Sparks"
-command -v docker >/dev/null || die "docker is not installed"
-docker info >/dev/null 2>&1 || die "cannot talk to the docker daemon (is your user in the docker group?)"
+rt_require "scripts/prepare.sh"
 nvidia-smi -L >/dev/null 2>&1 || warn "nvidia-smi failed on this node: is the NVIDIA driver working?"
 check_workers
 need_worker 1
-worker 1 'docker info >/dev/null 2>&1' || die "$(worker_host 1) cannot talk to its docker daemon"
+worker 1 "$RT_WORDS info >/dev/null 2>&1" || die "$(worker_host 1) cannot talk to its $CONTAINER_RT daemon"
 worker 1 'nvidia-smi -L >/dev/null 2>&1' || warn "nvidia-smi failed on $(worker_host 1)"
 detect_links
 log "Link: this node $HEAD_ADDR ($HEAD_DEV, RoCE $HEAD_HCAS) <-> $(worker_host 1) $WORKER_ADDR ($WORKER_DEV, RoCE $WORKER_HCAS)"
 
 # ---------------------------------------------------------------- 2. engine image
 hash=$(image_hash)
-built=$(docker image inspect -f '{{index .Config.Labels "tf.hash"}}' "$IMAGE" 2>/dev/null || true)
+built=$(ctr image inspect -f '{{index .Config.Labels "tf.hash"}}' "$IMAGE" 2>/dev/null || true)
 if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
-  docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 || { log "Pulling $BASE_IMAGE"; docker pull "$BASE_IMAGE" >/dev/null; }
+  ctr image inspect "$BASE_IMAGE" >/dev/null 2>&1 || { log "Pulling $BASE_IMAGE"; ctr pull "$BASE_IMAGE" >/dev/null; }
   log "Building $IMAGE from $TF_REPO @ ${TF_REF:0:12} (Zig $ZIG_VERSION, sm_121)"
   ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
   trap 'rm -rf -- "$ctx"' EXIT
@@ -58,7 +57,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   mkdir -p "$ctx/patches-upstream"
   cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  ctr build "${nocache[@]}" $(rt_build_net) -t "$IMAGE" -f "$ctx/Dockerfile" \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
@@ -75,8 +74,8 @@ fi
 
 ident=$(image_ident "$IMAGE")
 if [[ "$(worker_image_ident 1 "$IMAGE")" != "$ident" ]]; then
-  log "Copying $IMAGE to $(worker_host 1) (docker save | docker load)"
-  docker save "$IMAGE" | worker 1 docker load >/dev/null
+  log "Copying $IMAGE to $(worker_host 1) ($CONTAINER_RT save | load)"
+  rt_save "$IMAGE" | worker 1 "$RT_WORDS load" >/dev/null
   [[ "$(worker_image_ident 1 "$IMAGE")" == "$ident" ]] || die "$(worker_host 1)'s $IMAGE differs from this Spark's"
 fi
 log "Image $IMAGE identical on both Sparks"
@@ -149,7 +148,7 @@ if [[ $have_r0 -eq 0 || $have_r1 -eq 0 ]]; then
   if [[ $have_r0 -eq 0 ]]; then
     mkdir -p "$HEAD_ENGRAM_DIR"
     log "Packing rank 0 Engram shards into $HEAD_ENGRAM_DIR (~94 GiB)"
-    docker run --rm --network none --user "$(id -u):$(id -g)" \
+    ctr run --rm --network none $(rt_user_args) \
       -v "$HF_CACHE:/hf:ro" -v "$HEAD_ENGRAM_DIR:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack "/hf/$ESNAP_REL" /out --rank 0 --world 2
   fi
@@ -158,7 +157,7 @@ if [[ $have_r0 -eq 0 || $have_r1 -eq 0 ]]; then
     R1_STAGE="$CACHE_ROOT/engram-r1-stage"
     mkdir -p "$R1_STAGE"
     log "Packing rank 1 Engram shards (~94 GiB) and transferring to $(worker_host 1)"
-    docker run --rm --network none --user "$(id -u):$(id -g)" \
+    ctr run --rm --network none $(rt_user_args) \
       -v "$HF_CACHE:/hf:ro" -v "$R1_STAGE:/out" \
       "$IMAGE" tf-dsv41-engram-pack pack "/hf/$ESNAP_REL" /out --rank 1 --world 2
     W_ENGRAM_RESOLVED=$(worker 1 "mkdir -p $WORKER_ENGRAM_DIR && eval echo $WORKER_ENGRAM_DIR")

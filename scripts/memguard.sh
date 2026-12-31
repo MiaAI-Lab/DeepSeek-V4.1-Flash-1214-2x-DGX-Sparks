@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Memory watchdog for a DGX Spark running a rank: a Spark's GPU shares its 121 GiB with the host, so a rank that takes
 # all of it does not get a clean CUDA out-of-memory error, the whole machine stops answering (and has to be power-cycled).
-# This kills the rank's container (docker kill, no grace period) before the machine gets there, on either of two levels:
+# This kills the rank's container (runtime kill, no grace period) before the machine gets there, on either of two levels:
 #   - MemAvailable under the HARD floor (default 1 GiB) in two samples in a row (0.25 s apart): at once;
 #   - MemAvailable under the (soft) floor for HOLD seconds without once coming back over it (default 4 s): a long prompt's workspace
 #     takes a few GiB for a moment and gives them back, which is not a rank in trouble. A dip that recovers is logged, not killed.
@@ -13,6 +13,19 @@
 # The engine has its own runtime floors (FLOOR_HARD_GIB / GRAPH_FLOOR_GIB / PF_WS_FLOOR_GIB), so a healthy rank stays
 # above MEMGUARD_GIB; this watchdog is the last-resort safeguard against unified-memory lockups.
 set -u
+
+# The container runtime (scripts/runtime.sh travels beside this script: start.sh copies both to the worker). It sets
+# RT, the runtime's own words: the kill below runs under timeout, which needs an executable, not the ctr function.
+_here=$(cd "$(dirname "$0")" && pwd)
+if [[ -r "$_here/runtime.sh" ]]; then
+  . "$_here/runtime.sh"
+else
+  if [[ "${CONTAINER_RT:-docker}" == podman ]]; then
+    if [[ "${CONTAINER_RT_SUDO:-0}" == 1 ]]; then RT=(sudo -n podman); else RT=(podman); fi
+  else
+    RT=(docker)
+  fi
+fi
 
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
 avail_kb() { local k v; while read -r k v _; do [[ $k == MemAvailable: ]] && { echo "$v"; return; }; done <"${MEMGUARD_MEMINFO:-/proc/meminfo}"; }
@@ -78,11 +91,11 @@ run_guard() {
     if (( hard_low >= 2 )); then trigger=hard; else trigger=sustained; fi
     elapsed_ms=$(( (now - since) / 1000 ))
     # Kill first, log afterwards: on a machine that is already thrashing every command ahead of the kill costs time. The
-    # process and meminfo snapshots run beside it (they capture pre-reclaim state); docker kill fails when the container is not running.
+    # process and meminfo snapshots run beside it (they capture pre-reclaim state); the runtime kill fails when the container is not running.
     ps -eo rss,pid,comm --sort=-rss 2>/dev/null | head -6 > "${snap:-/dev/null}" &
     meminfo_summary > "${memsnap:-/dev/null}" &
     kill_rc=0
-    timeout 20 docker kill "$c" >/dev/null 2>&1 || kill_rc=$?
+    timeout 20 "${RT[@]}" kill "$c" >/dev/null 2>&1 || kill_rc=$?
     wait
     if (( kill_rc == 0 )); then
       since=0; hard_low=0; fail_streak=0
@@ -97,7 +110,7 @@ run_guard() {
       (( ++fail_streak ))
       if (( fail_streak == 1 || fail_streak % 20 == 0 )); then
         {
-          echo "$(stamp) memguard: trigger=$trigger host=$host container=$c sample=$(( a / 1024 ))MiB lowest=$(( low_min / 1024 ))MiB elapsed=${elapsed_ms}ms floor=${floor_gib}GiB/${hold}s hard=${hard_gib}GiB: docker kill exited $kill_rc (attempt $fail_streak)"
+          echo "$(stamp) memguard: trigger=$trigger host=$host container=$c sample=$(( a / 1024 ))MiB lowest=$(( low_min / 1024 ))MiB elapsed=${elapsed_ms}ms floor=${floor_gib}GiB/${hold}s hard=${hard_gib}GiB: $CONTAINER_RT kill exited $kill_rc (attempt $fail_streak)"
           [[ -n "$memsnap" && -s "$memsnap" ]] && sed 's/^/    meminfo: /' "$memsnap"
         } >> "$log"
       fi

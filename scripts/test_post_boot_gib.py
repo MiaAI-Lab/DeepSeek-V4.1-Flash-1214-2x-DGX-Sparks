@@ -28,6 +28,7 @@ class PostBootGibTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "scripts").mkdir()
             shutil.copy(ROOT / "scripts/config.sh", Path(d) / "scripts/config.sh")
+            shutil.copy(ROOT / "scripts/runtime.sh", Path(d) / "scripts/runtime.sh")
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": d, "IMAGE": "test", **(extra_env or {})}
             script = f"set -euo pipefail\nsource ./scripts/config.sh\n{snippet}\n"
             return subprocess.run([BASH, "-c", script], cwd=d, env=env, text=True, capture_output=True)
@@ -42,7 +43,7 @@ class PostBootGibTest(unittest.TestCase):
             root = Path(d)
             (root / "scripts").mkdir()
             shutil.copy(ROOT / "start.sh", root / "start.sh")
-            for name in ("config.sh", "nodes.sh", "banner.sh", "memavail.sh"):
+            for name in ("config.sh", "runtime.sh", "nodes.sh", "banner.sh", "memavail.sh"):
                 shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
             with (root / "scripts" / "nodes.sh").open("a") as f:
                 f.write('\nnccl_extra_collect() { exit 0; }\n')

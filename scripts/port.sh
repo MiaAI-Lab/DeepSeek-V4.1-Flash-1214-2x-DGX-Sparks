@@ -1,3 +1,10 @@
+# Sourced by scripts/config.sh; sourced on its own (tests) it loads scripts/runtime.sh itself, for ctr.
+if [[ -z "${RT_WORDS:-}" ]]; then
+  _port_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  [[ ! -r "$_port_dir/runtime.sh" ]] || source "$_port_dir/runtime.sh"
+  unset _port_dir
+fi
+
 # The ported engine features' settings (wojo's GLM patches 0088/0110/0111 spill v2, 0118 KV sharding, 0119 parked
 # pages, carried into the native dsv41 engine as zig/patches/0011-... to 0022-...): their defaults, their checks, and the ONE place
 # they map to the engine's flags and variables (port_map). Sourced by scripts/config.sh after the serving settings;
@@ -325,7 +332,7 @@ port_check_extra() {
 # port_image_label <image> <label>: the label's value, empty when the image or the label is missing
 port_image_label() {
   local v
-  v=$(docker image inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null) || return 0
+  v=$(ctr image inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null) || return 0
   [[ "$v" == '<no value>' ]] || echo "$v"
 }
 # port_model_quant: MODEL_QUANT, else read from MODEL_ID (".../X-EXL3-...-2.9-bpw" -> exl3-2.9bpw)
@@ -536,7 +543,7 @@ port_spill_check() {
   local create=1 line
   [[ "${DRY_RUN:-0}" != 1 ]] || create=0
   PORT_SPILL_WHY=""
-  line=$(spill_dir_probe "$create" "$SPILL_DIR" "$HF_CACHE" "$(port_nfs_path)" "$HEAD_ENGRAM_DIR" "$DATA_DIR")
+  line=$(spill_dir_probe "$create" "$SPILL_DIR" "$HF_CACHE" "$HEAD_ENGRAM_DIR" "$DATA_DIR")
   if ! port_spill_judge 0 "this Spark" "$line"; then port_spill_default_off "$PORT_SPILL_WHY"; return 0; fi
   if [[ -n "${WORKER_DOWN[1]:-}" ]]; then
     warn "DRY_RUN: the worker cannot be reached: WORKER_SPILL_DIR ($WORKER_SPILL_DIR) is not checked"
@@ -606,10 +613,7 @@ port_engram_check() {
   die "the ranks' Engram folders list different files, and the engine's rank fingerprint compares exactly that (the revision, the kit's engram.json and the folder's files by name and size, read through symlinks). rank 0 ($head) lists [$(printf '%s' "$hlist" | tr '\n' ' ')], rank 1 ($(worker_host 1), $WORKER_ENGRAM_DIR) lists [$(printf '%s' "$wlist" | tr '\n' ' ')]. Make the two folders hold the same files, or put rank 0's on this Spark's disk and point HEAD_ENGRAM_DIR at that folder (hardlinks, no extra disk) — mkdir -p $fix && cp -lL $snap/config.json $snap/model.safetensors.index.json$shards $fix/ && echo \"HEAD_ENGRAM_DIR=$fix\" >> scripts/local.sh — then run ./start.sh restart (issue #61). Nothing was stopped."
 }
 
-# NFS_PATH when it is a real path ("/" is an NFSv4 pseudo-root, not a folder of this Spark)
-port_nfs_path() { [[ "$NFS_PATH" == / ]] || echo "$NFS_PATH"; }
-
-# port_spill_args <rank>: that rank's docker arguments for the spill tier, one word each (no spaces): its directory at
+# port_spill_args <rank>: that rank's container arguments for the spill tier, one word each (no spaces): its directory at
 # /spill and the tf.recipe.spill label (stop.sh gives the files back by it). Empty with the tier off. Every container
 # also carries tf.recipe.port=$(port_identity) (start.sh's RUN_ARGS), which `./start.sh` compares on both ranks.
 port_spill_args() {
@@ -658,7 +662,7 @@ spill_fix_owner() {
     : > "$dir/$m" 2>/dev/null || { echo "spill folder $dir: cannot create $m as you: not touched" >&2; return 1; }
   fi
   why=$(spill_fix_target "$dir") || { echo "$why" >&2; return 1; }
-  docker run --rm --network none --read-only --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
+  ctr run --rm --network none --read-only --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
     --cap-add DAC_READ_SEARCH --user 0:0 -v "$dir:/spill" --entrypoint find "$img" \
     /spill -xdev -mindepth 1 -uid 0 \( -type f -o -type d \) -exec chown --no-dereference "$(id -u):$(id -g)" {} + >/dev/null
 }
@@ -666,9 +670,9 @@ spill_fix_owner() {
 # (the label only names the folder: spill_fix_target still decides whether it is one start.sh accepted)
 spill_fix_container() {
   local c=$1 dir img
-  dir=$(docker inspect -f '{{index .Config.Labels "tf.recipe.spill"}}' "$c" 2>/dev/null) || return 0
+  dir=$(ctr inspect -f '{{index .Config.Labels "tf.recipe.spill"}}' "$c" 2>/dev/null) || return 0
   [ -n "$dir" ] && [ "$dir" != "<no value>" ] || return 0
-  img=$(docker inspect -f '{{.Image}}' "$c") || return 1
+  img=$(ctr inspect -f '{{.Image}}' "$c") || return 1
   spill_fix_owner "$dir" "$img"
 }
 # port_spill_fix_both: before a start, on both Sparks, once port_spill_check passed (warnings only: the engine runs as
@@ -676,6 +680,6 @@ spill_fix_container() {
 port_spill_fix_both() {
   port_spill_on || return 0
   spill_fix_owner "${PORT_SPILL_REAL[0]}" "$IMAGE" 1 || warn "could not give rank 0's spill files back to you in ${PORT_SPILL_REAL[0]}"
-  worker 1 "$(declare -f spill_fix_target spill_fix_owner); spill_fix_owner '${PORT_SPILL_REAL[1]}' '$IMAGE' 1" ||
+  worker 1 "$(runtime_env)$(declare -f spill_fix_target spill_fix_owner ctr); spill_fix_owner '${PORT_SPILL_REAL[1]}' '$IMAGE' 1" ||
     warn "could not give rank 1's spill files back to you in ${PORT_SPILL_REAL[1]} on $(worker_host 1)"
 }

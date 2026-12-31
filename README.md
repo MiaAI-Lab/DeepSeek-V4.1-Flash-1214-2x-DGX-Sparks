@@ -68,8 +68,8 @@ Measured on 2× NVIDIA DGX Spark (`v1.7.0`, `DeepSeek-V4.1-Flash-1214-DERISKED`,
 - **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~2.62 GiB FP8 KV pool per Spark (`~7.8–11.5 GiB` free RAM after load with `v1.5.2` defaults).
 - **Matched GPU clocks** on both Sparks (`nvidia-smi -lgc 0,2200`).
 - **Direct ConnectX-7 QSFP link** with IPv4 addresses on both PCIe twin interfaces (dual-rail RoCEv2, GID 3).
-- **Key-based SSH** from head (`spark5`) to worker (`spark6`), Docker with NVIDIA Container Toolkit on both, and local NVMe storage for weights + packed Engram shards on both Sparks.
-- **Docker BuildKit** on the head for heredocs and cache mounts. Builds may contact Docker Hub to resolve `docker/dockerfile:1` even with cached layers. The builder can reuse Zig caches across patch changes and keeps them and the Zig toolchain out of the runtime image.
+- **Key-based SSH** from head (`spark5`) to worker (`spark6`), Podman (or Docker) with NVIDIA Container Toolkit on both, and local NVMe storage for weights + packed Engram shards on both Sparks. For Podman, set `CONTAINER_RT=podman` in `scripts/local.sh`; see [`PODMAN.md`](PODMAN.md).
+- **Docker BuildKit** on the head for heredocs and cache mounts (Podman's builder handles the same Containerfile). Builds may contact Docker Hub to resolve `docker/dockerfile:1` even with cached layers. The builder can reuse Zig caches across patch changes and keeps them and the Zig toolchain out of the runtime image.
 - **Disk and downloads:** ~390 GiB downloaded to the head — the EXL3 checkpoint (`198 GiB`, kept in full on **both** Sparks; each rank loads ~99 GiB of it) and Engram shards 47 & 48 (`~189 GiB`, head only). Packing adds ~94 GiB per Spark, and the head briefly stages the worker's ~94 GiB pack as well, so allow ~600 GiB free on the head and ~300 GiB on the worker.
 - **Hugging Face CLI** (`hf`) on the head: `pip install -U huggingface_hub` (in a virtualenv where the system Python is externally managed).
 
@@ -85,7 +85,7 @@ cp scripts/local.sh.example scripts/local.sh
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-./scripts/prepare.sh   # builds Docker image (0001-0201), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds the container image (0001-0201), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 
 # Or serve the DERISKED EXL3 variant (reuses the same packed Engram shards):
@@ -100,8 +100,8 @@ Common operations:
 ./start.sh restart                                 # restart both ranks
 ./start.sh vision                                  # replace only the vision sidecar at the current endpoint
 ./stop.sh                                          # stop both ranks and free GPU memory
-docker logs -f dsv41-1017-exl3-tf                  # rank 0 logs
-ssh <worker> docker logs -f dsv41-1017-exl3-tf     # rank 1 logs
+$CONTAINER_RT logs -f "$CONTAINER_NAME"            # rank 0 logs (podman with CONTAINER_RT=podman)
+ssh <worker> $CONTAINER_RT logs -f "$CONTAINER_NAME"   # rank 1 logs
 python3 tools/bench.py --suite decode,multi --streams 4
 python3 tools/vision_order.py                       # optional, requires vision and eight images per request
 python3 tools/vision_order.py --reuse               # optional, requires vision, two images and prompt caching
@@ -187,7 +187,7 @@ If you previously added manual overrides in `scripts/local.sh`, make sure none o
 ### 3. Verify all fixes are active after restart
 
 ```bash
-docker logs dsv41-1017-exl3-tf 2>&1 | grep -E "NCCL transport|expert stacks|device arena:|boot growth"
+$CONTAINER_RT logs "$CONTAINER_NAME" 2>&1 | grep -E "NCCL transport|expert stacks|device arena:|boot growth"
 ```
 
 Expected output on each rank:
@@ -373,7 +373,7 @@ Example:
 - **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
 - **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
 - **Repeated sentence markers in replies** ([#173](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/173), [#210](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/210)) — on an isolated server, run `python3 -I tools/concurrent_check.py --streams 4 --reps 2` (or with `--distinct`, `--stream`, `--tool --thinking --tokens 512`). Validates tool calls locally without executing them.
-- **`start.sh`: `dsv41-vision` exits with `RuntimeError: No CUDA GPUs are available`** ([#256](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/256)) — Docker did not pass the GPU through to the sidecar container (on the head, or on the worker when `VISION_ON_WORKER=1`). Verify host `nvidia-smi`, then test passthrough inside Docker with `docker run --rm --gpus all "$IMAGE" nvidia-smi` on that Spark. After an NVIDIA driver or Docker update, reboot if host `nvidia-smi` reports a driver/library version mismatch, or refresh the NVIDIA Container Toolkit (`sudo nvidia-ctk runtime configure --runtime=docker && sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml && sudo systemctl restart docker`).
+- **`start.sh`: `dsv41-vision` exits with `RuntimeError: No CUDA GPUs are available`** ([#256](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/256)) — the runtime did not pass the GPU through to the sidecar container (on the head, or on the worker when `VISION_ON_WORKER=1`). Verify host `nvidia-smi`, then test passthrough with `$CONTAINER_RT run --rm --gpus all "$IMAGE" nvidia-smi` on that Spark. After an NVIDIA driver or runtime update, reboot if host `nvidia-smi` reports a driver/library version mismatch, or refresh the NVIDIA Container Toolkit (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`; restart the runtime service if using Docker).
 - **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - POST_BOOT_GIB - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit (for example with a desktop session on the head), lower `POOL_TOKENS` (e.g. `1048576`) or set `VISION_ON_WORKER=1` in `scripts/local.sh`. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate.
 - **Server exits after ~20–40 minutes of traffic (even with lower `CONTEXT`)** — check `~/.cache/dsv41-tensorfold/logs/memguard.log` on **both** Sparks (a common signature is exit `137` on one rank followed by fail-fast exit `70` on its peer, though neither code uniquely identifies `memguard`) and `journalctl -k -n 40`. Lowering `CONTEXT` alone does not shrink `POOL_TOKENS` (`1572864` = `2.62 GiB/rank`). On tight hosts (no `spark-attic` or desktop services running), lower `POOL_TOKENS` (e.g. `1048576` or `786432`), move vision to the worker (`VISION_ON_WORKER=auto` or `1`, which defaults `VISION_IDLE_UNLOAD_S=60` and skips startup preload) or set `VISION_IDLE_UNLOAD_S=60` on the head / cap `VISION_MAX_IMAGES=32`, and keep the runtime defaults (`GRAPH_FLOOR_GIB=3.5`, `GRAPHS_MAX=24`, `PROGRAMS_MAX=64`, `VISION_MALLOC_TUNING=1`). If `memguard.log` is clean and a node hard-reboots under sustained prefill at `2,200 MHz`, inspect SoC/GPU temperatures and cooling; users have reported `1,700–1,800 MHz` (`nvidia-smi -lgc 0,1800`) as a useful thermal mitigation. These script/sidecar defaults require only `./start.sh restart` (no Docker image rebuild).
 
@@ -385,7 +385,7 @@ Example:
 start.sh, stop.sh            start and stop both TP2 ranks
 scripts/config.sh            all settings and defaults
 scripts/nodes.sh             SSH worker helpers, CX7 dual-rail RoCE detection
-scripts/prepare.sh           Docker build, weight sync, Engram packing, sm_121 AOT assets
+scripts/prepare.sh           Container image build, weight sync, Engram packing, sm_121 AOT assets
 scripts/generate_assets.sh   engram-token-map.bin, rope.bin, and Triton AOT cubin builder
 tools/stream_search/         context search kernel for long prompts, and the script that compares and swaps it
 scripts/memguard.sh          OOM memory watchdog on both Sparks
@@ -394,6 +394,8 @@ scripts/weights-integrity.py fast/full SHA-256 manifest generator and verifier a
 scripts/hang-capture.sh      two-node hang diagnostic bundle collector
 systemd/                     optional systemd user unit + supervise.sh boot wrapper
 zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
+scripts/runtime.sh           docker or podman runtime switch (CONTAINER_RT)
+PODMAN.md                    podman notes, requirements, and differences
 zig/patches-upstream/        patches 0001-0196 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
 tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py

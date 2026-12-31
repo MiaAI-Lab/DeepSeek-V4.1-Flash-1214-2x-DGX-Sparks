@@ -111,7 +111,7 @@ export -f docker ss tar ssh scp
             (root / "tools" / "vision").mkdir(parents=True)
             (root / "tools" / "vision" / "vision_encoder.py").write_text("# stub\n")
             shutil.copy(ROOT / "start.sh", root / "start.sh")
-            for name in ("config.sh", "nodes.sh", "banner.sh", "memavail.sh"):
+            for name in ("config.sh", "runtime.sh", "nodes.sh", "banner.sh", "memavail.sh"):
                 shutil.copy(ROOT / "scripts" / name, root / "scripts" / name)
             with (root / "scripts" / "nodes.sh").open("a") as f:
                 f.write(self.STUBS)

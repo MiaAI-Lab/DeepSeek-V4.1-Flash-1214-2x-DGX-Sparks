@@ -17,7 +17,7 @@ TOOLS_DIR="$CACHE_ROOT/triton-tools-${REF_RECIPE_REV:0:8}"
 # 1. Native Engram token map (no GPU)
 if [[ ! -s "$ASSETS_DIR/engram-token-map.bin" ]]; then
   log "Generating engram-token-map.bin from $MODEL_DIR"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
+  ctr run --rm --network none $(rt_user_args) \
     -v "$MODEL_DIR:/model:ro" -v "$ASSETS_DIR:/assets" \
     "$IMAGE" tf-dsv41-token-map \
       --tokenizer /model/tokenizer.json \
@@ -61,7 +61,7 @@ ROPE_ROWS=$(( CONTEXT + 2048 ))
 WANT_ROPE_BYTES=$(( 16 + 2 * ROPE_ROWS * 64 * 4 ))
 if [[ ! -s "$ASSETS_DIR/rope.bin" || "$(stat -c %s "$ASSETS_DIR/rope.bin" 2>/dev/null || echo 0)" != "$WANT_ROPE_BYTES" ]]; then
   log "Generating rope.bin ($ROPE_ROWS rows for CONTEXT=$CONTEXT)"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
+  ctr run --rm --network none $(rt_user_args) \
     -e PYTHONPATH=/ref/src -e HOME=/tmp \
     -v "$MODEL_DIR:/model:ro" -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
     "$IMAGE" python3 /tools/dsv41_rope_tables.py --config /model/config.json --rows "$ROPE_ROWS" --out /assets/rope.bin
@@ -70,7 +70,7 @@ fi
 # 4. Triton kernel signatures (sigs.json)
 if [[ ! -s "$ASSETS_DIR/sigs.json" ]]; then
   log "Generating Triton kernel signatures (sigs.json)"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
+  ctr run --rm --network none $(rt_user_args) \
     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \
     -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
     "$IMAGE" python3 /tools/triton_fill.py sigs --py /ref/src --out /assets/sigs.json
@@ -86,7 +86,7 @@ NEEDS_PIDS=()
 trap 'kill "${NEEDS_PIDS[@]}" 2>/dev/null || true' EXIT
 for r in 0 1; do
   log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
-  docker run --rm --init --network none --user "$(id -u):$(id -g)" \
+  ctr run --rm --init --network none $(rt_user_args) \
     "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
     -v "$ASSETS_DIR:/assets" \
     "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json" &
@@ -97,7 +97,7 @@ NEEDS_PIDS=()
 
 for r in 0 1; do
   log "Compiling missing sm_121 Triton AOT cubins for rank $r"
-  docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
+  ctr run --rm --network none --gpus all $(rt_user_args) \
     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \
     -v "$ASSETS_DIR:/assets" -v "$REF_DIR:/ref:ro" -v "$TOOLS_DIR:/tools:ro" \
     "$IMAGE" python3 /tools/triton_fill.py compile \
@@ -111,7 +111,7 @@ done
 
 # 6. Context search of long prompts: our CUDA source instead of the Triton kernel, only if both give identical lists on this GPU
 stream_search() {
-  docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  ctr run --rm --network none --gpus all $(rt_user_args) -e HOME=/tmp \
     -v "$ASSETS_DIR:/assets" -v "$STREAM_SEARCH_DIR:/src:ro" --entrypoint python3 "$IMAGE" /src/swap.py "$1" /assets
 }
 if [[ "$STREAM_SEARCH" == 1 ]]; then
