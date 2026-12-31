@@ -320,6 +320,9 @@ done
 (( ${#CONTEXT} <= 7 && CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( ${#PARALLEL} <= 2 && PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
+# Check decimal length first (as above): at most 7 digits, so no checkpoint interval runs past the 1M context.
+[[ -z "$PREFILL_SAVE_ROWS" || "$PREFILL_SAVE_ROWS" == 0 || ( "$PREFILL_SAVE_ROWS" =~ ^[1-9][0-9]{0,6}$ && $(( PREFILL_SAVE_ROWS % 16 )) -eq 0 && PREFILL_SAVE_ROWS -ge 64 ) ]] || \
+  die "PREFILL_SAVE_ROWS must be 0 or a multiple of 16 from 64 to 9999999, not $PREFILL_SAVE_ROWS"
 [[ -z "$PREFILL_SHARE" || "$PREFILL_SHARE" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "PREFILL_SHARE must be a decimal above 0 and at most 1 (for example 0.65), not $PREFILL_SHARE"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
