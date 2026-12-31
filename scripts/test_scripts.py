@@ -1489,9 +1489,10 @@ exit 0
             text=True,
         )
         self.assertIn("MAX=262144", out)
+        self.assertIn("TF_DSV41_L2PF_X_MB=9\n", out)
 
         env2 = dict(os.environ)
-        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0"})
+        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0", "L2PF_X_MB": "16"})
         out2 = subprocess.check_output(
             [
                 BASH,
@@ -1507,6 +1508,7 @@ exit 0
         self.assertIn("TF_TP_ROCE_EXT_VERBS=0", out2)
         self.assertIn("TF_TP_ROCE_INLINE=512", out2)
         self.assertIn("TF_DSV41_L2PF_SKIP_IX=0", out2)
+        self.assertIn("TF_DSV41_L2PF_X_MB=16\n", out2)
 
 
 class VisionStartupFailure(StartRestart):
