@@ -1490,6 +1490,8 @@ exit 0
         )
         self.assertIn("MAX=262144", out)
         self.assertIn("TF_DSV41_L2PF_X_MB=9\n", out)
+        for default in ("L2PF_O_MB=6", "L2PF_F_MB=10.75", "L2PF_PACE_GBPS=200"):
+            self.assertIn(f"TF_DSV41_{default}\n", out)
 
         env2 = dict(os.environ)
         env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0", "L2PF_X_MB": "16"})
