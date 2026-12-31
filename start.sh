@@ -323,6 +323,7 @@ done
 [[ -z "$PREFILL_SHARE" || "$PREFILL_SHARE" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "PREFILL_SHARE must be a decimal above 0 and at most 1 (for example 0.65), not $PREFILL_SHARE"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
+[[ "$SERVING_METRICS" =~ ^[01]$ ]] || die "SERVING_METRICS must be 0 or 1"
 check_session_disk_knobs
 check_prepared_knobs
 check_bus_knobs
@@ -906,6 +907,8 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
   )
 fi
+# Rank 0 alone serves HTTP and /metrics (patches 0206/0207).
+if [[ "$SERVING_METRICS" == 1 ]]; then here+=(-e TENSORFOLD_PHASE_METRICS=1); fi
 for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
