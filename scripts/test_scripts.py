@@ -857,6 +857,22 @@ class LookupRows(ScriptTest):
                 self.assertIn("LOOKUP_MAX_ROWS must be an integer from 2 to 16", out)
 
 
+class PrefillMhcStores(ScriptTest):
+    """PF_MHC_STORES is off by default and forwards TF_DSV41_PF_MHC_STORES only when it is 1."""
+
+    def test_only_one_is_forwarded(self):
+        for extra, want in [
+            ({}, []),
+            ({"PF_MHC_STORES": ""}, []),
+            ({"PF_MHC_STORES": "0"}, []),
+            ({"PF_MHC_STORES": "1"}, ["TF_DSV41_PF_MHC_STORES=1"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PF_MHC_STORES=")], want)
+
+
 class OldestPrefill(ScriptTest):
     """PREFILL_OLDEST_PCT forwards TF_DSV41_PREFILL_OLDEST_PCT and validates 0..100."""
 

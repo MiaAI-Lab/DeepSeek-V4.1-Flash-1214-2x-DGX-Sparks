@@ -1,0 +1,205 @@
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 233a48e7d2..0e61148936 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -504,6 +504,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PF_DENSE` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_CFG` | tool, test | other |
+ | `TF_DSV41_PF_DENSE_TABLE` | tool, test | loads |
++| `TF_DSV41_PF_MHC_STORES` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP` | tool, test | other |
+ | `TF_DSV41_PF_OVERLAP_SITE` | tool, test | other |
+ | `TF_DSV41_PF_ROUTER_SPLIT` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 00ebc1a561..a74490c92b 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -653,6 +653,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_4K_MEMORY_OK` | 0 or 1 |
+ | `TF_DSV41_PREFETCH_LATE` | 0 or 1 (default 0). 1: the Engram rows of a prompt's next piece are asked for behind the running piece's launches, not in front of them; asking holds the launching thread (a 2,048-token piece of new text: 0.05 to 0.15 s on a Spark's drive), and with a reply being written beside it the GPU stood idle that long. The same bits. Needs `TF_DSV41_PREFETCH_AHEAD=1` |
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
++| `TF_DSV41_PF_MHC_STORES` | 0 or 1 |
+ | `TF_DSV41_PF_ROUTER_SPLIT` | 0 or 1 (default 0; the same on both ranks). 1: each of two ranks routes half the rows of a prompt call of 128 rows or more and they exchange the picks and weights (57 KB each at 2,048 rows); the same bits. Refused with `TF_DSV41_PF_ROUTER_TC=1`; no effect with `TF_DSV41_KV_SPLIT=1` |
+ | `TF_DSV41_PF_SEARCH_SPLIT` | `0` or `off` (default), `1` or `stream`, or `all` (the same on both ranks). Each of two ranks searches for half the rows of a prompt segment and they exchange the positions: `stream` in long prompts' searches, `all` also in short ones, the candidate blocks and the searches inside them; the same positions. No effect with `TF_DSV41_KV_SPLIT=1` |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+index d5f6f77015..71f9c7041a 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_pf.cu
+@@ -7,6 +7,7 @@
+ 
+ // mhc_cuda.cu's decode arithmetic, operation for operation; rows never mix, no atomics, one writer an output.
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <cuda_runtime.h>
+ #include "common/cp_async.cuh"
+@@ -44,7 +45,9 @@ struct Args {
+     float* part; uint16_t* c;                    // [R, 4, NB, 32] fp32, the collapsed row [R, D] bf16
+     uint16_t* tap; long long ts;                 // [R, D] row stride ts (or null)
+     int R;
++    int vector_stores;                           // 16-byte partial stores; in what was the record's padding
+ };
++static_assert(offsetof(Args, vector_stores) == 116 && sizeof(Args) == 120, "mHC prefill Args layout");
+ 
+ __device__ __forceinline__ uint4 ld_stream(const void* p) { return tf_common::ld_nc(reinterpret_cast<const uint4*>(p)); }
+ __device__ __forceinline__ uint4 ld_plain(const void* p) { return *reinterpret_cast<const uint4*>(p); }
+@@ -249,6 +252,23 @@ __global__ void __launch_bounds__(NT, 2) site_kernel(const Args a) {
+     }
+     if (r < R) {
+         float* pr = a.part + ((static_cast<long long>(r) * 4 + j) * NB + b) * PW;
++        // The same 26 floats in wider stores; an unaligned view keeps the scalar path, and padding stays untouched.
++        if (a.vector_stores && (reinterpret_cast<uintptr_t>(pr) & 15u) == 0) {
++            if (h == 0) {
++#pragma unroll
++                for (int k = 0; k < 12; k += 4)
++                    *reinterpret_cast<float4*>(pr + k) = make_float4(acc[k], acc[k + 1], acc[k + 2], acc[k + 3]);
++                pr[12] = acc[12];
++            } else {
++                pr[13] = acc[0];
++                *reinterpret_cast<float2*>(pr + 14) = make_float2(acc[1], acc[2]);
++                *reinterpret_cast<float4*>(pr + 16) = make_float4(acc[3], acc[4], acc[5], acc[6]);
++                *reinterpret_cast<float4*>(pr + 20) = make_float4(acc[7], acc[8], acc[9], acc[10]);
++                pr[24] = acc[11];
++                if (coll) pr[25] = acc[12];
++            }
++            return;
++        }
+         if (h == 0) {
+ #pragma unroll
+             for (int s = 0; s < 13; ++s) pr[s] = acc[s];
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 0670b0aa57..25b44ed560 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 155, 85, 49, 58 }, counts);
++    try t.expectEqual([4]usize{ 156, 85, 49, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 0aecb31858..1a08e55ef9 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -145,6 +145,7 @@ pub const Kernels = struct {
+             std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
+             break :blk null;
+         };
++        k.ops.pf_mhc_stores = try @import("sys").environment.read(bool, "TF_DSV41_PF_MHC_STORES", false);
+         if (try @import("sys").environment.read(bool, "TF_DSV41_PF_ROUTER_TC", false)) {
+             if (k.plain_blas != null and k.ops.router_select_logits != null) {
+                 k.ops.pf_router_tc = true;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 75bf8c2d8b..c9789dd4d0 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -45,6 +45,8 @@ pub const Functions = struct {
+     router_gemm_exact: ?cuda.Function = null,
+     pf_router_tc: bool = false,
+     router_exact: bool = true,
++    /// TF_DSV41_PF_MHC_STORES: mhc_pf writes its partials with 16-byte stores where they are aligned
++    pf_mhc_stores: bool = false,
+     pfd: [pfd.k2s.len][2][pfd.cfgs.len]?cuda.Function, // [k2][lanes][cfg]; K2 16 has no lanes kernels
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
+@@ -162,6 +164,7 @@ pub const Functions = struct {
+         f.router_gemm_exact = null;
+         f.pf_router_tc = false;
+         f.router_exact = true;
++        f.pf_mhc_stores = false;
+         inline for (pfd.k2s, 0..) |k2, ki| inline for (.{ false, true }, 0..) |lanes, li| {
+             inline for (0..pfd.cfgs.len) |c| {
+                 if (lanes and k2 == 16) {
+@@ -860,7 +863,9 @@ pub const Ops = struct {
+     pub fn mhcSite(o: Ops, a: mhc_pf.Args, mode: u32, fn32: bool, tap: bool) !void {
+         const i = try mhc_pf.instance(a, mode, fn32, tap);
+         var args: cuda.Args = .{};
+-        args.add(a);
++        var site = a;
++        site.vector_stores = @intFromBool(o.f.pf_mhc_stores);
++        args.add(site);
+         const R: usize = @intCast(a.R);
+         try o.go(o.f.mhc_pf[i], .{ mhc_pf.NB, (R + mhc_pf.BM - 1) / mhc_pf.BM, 1 }, mhc_pf.NT, mhc_pf.smem(mhc_pf.instances[i].fn32), null, &args);
+     }
+@@ -1410,6 +1415,7 @@ test "mhc instances follow dispatch" {
+     a.R = 17;
+     try std.testing.expectError(error.Shape, mhc.instance(a, 0, false));
+     const p: mhc_pf.Args = .{ .R = 40 };
++    try std.testing.expectEqual(@as(c_int, 0), p.vector_stores);
+     try std.testing.expectEqual(@as(usize, 5), try mhc_pf.instance(p, 1, true, false));
+     try std.testing.expectError(error.Shape, mhc_pf.instance(p, 1, false, true));
+     try std.testing.expectEqual(@as(u32, 47872), mhc_pf.smem(false));
+@@ -1516,3 +1522,40 @@ test "PfdFp8Scratch isolates streams, grows with sync, handles alloc failure, ev
+     try std.testing.expect(p_reopen != p1);
+     try std.testing.expectEqual(@as(usize, 1), ops.live);
+ }
++
++const MhcLaunch = struct {
++    var args: mhc_pf.Args = undefined;
++    var shape: [7]c_uint = undefined;
++    var kernel: usize = 0;
++
++    fn launch(f: cuda.abi.Function, x: c_uint, y: c_uint, z: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint, _: cuda.abi.Stream, a: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++        shape = .{ x, y, z, bx, by, bz, shared };
++        kernel = @intFromPtr(f.?);
++        args = @as(*const mhc_pf.Args, @ptrCast(@alignCast(a.?[0].?))).*;
++        return 0;
++    }
++};
++
++test "TF_DSV41_PF_MHC_STORES changes one zero word of the mHC prefill arguments, never the launch" {
++    var d: cuda.Driver = undefined;
++    d.api.cuLaunchKernel = MhcLaunch.launch;
++    var f: Functions = undefined;
++    for (&f.mhc_pf, 0..) |*fun, i| fun.* = .{ .d = &d, .handle = @ptrFromInt(i + 1) };
++    const o: Ops = .{ .f = &f, .s = .{ .d = &d, .handle = null } };
++    // Every byte of the record before the new word is set, so a moved or lost field shows.
++    var a: mhc_pf.Args = undefined;
++    for (std.mem.asBytes(&a), 0..) |*b, i| b.* = @truncate(i + 1);
++    a.world = 2;
++    a.R = 129;
++    a.vector_stores = 0;
++    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |fn32| {
++        f.pf_mhc_stores = on;
++        const i = try mhc_pf.instance(a, 1, fn32, false);
++        try o.mhcSite(a, 1, fn32, false);
++        try std.testing.expectEqual(i + 1, MhcLaunch.kernel);
++        try std.testing.expectEqual([7]c_uint{ mhc_pf.NB, (129 + mhc_pf.BM - 1) / mhc_pf.BM, 1, mhc_pf.NT, 1, 1, mhc_pf.smem(fn32) }, MhcLaunch.shape);
++        var want = a;
++        want.vector_stores = @intFromBool(on);
++        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&MhcLaunch.args));
++    };
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 4e8c41b5a0..550de79513 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -267,10 +267,11 @@ pub const mhc_pf = struct {
+         tap: u64 = 0,
+         ts: i64 = 0,
+         R: c_int = 0,
++        vector_stores: c_int = 0,
+     };
+ 
+     comptime {
+-        std.debug.assert(@offsetOf(Args, "R") == 112 and @sizeOf(Args) == 120);
++        std.debug.assert(@offsetOf(Args, "R") == 112 and @offsetOf(Args, "vector_stores") == 116 and @sizeOf(Args) == 120);
+     }
+ 
+     /// Lay<FN32>::BYTES: staged streams, the collapsed rows and fn.
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index e75a6ad34c..f5f4696a11 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -65,6 +65,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_SEARCH_SPLIT", .scope = .dsv41, .kind = .word, .trim = " \t", .words = &.{ "0", "off", "1", "stream", "all" }, .word_values = &.{ 0, 0, 1, 1, 2 }, .forms = "0 or off (default), 1 or stream, or all: each rank searches for half a prompt segment's rows; the same on both ranks" },
+     .{ .name = "TF_DSV41_ROUTER_EXACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (bit-exact 2D-tiled prefill router GEMM; default 1)" },
+     .{ .name = "TF_DSV41_PF_WS_KEEP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_PF_MHC_STORES", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PF_CSA", .scope = .dsv41, .kind = .flag, .forms = "0 (the Triton prefill attention core) or 1 (csa_pf.cuh)" },
+     .{ .name = "TF_DSV41_PF_EARLY", .scope = .dsv41, .kind = .u32, .min = 0, .max = 2, .trim = " ", .forms = "0, 1 (a prefill segment's program and Engram rows made before its page agreement) or 2 (and a prompt's first Engram reads before the second segment's)" },
+     .{ .name = "TF_DSV41_PF_GROUP", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .trim = " ", .forms = "bitmask 0..15 (1 = the shared expert's w1 + w3 in one launch; 2 = the attention core writes wo_a's FP8 rows, its groups in one launch; 4 = the attention's norms with wq_b's FP8 rows, swapped behind other work, needs TF_DSV41_PF_SWAP; 8 = the Engram projection in two halves, the swap beside the second, needs TF_DSV41_PF_SWAP and TF_DSV41_BRANCHES; default 0)" },

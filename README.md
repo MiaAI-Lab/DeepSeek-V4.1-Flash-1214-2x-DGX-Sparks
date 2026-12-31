@@ -246,6 +246,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `ENGRAM_X8` | unset (`0`) | `1`: also holds the two `engram.wkv` matrices in 8 bits, every value exact, and uses them for windows of 2 to 16 rows (`0142`); same output bytes as cuBLASLt, compared at every start; about `157 MB/rank` more; cannot be combined with `ENGRAM_WKV_FP8=1` |
 | `PREPARED_READERS`, `ADMIT_READERS` | unset (`1`, `1`) | Threads for the two serial parts of a start: reading the prepared weights (`0144`, above `1` straight from the drive, past the page cache; try `4`) and checking every quantized group's codebook mark (`0145`; try `16`). Every check stays |
 | `PREFILL_ROWS` | unset | Optional prompt segment size for asset generation and both ranks. Use multiples of 16 from 32 to 2048, or 4096 with `PF_4K=1`. Changing this can change which Triton kernels are needed. Leave preparation on automatic and use `./start.sh restart` to rebuild missing kernels. |
+| `PF_MHC_STORES` | `0` | Opt-in prefill kernel path (`0204`): the mHC site writes its partial sums with 16-byte stores where the address allows it. Same values, no extra memory |
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
 | `THINKING_BUDGET_LOW`, `THINKING_BUDGET_MEDIUM` | `0`, `0` | Opt-in per-effort reasoning token caps (`--thinking-budget-low` / `--thinking-budget-medium`) when a request omits `thinking_budget` (`0` disables) |
 | `LOOP_GUARD` | `0` | `1` adds the engine's `--loop-guard`: closes an open think block that repeats itself verbatim (off: replies unchanged) |
