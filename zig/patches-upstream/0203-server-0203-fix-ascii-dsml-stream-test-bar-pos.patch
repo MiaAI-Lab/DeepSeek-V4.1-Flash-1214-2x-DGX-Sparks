@@ -1,0 +1,33 @@
+From b54474d153715577100bd45e3359488a7df4147f Mon Sep 17 00:00:00 2001
+From: Michael Jordan <jordan.mymail@gmail.com>
+Date: Thu, 31 Dec 2026 12:38:57 -0500
+Subject: [PATCH] server: 0203 handle ASCII-pipe DSML spelling in
+ tool_dsml_stream_test
+
+Patch 0196 added the spaced ASCII-pipe spelling (< | DSML | calls>) to
+spellings, which contains no U+FF5C character. In tool_dsml_stream_test.zig,
+line 416 unwrapped std.mem.indexOf(u8, c.text, "\u{ff5c}").?, causing
+test-tool-parse-host to panic (124/125 passed, 1 crashed) on v1.7.1/v1.7.2.
+
+Fall back to locating ASCII '|' when U+FF5C is absent so the split test
+continues to cover multibyte U+FF5C spellings and also passes on the
+ASCII-pipe spelling.
+---
+ zig/src/server/tool_dsml_stream_test.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index d0df0cbd..d01d1e13 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -412,8 +412,8 @@ test "unoffered DSML tool calls stream across every byte and UTF-8 boundary, wit
+             const one = try bytewise(a, c.tools, c.text);
+             try std.testing.expectEqualStrings(c.want_names, try names(a, one));
+             try std.testing.expectEqualStrings(c.want_args, try joined(a, one));
+-            // Explicit split inside multibyte U+FF5C (first 2 bytes of 3-byte 0xEF 0xBD 0x9C), mid-tag-name, and mid-value
+-            const bar_pos = std.mem.indexOf(u8, c.text, "\u{ff5c}").?;
++            // Explicit split inside multibyte U+FF5C (first 2 bytes of 3-byte 0xEF 0xBD 0x9C) or ASCII `|`, mid-tag-name, and mid-value
++            const bar_pos = std.mem.indexOf(u8, c.text, "\u{ff5c}") orelse std.mem.indexOf(u8, c.text, "|").?;
+             const name_pos = std.mem.indexOf(u8, c.text, "mcp_read").? + 4;
+             const val_pos = std.mem.indexOf(u8, c.text, "docs/").? + 5;
+             const split_deltas = try streamed(a, c.tools, &.{
