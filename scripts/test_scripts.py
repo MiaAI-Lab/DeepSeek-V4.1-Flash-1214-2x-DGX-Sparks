@@ -412,6 +412,22 @@ detect_links() {
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
 
+    def test_vision_prepared_cache_is_opt_in_and_only_on_rank_0(self):
+        for extra, forwarded in [({"VISION": "1"}, None),
+                                 ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "0"}, None),
+                                 ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "256"}, "256"),
+                                 ({"VISION": "0", "VISION_PREPARED_CACHE_MIB": "256"}, None)]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0", **extra})
+                self.assertEqual(code, 0, out)
+                worker, head = out.split("[dry-run] rank 0 here:")
+                self.assertNotIn("TENSORFOLD_VISION_PREPARED_CACHE_MIB", worker)
+                if forwarded is None:
+                    self.assertNotIn("TENSORFOLD_VISION_PREPARED_CACHE_MIB", head)
+                else:
+                    self.assertIn(f"TENSORFOLD_VISION_PREPARED_CACHE_MIB={forwarded}", head)
+                self.assertNotIn("TENSORFOLD_VISION_CACHE_ID", out)
+
     def test_bad_vision_setting_stops_nothing(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
@@ -420,6 +436,10 @@ detect_links() {
             ({"VISION": "1", "VISION_ADAPTIVE_TOKENS": "2"}, "VISION_ADAPTIVE_TOKENS must be 0 or 1"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "4097"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "-1"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "1.5"}, "VISION_PREPARED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_PREPARED_CACHE_MIB": "64;rm"}, "VISION_PREPARED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "maybe"}, "VISION_ON_WORKER must be 0, 1, or auto"),
             ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_AUTO_MARGIN_GIB": "-1"}, "VISION_AUTO_MARGIN_GIB must be"),
             ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_ADDR": "10.0.0.2:18950"}, "cannot be combined with VISION_ADDR"),
