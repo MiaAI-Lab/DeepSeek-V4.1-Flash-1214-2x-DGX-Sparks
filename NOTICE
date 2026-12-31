@@ -11,7 +11,7 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 83b5b7f186570f74066f31454b43f499d54a8628)
   Copyright 2026 TensorFold contributors. Apache License, Version 2.0. TensorFold's NOTICE reads: "TensorFold /
   Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0118 (Apache-2.0; code
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0190 (Apache-2.0; code
   modified and quoted as diff context stays under its authors' license).
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
@@ -48,6 +48,19 @@ Claim script (tools/claims)
 xgrammar (v0.2.8)
   https://github.com/mlc-ai/xgrammar
   Apache License, Version 2.0. Built into libtfgrammar.so by zig/Dockerfile for structured output and tool calls.
+
+WARMIND (design inspiration; clean-room implementations, zero code copied)
+  https://github.com/jcartu/WARMIND
+  Created by Joshua Cartu (@jcartu). MIT License.
+  Inspired tools/gb10_health.py, tools/parity_ood_check.py, tools/quant_ds_head_hessian.py /
+  tools/quant_mul1_v2.cu, start.sh DROP_CACHES hygiene, and patches 0183 (ROCE_WFE) & 0184 (KV_FP4).
+
+Hyperflare / WARMIND-1214-BVT33-PAIR8K-DUO (design inspiration; clean-room implementation, zero code copied)
+  https://huggingface.co/aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2
+  https://github.com/NVIDIA/hyperflare-inference (PR #1351 by Ted / Backroads4Me and el8)
+  https://github.com/local-inference-lab/hyperflare-recipes (PR #839 by Aspect05)
+  Inspired patch 0190 (ENGRAM_ASYNC parked multi-lane io_uring worker pool), authoritative FP4/FP8 KV
+  pool sizing guardrails, and our independent FP64 sampling & RoCE/NVMe ordering audits.
 
 NVIDIA PyTorch container (nvcr.io/nvidia/pytorch:26.07-py3)
   The image's base, under NVIDIA's container license and its components' own licenses.

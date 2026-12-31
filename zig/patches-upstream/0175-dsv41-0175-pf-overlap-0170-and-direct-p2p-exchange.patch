@@ -1,0 +1,274 @@
+From 52235efdd3c503ccc3edaec8b5793046b2c8828f Mon Sep 17 00:00:00 2001
+From: opt <opt@local>
+Date: Wed, 30 Dec 2026 10:54:20 +0200
+Subject: [PATCH] dsv41-0175: restore 0170 fused projCombine in PF_OVERLAP and
+ direct P2P prefill exchange
+
+---
+ .../families/deepseek_v41/block_prefill.zig   | 25 +++++++-
+ .../deepseek_v41/block_prefill_attn.zig       | 17 +++++-
+ .../deepseek_v41/block_prefill_moe.zig        | 61 ++++++++++++-------
+ .../families/deepseek_v41/forward_glue.zig    | 34 +++++++++--
+ 4 files changed, 105 insertions(+), 32 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 47362e6f..b5011721 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -95,10 +95,22 @@ pub const Seg = struct {
+         return .{ cut.at(n, k, p), cut.at(n, k, p + 1) };
+     }
+ 
++    /// TF_DSV41_PF_OVERLAP_DIRECT (default on): write world==2 prefill partials directly into L.recv.*[rank]
++    /// and use point-to-point f.comm.exchange into peer's slice (zero L.xrows / zero local DtoD copy).
++    pub fn directRecv(s: *const Seg) bool {
++        const e = s.e;
++        if (e.o.world != 2 or e.o.pfd == null or e.o.format == .release_fp8 or e.o.pf_tbo or s.short) return false;
++        return pfOverlapDirect();
++    }
++
+     /// Exchange of rows [r0, r0 + rows) of `part` into `into` [world, n, D]: side-stream pieces, the last joins main.
+     pub fn sendPiece(s: *Seg, part: Arg, into: Arg, r0: i64, rows: i64, p: i64, k: i64) !void {
+         const e = s.e;
+-        const send = try rowsOf(e, part, .bf16, r0, rows, e.cfg.hidden);
++        const direct = part.t.role == .buf and into.t.role == .buf and std.mem.eql(u8, part.t.role.buf, into.t.role.buf);
++        const send = if (direct)
++            try e.view(into.t.role, .bf16, &.{ rows, e.cfg.hidden }, &.{ e.cfg.hidden, 1 }, (@as(i64, e.o.rank) * e.n + r0) * e.cfg.hidden * 2)
++        else
++            try rowsOf(e, part, .bf16, r0, rows, e.cfg.hidden);
+         const last = p + 1 == k;
+         if (last and !e.o.pf_overlap_site) e.br_join = true else {
+             e.br_fork = true;
+@@ -107,7 +119,8 @@ pub const Seg = struct {
+         }
+         defer e.br_side = false;
+         // the piece's all-gather lands in "L.xrows" [world, rows, D], then each rank's rows are copied into `into`
+-        const tmp = try e.buf("L.xrows", .{}, .bf16, &.{ e.o.world, rows, e.cfg.hidden });
++        // (direct mode skips L.xrows and transfers peer's slice directly via f.comm.exchange)
++        const tmp = if (direct) into else try e.buf("L.xrows", .{}, .bf16, &.{ e.o.world, rows, e.cfg.hidden });
+         try e.glue("exchange_rows", &.{ send, into, .{ .i = r0 }, tmp });
+         if (last and e.o.pf_overlap_site) {
+             s.pend = k;
+@@ -433,6 +446,14 @@ pub const Seg = struct {
+     }
+ };
+ 
++/// 0175: toggleable direct-into-recv P2P prefill exchange (default on; TF_DSV41_PF_OVERLAP_DIRECT=0 disables).
++pub fn pfOverlapDirect() bool {
++    const raw = std.c.getenv("TF_DSV41_PF_OVERLAP_DIRECT") orelse return true;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++}
++
+ /// 0171: toggleable Layer-39 CED decoder replay pruning (default on; TF_DSV41_L39_PRUNE=0 disables).
+ fn decoderPruneEnabled() bool {
+     const raw = std.c.getenv("TF_DSV41_L39_PRUNE") orelse return true;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index a418aa0f..cb32464f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -287,6 +287,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     const gk = hg * hd;
+     const z: Out = .{ .role = .{ .buf = "L.z" }, .dt = .bf16, .stride = groups * ol };
+     const k = s.pieces();
++    const direct = s.directRecv();
+     if (k == 1) {
+         var g: i64 = 0;
+         while (g < groups) : (g += 1) {
+@@ -294,12 +295,21 @@ pub fn attention(s: *Seg, L: u32) !void {
+             zg.offset = g * ol * 2;
+             try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
+         }
++        if (direct) {
++            const gath = try s.recv("attn");
++            const self_off = @as(i64, e.o.rank) * n * D * 2;
++            const self_view = try e.view(gath.t.role, .bf16, &.{ n, D }, &.{ D, 1 }, self_off);
++            try s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, self_view);
++            try e.glue("exchange", &.{ self_view, gath });
++            s.sent_attn = true;
++            return;
++        }
+         return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
+     }
+     // TF_DSV41_PF_OVERLAP: wo_a / wo_b a row piece at a time (row-independent), each partial sent behind the next
+-    const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+-    const zall = try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol });
+     const gath = try s.recv("attn");
++    const part = if (direct) gath else try e.buf("L.part", .{}, .bf16, &.{ n, D });
++    const zall = try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol });
+     defer e.n = n;
+     var p: i64 = 0;
+     while (p < k) : (p += 1) {
+@@ -312,7 +322,8 @@ pub fn attention(s: *Seg, L: u32) !void {
+             zg.offset = g * ol * 2 + r[0] * groups * ol * 2;
+             try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r[0]) * gk * 2), gk, ol, zg);
+         }
+-        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try rowsOf(e, zall, .bf16, r[0], m, groups * ol), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r[0] * D * 2 });
++        const out_off = if (direct) (@as(i64, e.o.rank) * n + r[0]) * D * 2 else r[0] * D * 2;
++        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try rowsOf(e, zall, .bf16, r[0], m, groups * ol), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = out_off });
+         e.n = n;
+         try s.sendPiece(part, gath, r[0], m, p, k);
+     }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index aa890b2e..d8acb673 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -199,14 +199,19 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     }
+     // the shared expert per row piece (PF_OVERLAP); combine_add adds it when D % 4 == 0
+     const routed = try prepareRouted(e, y, w6, n, D, topk);
+-    const k: i64 = if (e.cfg.shared_experts > 0 and n == seg_rows and part.t.role == .buf and std.mem.eql(u8, part.t.role.buf, "L.moe16")) s.pieces() else 1;
++    const is_whole_moe16 = n == seg_rows and part.t.role == .buf and std.mem.eql(u8, part.t.role.buf, "L.moe16");
++    const k: i64 = if (e.cfg.shared_experts > 0 and is_whole_moe16) s.pieces() else 1;
++    const direct = is_whole_moe16 and s.directRecv();
+     if (k > 1) {
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+         const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+-        const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++        const w2 = try e.fmt("{s}.w2", .{sh});
++        const can_fuse = routed == null and !use_bf16_y and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2;
++        var sy_opt: ?Arg = null;
+         const gath = try s.recv("moe");
++        const dst_buf = if (direct) gath else part;
+         var p: i64 = 0;
+         while (p < k) : (p += 1) {
+             const r = pieceAt(n, k, p);
+@@ -216,32 +221,40 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             const gr = try rowsOf(e, g, .f32, r[0], m, I);
+             const ur = try rowsOf(e, u, .f32, r[0], m, I);
+             const ar = try rowsOf(e, act, .f32, r[0], m, I);
+-            const yr = try rowsOf(e, sy, .f32, r[0], m, D);
+             try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, xr, D, I, gr);
+             try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, xr, D, I, ur);
+             try e.glue("swiglu", &.{ gr, ur, ar, .{ .f = lim } });
+-            try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, ar, I, D, yr);
+-            if (routed) |rbuf| {
+-                try finishMoeOutput(e, try rowsOf(e, rbuf, .f32, r[0], m, D), y, w6, yr, try rowsOf(e, part, .bf16, r[0], m, D), m, D, topk);
++            const part_r = if (direct)
++                try e.view(gath.t.role, .bf16, &.{ m, D }, &.{ D, 1 }, (@as(i64, e.o.rank) * n + r[0]) * D * 2)
++            else
++                try rowsOf(e, part, .bf16, r[0], m, D);
++            const y_r = try rowsOf(e, y, y_dtype, r[0] * topk, m * topk, D);
++            const w6_r = try rowsOf(e, w6, .f32, r[0], m, topk);
++            if (can_fuse and m >= 128 and m <= 2048 and
++                try s.projCombine(w2, ar, I, D, y_r, w6_r, part_r, topk))
++            {
++                // 0175: restore 0170 fused shared-expert w2 FP8 GEMM + combine_add inside PF_OVERLAP pieces.
+             } else {
+-                try finishMoeOutput(
+-                    e,
+-                    null,
+-                    try rowsOf(e, y, y_dtype, r[0] * topk, m * topk, D),
+-                    try rowsOf(e, w6, .f32, r[0], m, topk),
+-                    yr,
+-                    try rowsOf(e, part, .bf16, r[0], m, D),
+-                    m,
+-                    D,
+-                    topk,
+-                );
++                if (sy_opt == null) sy_opt = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++                const yr = try rowsOf(e, sy_opt.?, .f32, r[0], m, D);
++                try s.proj(w2, .stored, ar, I, D, yr);
++                if (routed) |rbuf| {
++                    try finishMoeOutput(e, try rowsOf(e, rbuf, .f32, r[0], m, D), y, w6, yr, part_r, m, D, topk);
++                } else {
++                    try finishMoeOutput(e, null, y_r, w6_r, yr, part_r, m, D, topk);
++                }
+             }
+             e.n = n;
+-            try s.sendPiece(part, gath, r[0], m, p, k);
++            try s.sendPiece(dst_buf, gath, r[0], m, p, k);
+         }
+         s.sent_moe = true;
+         return;
+     }
++    const gath_k1: ?Arg = if (direct) try s.recv("moe") else null;
++    const out_k1 = if (gath_k1) |gath|
++        try e.view(gath.t.role, .bf16, &.{ n, D }, &.{ D, 1 }, @as(i64, e.o.rank) * n * D * 2)
++    else
++        part;
+     if (e.cfg.shared_experts > 0) {
+         const sh = try e.fmt("{s}.shared.0", .{pre});
+         const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+@@ -252,15 +265,19 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
+         const w2 = try e.fmt("{s}.w2", .{sh});
+         if (routed == null and !use_bf16_y and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2 and n >= 128 and n <= 2048 and
+-            try s.projCombine(w2, act, I, D, y, w6, part, topk))
++            try s.projCombine(w2, act, I, D, y, w6, out_k1, topk))
+         {
+-            // 0170: fused shared-expert w2 FP8 GEMM + routed FP32 combine_add -> part (BF16); L.sh.y eliminated.
++            // 0170: fused shared-expert w2 FP8 GEMM + routed FP32 combine_add -> out_k1 (BF16); L.sh.y eliminated.
+         } else {
+             const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
+             try s.proj(w2, .stored, act, I, D, sy);
+-            try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
++            try finishMoeOutput(e, routed, y, w6, sy, out_k1, n, D, topk);
+         }
+-    } else try e.glue("moe_sum", &.{ routed.?, part });
++    } else try e.glue("moe_sum", &.{ routed.?, out_k1 });
++    if (gath_k1) |gath| {
++        try e.glue("exchange", &.{ out_k1, gath });
++        s.sent_moe = true;
++    }
+ }
+ 
+ /// Pre-combine routed experts when shared experts are disabled or `D % 4 != 0`.
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index e4cd2fde..6063cb8f 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -148,21 +148,45 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         return k.embedSum(recv, W, n, D, try r.tensorAddr(c.args[0].arg.t));
+     }
+     if (std.mem.eql(u8, step, "exchange")) {
+-        // attention's bf16 partial gathered into the receive buffer, rank 0's first
++        // attention's / MoE's bf16 partial gathered into the receive buffer, rank 0's first
+         const send = c.args[0].arg.t;
+-        return f.comm.allGather(try r.tensorAddr(send), try r.tensorAddr(c.args[1].arg.t), numel(send), .bf16, s);
++        const dst = c.args[1].arg.t;
++        const send_addr = try r.tensorAddr(send);
++        const dst_addr = try r.tensorAddr(dst);
++        const count = numel(send);
++        if (W == 2 and @import("block_prefill.zig").pfOverlapDirect()) {
++            const me: usize = f.comm.rank();
++            const bytes = count * 2;
++            if (send_addr == dst_addr + me * bytes) {
++                const peer: usize = 1 - me;
++                return f.comm.exchange(send_addr, dst_addr + peer * bytes, count, .bf16, @intCast(peer), s);
++            }
++        }
++        return f.comm.allGather(send_addr, dst_addr, count, .bf16, s);
+     }
+     if (std.mem.eql(u8, step, "exchange_rows")) {
+-        // TF_DSV41_PF_OVERLAP: piece rows all-gathered into "L.xrows", copied into place: same bytes
++        // TF_DSV41_PF_OVERLAP: piece rows into `into` [world, n, D] at row offset r0.
+         const send = c.args[0].arg.t;
+         const into = c.args[1].arg.t;
+         const r0: usize = @intCast(c.args[2].arg.i);
+         const n: usize = @intCast(into.shape[1]);
+         const m = numel(send) / D;
+         if (r0 + m > n or c.args.len < 4) return error.BadGlue;
+-        const tmp = try r.tensorAddr(c.args[3].arg.t);
+-        try f.comm.allGather(try r.tensorAddr(send), tmp, m * D, .bf16, s);
++        const send_addr = try r.tensorAddr(send);
+         const base = try r.tensorAddr(into);
++        if (W == 2 and @import("block_prefill.zig").pfOverlapDirect()) {
++            const me: usize = f.comm.rank();
++            const peer: usize = 1 - me;
++            const peer_dst = base + ((peer * n + r0) * D) * 2;
++            const self_dst = base + ((me * n + r0) * D) * 2;
++            try f.comm.exchange(send_addr, peer_dst, m * D, .bf16, @intCast(peer), s);
++            if (self_dst != send_addr) {
++                try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(self_dst, send_addr, m * D * 2, s), "cuMemcpyDtoDAsync");
++            }
++            return;
++        }
++        const tmp = try r.tensorAddr(c.args[3].arg.t);
++        try f.comm.allGather(send_addr, tmp, m * D, .bf16, s);
+         for (0..W) |q| try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(base + ((q * n + r0) * D) * 2, tmp + q * m * D * 2, m * D * 2, s), "cuMemcpyDtoDAsync");
+         return;
+     }

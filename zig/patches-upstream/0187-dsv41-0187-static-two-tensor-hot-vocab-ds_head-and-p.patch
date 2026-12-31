@@ -1,0 +1,2187 @@
+From e33491425db5c7b806b3940d7c1fa6310a593ca9 Mon Sep 17 00:00:00 2001
+From: TensorFold Dev <dev@tensorfold.local>
+Date: Thu, 31 Dec 2026 07:25:15 +0200
+Subject: [PATCH 1/2] dsv41(0187): static two-tensor hot-vocab ds_head and
+ permuted FP8 markov_w2
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 169 +++++
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 608 ++++++++++++++++++
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefetch.zig  |   8 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  | 114 ++++
+ .../families/deepseek_v41/cuda_weights.zig    |   7 +
+ .../families/deepseek_v41/draft/dspark.zig    |  23 +
+ zig/src/families/deepseek_v41/draft/iface.zig |   6 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |   4 +
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 178 ++++-
+ zig/src/families/deepseek_v41/dspark_emit.zig |  29 +
+ zig/src/families/deepseek_v41/dspark_gpu.zig  |   4 +-
+ .../deepseek_v41/dspark_gpu_device.zig        |  15 +-
+ zig/src/families/deepseek_v41/dspark_rows.zig |  36 +-
+ .../families/deepseek_v41/dspark_slots.zig    |  67 +-
+ .../deepseek_v41/dspark_slots_device.zig      |  48 +-
+ .../families/deepseek_v41/gate_forward.zig    |   4 +-
+ .../deepseek_v41/kernels_glue_ops.zig         | 117 +++-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  12 +
+ .../deepseek_v41/sampling_kernels.zig         |  86 ++-
+ .../families/deepseek_v41/serve_engine.zig    |   1 +
+ 21 files changed, 1471 insertions(+), 67 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 4e8d35ef..9ea20aa6 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1427,4 +1427,173 @@ dsv41_engram_fuse_dec(uint16_t* __restrict__ X, long long x_stride,
+         }
+     }
+ }
++
++// 0187: Permuted rank-local FP8 E4M3+UE8M0 Markov W2 packer (permutes BF16 source rows BEFORE FP8 quantization).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_markov_pack_fp8_perm(const unsigned short* __restrict__ w2,
++                              const unsigned int* __restrict__ perm,
++                              int V, int vocab, int R_mk,
++                              unsigned char* __restrict__ out_q,
++                              unsigned char* __restrict__ out_s) {
++    const int n_kblk = R_mk >> 5;
++    const int n_vblk = (V + 31) >> 5;
++    const int blk = (blockIdx.x * 256 + threadIdx.x) >> 5;
++    const int lane = threadIdx.x & 31;
++    if (n_kblk <= 0 || blk >= n_vblk * n_kblk) return;
++
++    const int vblk = blk / n_kblk;
++    const int kblk = blk - vblk * n_kblk;
++    const int col0 = vblk * 32;
++    const int k = kblk * 32 + lane;
++
++    float amax = 0.0f;
++    for (int i = 0; i < 32; ++i) {
++        const int col = col0 + i;
++        if (col < V) {
++            const int cid = (int)perm[col];
++            if (cid >= 0 && cid < vocab) {
++                const float val = __uint_as_float((unsigned int)w2[(long long)cid * R_mk + k] << 16);
++                amax = fmaxf(amax, fabsf(val));
++            }
++        }
++    }
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
++
++    const unsigned int b = __float_as_uint(__fmul_rn(fmaxf(amax, 1e-4f), 1.0f / 448.0f));
++    const int exp_val = (int)((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0);
++    const unsigned int sc_bits = (unsigned int)(exp_val + 127) << 23;
++    const float inv = __uint_as_float((254u << 23) - sc_bits);
++    if (lane == 0) out_s[(long long)vblk * n_kblk + kblk] = (unsigned char)(sc_bits >> 23);
++
++    for (int i = 0; i < 32; ++i) {
++        const int col = col0 + i;
++        if (col < V) {
++            const int cid = (int)perm[col];
++            const float val = (cid >= 0 && cid < vocab)
++                ? __uint_as_float((unsigned int)w2[(long long)cid * R_mk + k] << 16)
++                : 0.0f;
++            const float qf = fminf(fmaxf(__fmul_rn(val, inv), -448.0f), 448.0f);
++            out_q[(long long)col * R_mk + k] = (unsigned char)__nv_cvt_float_to_fp8(qf, __NV_SATFINITE, __NV_E4M3);
++        }
++    }
++}
++
++// 0187: Two-tensor Hot-Vocab FP8 Markov scoring with dynamic device cold_on_dev and explicit V_stride != V_active.
++// Reads tight lg_hot[tail_n, V_hot] for col < V_hot and lg_cold[tail_n, V_cold] for col >= V_hot (when *cold_on_dev != 0).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_markov_scores_full_fp8_hv(const float* __restrict__ lg_hot,
++                                   const float* __restrict__ lg_cold,
++                                   int V_hot, int V_cold, int V_stride,
++                                   const int* __restrict__ cold_on_dev,
++                                   const unsigned int* __restrict__ perm,
++                                   int n_slots, int width, int logit_width, int step_i, int vocab,
++                                   const long long* __restrict__ row_ids,
++                                   const int* __restrict__ prev_toks,
++                                   const unsigned short* __restrict__ w1,
++                                   const unsigned char* __restrict__ w2_q,
++                                   const unsigned char* __restrict__ w2_s,
++                                   int R_mk, float alpha, float beta,
++                                   float* __restrict__ out_scores) {
++    const int V_active = (cold_on_dev != nullptr && *cold_on_dev != 0) ? V_stride : V_hot;
++    if (blockIdx.x * 8 >= V_active) return;
++
++    __shared__ float s_w1[4][256];
++    __shared__ int s_valid[4];
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int slots_use = n_slots < 4 ? n_slots : 4;
++
++    for (int s = 0; s < slots_use; ++s) {
++        const long long prev = (step_i == 0)
++            ? row_ids[(long long)s * width]
++            : (long long)prev_toks[(long long)s * width + (step_i - 1)];
++        const bool ok = (prev >= 0 && prev < (long long)vocab);
++        if (tid == 0) s_valid[s] = ok ? 1 : 0;
++        if (ok && R_mk <= 256) {
++            const unsigned short* w1row = w1 + prev * R_mk;
++            if (tid < R_mk) s_w1[s][tid] = __uint_as_float((unsigned int)w1row[tid] << 16);
++        }
++    }
++    __syncthreads();
++
++    const int col = blockIdx.x * 8 + warp;
++    if (col >= V_active) return;
++    const int cid = (int)perm[col];
++    const bool cid_ok = (cid >= 0 && cid < vocab);
++    const bool is_hot = (col < V_hot);
++
++    if (R_mk == 256 && cid_ok) {
++        const uint2 v2 = *reinterpret_cast<const uint2*>(w2_q + (long long)col * 256 + lane * 8);
++        const unsigned char sc_byte = w2_s[(long long)(col >> 5) * 8 + (lane >> 2)];
++        const float sc = sc_byte ? __uint_as_float((unsigned int)sc_byte << 23) : __uint_as_float(0x00400000u);
++        const unsigned short* p4 = reinterpret_cast<const unsigned short*>(&v2);
++        float w2r[8];
++#pragma unroll
++        for (int q = 0; q < 4; ++q) {
++            const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)p4[q], __NV_E4M3);
++            const float2 f2 = __half22float2(__half2(h2));
++            w2r[2 * q] = f2.x * sc;
++            w2r[2 * q + 1] = f2.y * sc;
++        }
++        const int br = lane * 8;
++        for (int s = 0; s < slots_use; ++s) {
++            const long long prow = (long long)s * logit_width + step_i;
++            const float base = is_hot
++                ? lg_hot[prow * V_hot + col]
++                : lg_cold[prow * V_cold + (col - V_hot)];
++            if (!s_valid[s]) {
++                if (lane == 0) out_scores[(long long)s * V_stride + col] = base;
++                continue;
++            }
++            float acc = 0.f;
++#pragma unroll
++            for (int q = 0; q < 8; ++q) acc += s_w1[s][br + q] * w2r[q];
++            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
++            if (lane == 0) {
++                out_scores[(long long)s * V_stride + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
++            }
++        }
++    } else {
++        for (int s = 0; s < slots_use; ++s) {
++            const long long prow = (long long)s * logit_width + step_i;
++            const float base = is_hot
++                ? lg_hot[prow * V_hot + col]
++                : lg_cold[prow * V_cold + (col - V_hot)];
++            if (lane == 0) out_scores[(long long)s * V_stride + col] = base;
++        }
++    }
++}
++
++// 0187: Stitch tight [rows, V_hot] + [rows, V_cold] -> [rows, V_hot + V_cold] (non-FULL/greedy/check path only).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_concat_hv(const float* __restrict__ lg_hot,
++                   const float* __restrict__ lg_cold,
++                   int rows, int V_hot, int V_cold,
++                   float* __restrict__ out_full) {
++    const int V = V_hot + V_cold;
++    const int r = blockIdx.y;
++    const int col = blockIdx.x * 256 + threadIdx.x;
++    if (r >= rows || col >= V) return;
++    out_full[(long long)r * V + col] = (col < V_hot)
++        ? lg_hot[(long long)r * V_hot + col]
++        : lg_cold[(long long)r * V_cold + (col - V_hot)];
++}
++
++// 0187: Remap packed candidate local IDs (id0 + col) -> perm[col] in place (non-FULL/greedy/check path only).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_cands_remap_perm(float* __restrict__ packed,
++                          int rows, int k, int id0, int V,
++                          const unsigned int* __restrict__ perm) {
++    const int idx = blockIdx.x * 256 + threadIdx.x;
++    if (idx >= rows * k) return;
++    const int r = idx / k;
++    const int j = idx - r * k;
++    float* slot = packed + (long long)r * 2 * k + k + j;
++    const int raw_id = __float_as_int(*slot);
++    if (raw_id >= id0 && raw_id < id0 + V) {
++        *slot = __int_as_float((int)perm[raw_id - id0]);
++    }
++}
+ }  // namespace dsv41_glue
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 23ebd9b0..411d5d9e 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -3997,3 +3997,611 @@ dsv41_ds_topk_merge(const unsigned long long* __restrict__ gathered, int W, int
+         }
+     }
+ }
++
++// =================================================================================================
++// 0187: Static Two-Tensor Hot-Vocab variants (_hv) with dynamic device cold_on_dev, explicit
++// V_stride != V_active, neutral inactive chunk output, and perm[col] -> global token ID before Gumbel.
++// =================================================================================================
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_gumbel_top2_chunk_hv(const float* __restrict__ scores, int V_stride, int V_hot, int chunk,
++                              const int* __restrict__ cold_on_dev,
++                              const unsigned int* __restrict__ perm,
++                              int width, int step_i,
++                              const long long* __restrict__ row_pos,
++                              const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
++                              dsv41_sampling_gpu::GumbelTop2* __restrict__ part) {
++    using namespace dsv41_sampling_gpu;
++    const int s = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int V_active = (cold_on_dev != nullptr && *cold_on_dev != 0) ? V_stride : V_hot;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(V_active, c0 + chunk);
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    if (c1 <= c0) {
++        if (tid == 0) {
++            GumbelTop2 out;
++            out.p[0].score = neg_inf; out.p[0].key = 0ull;
++            out.p[1].score = neg_inf; out.p[1].key = 0ull;
++            part[(long long)s * gridDim.x + blockIdx.x] = out;
++        }
++        return;
++    }
++
++    __shared__ double s_s0[8], s_s1[8];
++    __shared__ unsigned long long s_k0[8], s_k1[8];
++    __shared__ int s_h0[8], s_h1[8];
++
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const FullSlotParam pr = sparams[s];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const unsigned long long draw_pos = (unsigned long long)(row_pos[(long long)s * width + step_i] + 1LL);
++    const unsigned long long base = gb_key_base(pr.seed, draw_pos);
++    const float* row = scores + (long long)s * V_stride;
++
++    double b0_sc = neg_inf, b1_sc = neg_inf;
++    unsigned long long b0_k = 0ull, b1_k = 0ull;
++    bool b0_h = false, b1_h = false;
++
++    if (!pr.sampled) {
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const float vf = row[c];
++            const unsigned int id = perm[c];
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, (double)vf, gb_logit_key(vf, id), true);
++        }
++    } else if (chunk <= 8 * 256) {
++        const int nslots = (chunk + 255) / 256;
++        float vals[8];
++        unsigned int ids[8];
++        unsigned int mask = 0u;
++        int topA = -1;
++        double maxA = neg_inf;
++        for (int sl = 0; sl < nslots; ++sl) {
++            const int c = c0 + tid + sl * 256;
++            if (c < c1) {
++                const float vf = row[c];
++                vals[sl] = vf;
++                ids[sl] = perm[c];
++                mask |= (1u << sl);
++                const double x = (double)vf / tt;
++                if (topA < 0 || x > maxA) { maxA = x; topA = sl; }
++            }
++        }
++        if (topA >= 0) {
++            const float vf = vals[topA];
++            const unsigned int id = ids[topA];
++            const double sc = (double)vf / tt - log(-log(gb_uniform(base, (unsigned long long)id)));
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, gb_logit_key(vf, id), true);
++        }
++        double w0_sc = b0_sc, w1_sc = b1_sc;
++        unsigned long long w0_k = b0_k, w1_k = b1_k;
++        bool w0_h = b0_h, w1_h = b1_h;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, w0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, w0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, w1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, w1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w1_h, o) != 0);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o1_sc, o1_k, o1_h);
++        }
++        const bool has_thresh2 = w1_h;
++        const double thresh2 = w1_sc;
++        for (int sl = 0; sl < nslots; ++sl) {
++            if (!(mask & (1u << sl)) || sl == topA) continue;
++            const float vf = vals[sl];
++            const unsigned int id = ids[sl];
++            const double x = (double)vf / tt;
++            const double u = gb_uniform(base, (unsigned long long)id);
++            const bool have_b = has_thresh2 || b1_h;
++            const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2);
++            if (have_b && gb_beneath(bound2 - x, u, x, bound2)) continue;
++            const double sc = x - log(-log(u));
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, gb_logit_key(vf, id), true);
++        }
++    } else {
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const float vf = row[c];
++            const unsigned int id = perm[c];
++            const double x = (double)vf / tt;
++            const double u = gb_uniform(base, (unsigned long long)id);
++            if (b1_h && gb_beneath(b1_sc - x, u, x, b1_sc)) continue;
++            const double sc = x - log(-log(u));
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, gb_logit_key(vf, id), true);
++        }
++    }
++
++    for (int o = 16; o > 0; o >>= 1) {
++        const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, b0_sc, o);
++        const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, b0_k, o);
++        const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b0_h, o) != 0);
++        const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, b1_sc, o);
++        const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, b1_k, o);
++        const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b1_h, o) != 0);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o0_sc, o0_k, o0_h);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o1_sc, o1_k, o1_h);
++    }
++    if (lane == 0) {
++        s_s0[warp] = b0_sc; s_k0[warp] = b0_k; s_h0[warp] = b0_h ? 1 : 0;
++        s_s1[warp] = b1_sc; s_k1[warp] = b1_k; s_h1[warp] = b1_h ? 1 : 0;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        double r0_sc = (lane < 8) ? s_s0[lane] : neg_inf;
++        unsigned long long r0_k = (lane < 8) ? s_k0[lane] : 0ull;
++        bool r0_h = (lane < 8) ? (s_h0[lane] != 0) : false;
++        double r1_sc = (lane < 8) ? s_s1[lane] : neg_inf;
++        unsigned long long r1_k = (lane < 8) ? s_k1[lane] : 0ull;
++        bool r1_h = (lane < 8) ? (s_h1[lane] != 0) : false;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, r0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, r0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, r1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, r1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r1_h, o) != 0);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o1_sc, o1_k, o1_h);
++        }
++        if (lane == 0) {
++            GumbelTop2 out;
++            out.p[0].score = r0_h ? r0_sc : neg_inf; out.p[0].key = r0_h ? r0_k : 0ull;
++            out.p[1].score = r1_h ? r1_sc : neg_inf; out.p[1].key = r1_h ? r1_k : 0ull;
++            part[(long long)s * gridDim.x + blockIdx.x] = out;
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_nuc64_chunk_hv(const float* __restrict__ scores, int V_stride, int V_hot, int chunk,
++                        const int* __restrict__ cold_on_dev,
++                        const unsigned int* __restrict__ perm,
++                        int width, int step_i,
++                        const long long* __restrict__ row_pos,
++                        const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
++                        dsv41_sampling_gpu::DsNucRecord* __restrict__ part) {
++    using namespace dsv41_sampling_gpu;
++    const int s = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int V_active = (cold_on_dev != nullptr && *cold_on_dev != 0) ? V_stride : V_hot;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(V_active, c0 + chunk);
++    const int n_part = c1 > c0 ? (c1 - c0) : 0;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    DsNucRecord* dst = part + (long long)s * gridDim.x + blockIdx.x;
++
++    if (n_part <= 0) {
++        if (tid < DS_NUC_K) dst->keys[tid] = 0ull;
++        if (tid == 0) {
++            dst->max_m = neg_inf;
++            dst->sum_exp = 0.0;
++            dst->top2.p[0].score = neg_inf; dst->top2.p[0].key = 0ull;
++            dst->top2.p[1].score = neg_inf; dst->top2.p[1].key = 0ull;
++        }
++        return;
++    }
++
++    __shared__ double s_s0[8], s_s1[8];
++    __shared__ unsigned long long s_k0[8], s_k1[8];
++    __shared__ int s_h0[8], s_h1[8];
++    __shared__ double s_wmax[8], s_wsum[8];
++    __shared__ double s_cmax, s_csum;
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ int s_need, s_done, s_n;
++
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const FullSlotParam pr = sparams[s];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const unsigned long long draw_pos = (unsigned long long)(row_pos[(long long)s * width + step_i] + 1LL);
++    const unsigned long long base = gb_key_base(pr.seed, draw_pos);
++    const float* row = scores + (long long)s * V_stride;
++
++    float vals[8];
++    unsigned int ids[8];
++    unsigned int mask = 0u;
++    int topA = -1;
++    float topA_val = 0.f;
++    double maxA = neg_inf;
++    double t_max_v = neg_inf;
++    const int nslots = (chunk <= 8 * 256) ? ((chunk + 255) / 256) : 8;
++#pragma unroll
++    for (int sl = 0; sl < 8; ++sl) {
++        vals[sl] = 0.f;
++        ids[sl] = 0u;
++        if (sl < nslots) {
++            const int c = c0 + tid + sl * 256;
++            if (c < c1) {
++                const float vf = row[c];
++                vals[sl] = vf;
++                ids[sl] = perm[c];
++                mask |= (1u << sl);
++                const double dv = (double)vf;
++                if (dv > t_max_v) t_max_v = dv;
++                const double x = dv / tt;
++                if (topA < 0 || x > maxA) { maxA = x; topA = sl; topA_val = vf; }
++            }
++        }
++    }
++
++    double wm = t_max_v;
++    for (int o = 16; o > 0; o >>= 1) {
++        const double om = __shfl_xor_sync(0xFFFFFFFFu, wm, o);
++        if (om > wm) wm = om;
++    }
++    if (lane == 0) s_wmax[warp] = wm;
++    __syncthreads();
++    if (tid == 0) {
++        double cm = neg_inf;
++        for (int w = 0; w < 8; ++w) if (s_wmax[w] > cm) cm = s_wmax[w];
++        s_cmax = cm;
++    }
++    __syncthreads();
++    const double cmax = s_cmax;
++
++    double t_sum = 0.0;
++    if (isfinite(cmax)) {
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if (mask & (1u << sl)) t_sum += exp(((double)vals[sl] - cmax) / tt);
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) t_sum += __shfl_xor_sync(0xFFFFFFFFu, t_sum, o);
++    if (lane == 0) s_wsum[warp] = t_sum;
++    __syncthreads();
++    if (tid == 0) {
++        double cs = 0.0;
++        for (int w = 0; w < 8; ++w) cs += s_wsum[w];
++        s_csum = cs;
++    }
++
++    double b0_sc = neg_inf, b1_sc = neg_inf;
++    unsigned long long b0_k = 0ull, b1_k = 0ull;
++    bool b0_h = false, b1_h = false;
++
++    if (!pr.sampled) {
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if (mask & (1u << sl)) {
++                const float vf = vals[sl];
++                gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, (double)vf, gb_logit_key(vf, ids[sl]), true);
++            }
++        }
++    } else {
++        if (topA >= 0) {
++            const unsigned int id = ids[topA];
++            const double sc = (double)topA_val / tt - log(-log(gb_uniform(base, (unsigned long long)id)));
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, gb_logit_key(topA_val, id), true);
++        }
++        double w0_sc = b0_sc, w1_sc = b1_sc;
++        unsigned long long w0_k = b0_k, w1_k = b1_k;
++        bool w0_h = b0_h, w1_h = b1_h;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, w0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, w0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, w1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, w1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w1_h, o) != 0);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o1_sc, o1_k, o1_h);
++        }
++        const bool has_thresh2 = w1_h;
++        const double thresh2 = w1_sc;
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if (!(mask & (1u << sl)) || sl == topA) continue;
++            const float vf = vals[sl];
++            const unsigned int id = ids[sl];
++            const double x = (double)vf / tt;
++            const double u = gb_uniform(base, (unsigned long long)id);
++            const bool have_b = has_thresh2 || b1_h;
++            const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2);
++            if (have_b && gb_beneath(bound2 - x, u, x, bound2)) continue;
++            const double sc = x - log(-log(u));
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, gb_logit_key(vf, id), true);
++        }
++    }
++
++    for (int o = 16; o > 0; o >>= 1) {
++        const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, b0_sc, o);
++        const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, b0_k, o);
++        const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b0_h, o) != 0);
++        const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, b1_sc, o);
++        const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, b1_k, o);
++        const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b1_h, o) != 0);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o0_sc, o0_k, o0_h);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o1_sc, o1_k, o1_h);
++    }
++    if (lane == 0) {
++        s_s0[warp] = b0_sc; s_k0[warp] = b0_k; s_h0[warp] = b0_h ? 1 : 0;
++        s_s1[warp] = b1_sc; s_k1[warp] = b1_k; s_h1[warp] = b1_h ? 1 : 0;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        double r0_sc = (lane < 8) ? s_s0[lane] : neg_inf;
++        unsigned long long r0_k = (lane < 8) ? s_k0[lane] : 0ull;
++        bool r0_h = (lane < 8) ? (s_h0[lane] != 0) : false;
++        double r1_sc = (lane < 8) ? s_s1[lane] : neg_inf;
++        unsigned long long r1_k = (lane < 8) ? s_k1[lane] : 0ull;
++        bool r1_h = (lane < 8) ? (s_h1[lane] != 0) : false;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, r0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, r0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, r1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, r1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r1_h, o) != 0);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o1_sc, o1_k, o1_h);
++        }
++        if (lane == 0) {
++            dst->max_m = cmax;
++            dst->sum_exp = s_csum;
++            dst->top2.p[0].score = r0_h ? r0_sc : neg_inf; dst->top2.p[0].key = r0_h ? r0_k : 0ull;
++            dst->top2.p[1].score = r1_h ? r1_sc : neg_inf; dst->top2.p[1].key = r1_h ? r1_k : 0ull;
++        }
++    }
++
++    const int c_need = n_part < DS_NUC_K ? n_part : DS_NUC_K;
++    if (n_part <= DS_NUC_K) {
++        if (tid == 0) s_n = 0;
++        __syncthreads();
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if (mask & (1u << sl)) {
++                const unsigned long long u = gb_logit_key(vals[sl], ids[sl]);
++                const int at = atomicAdd(&s_n, 1);
++                if (at < DS_NUC_K) dst->keys[at] = u;
++            }
++        }
++        if (tid >= c_need && tid < DS_NUC_K) dst->keys[tid] = 0ull;
++        return;
++    }
++
++    if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = c_need; s_done = 0; }
++    __syncthreads();
++    for (int shift = 56; shift >= 0; shift -= 8) {
++        hist[tid] = 0;
++        __syncthreads();
++        const unsigned long long rprefix = s_prefix, rmask = s_mask;
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if (mask & (1u << sl)) {
++                const unsigned long long u = gb_logit_key(vals[sl], ids[sl]);
++                if ((u & rmask) == rprefix) atomicAdd(&hist[(u >> shift) & 255], 1);
++            }
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int need = s_need, d = 255;
++            for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++            s_need = need;
++            s_prefix = rprefix | ((unsigned long long)d << shift);
++            s_mask = rmask | (255ull << shift);
++            s_done = (hist[d] == need);
++        }
++        __syncthreads();
++        if (s_done) break;
++    }
++    const unsigned long long rprefix = s_prefix, rmask = s_mask;
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++#pragma unroll
++    for (int sl = 0; sl < 8; ++sl) {
++        if (mask & (1u << sl)) {
++            const unsigned long long u = gb_logit_key(vals[sl], ids[sl]);
++            if ((u & rmask) >= rprefix) {
++                const int at = atomicAdd(&s_n, 1);
++                if (at < DS_NUC_K) dst->keys[at] = u;
++            }
++        }
++    }
++    if (tid >= c_need && tid < DS_NUC_K) dst->keys[tid] = 0ull;
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_topk_local_hv(const float* __restrict__ scores, int V_stride, int V_hot, int chunk,
++                       const int* __restrict__ cold_on_dev,
++                       const unsigned int* __restrict__ perm,
++                       int k_out,
++                       unsigned long long* __restrict__ part,
++                       int* __restrict__ cnt,
++                       unsigned long long* __restrict__ out) {
++    using namespace dsv41_sampling_gpu;
++    const int V_active = (cold_on_dev != nullptr && *cold_on_dev != 0) ? V_stride : V_hot;
++    const int active_chunks = (V_active + chunk - 1) / chunk;
++    const int ch = blockIdx.x;
++    if (ch >= active_chunks) return;
++
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ unsigned long long s_top[64];
++    __shared__ int s_need, s_done, s_n, s_last;
++
++    const int s = blockIdx.y;
++    const int chunks = gridDim.x;
++    const int tid = threadIdx.x;
++    const float* row = scores + (long long)s * V_stride;
++    const int c0 = ch * chunk;
++    const int c1 = min(V_active, c0 + chunk);
++    const int n_part = c1 > c0 ? (c1 - c0) : 0;
++
++    unsigned long long* dst = part + ((long long)s * chunks + ch) * k_out;
++
++    if (n_part <= 0) {
++        if (tid < k_out) dst[tid] = 0ull;
++    } else if (n_part <= k_out) {
++        if (tid == 0) s_n = 0;
++        __syncthreads();
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const unsigned long long u = gb_logit_key(row[c], perm[c]);
++            const int at = atomicAdd(&s_n, 1);
++            if (at < k_out) dst[at] = u;
++        }
++        __syncthreads();
++        if (tid >= n_part && tid < k_out) dst[tid] = 0ull;
++    } else {
++        unsigned long long rkeys[8];
++        unsigned int mask = 0u;
++        const int nslots = (chunk <= 8 * 256) ? ((chunk + 255) / 256) : 8;
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            rkeys[sl] = 0ull;
++            if (sl < nslots) {
++                const int c = c0 + tid + sl * 256;
++                if (c < c1) {
++                    rkeys[sl] = gb_logit_key(row[c], perm[c]);
++                    mask |= (1u << sl);
++                }
++            }
++        }
++        if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = k_out; s_done = 0; }
++        __syncthreads();
++        for (int shift = 56; shift >= 0; shift -= 8) {
++            hist[tid] = 0;
++            __syncthreads();
++            const unsigned long long rp = s_prefix, rm = s_mask;
++#pragma unroll
++            for (int sl = 0; sl < 8; ++sl) {
++                if ((mask & (1u << sl)) && ((rkeys[sl] & rm) == rp)) {
++                    atomicAdd(&hist[(rkeys[sl] >> shift) & 255], 1);
++                }
++            }
++            __syncthreads();
++            if (tid == 0) {
++                int need = s_need, d = 255;
++                for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++                s_need = need;
++                s_prefix = rp | ((unsigned long long)d << shift);
++                s_mask = rm | (255ull << shift);
++                s_done = (hist[d] == need);
++            }
++            __syncthreads();
++            if (s_done) break;
++        }
++        const unsigned long long rp = s_prefix, rm = s_mask;
++        if (tid == 0) s_n = 0;
++        __syncthreads();
++#pragma unroll
++        for (int sl = 0; sl < 8; ++sl) {
++            if ((mask & (1u << sl)) && ((rkeys[sl] & rm) >= rp)) {
++                const int at = atomicAdd(&s_n, 1);
++                if (at < k_out) dst[at] = rkeys[sl];
++            }
++        }
++        __syncthreads();
++    }
++
++    ds_topk_fence_acq_rel_gpu();
++    __syncthreads();
++    if (tid == 0) {
++        s_last = (ds_topk_atomic_add_acq_rel_gpu(&cnt[s], 1) == active_chunks - 1) ? 1 : 0;
++    }
++    __syncthreads();
++    if (!s_last) return;
++
++    ds_topk_fence_acq_rel_gpu();
++    if (tid == 0) cnt[s] = 0;
++
++    const unsigned long long* base_part = part + (long long)s * chunks * k_out;
++    const int total = active_chunks * k_out;
++    unsigned long long mkeys[8];
++    unsigned int mmask = 0u;
++    int local_valid = 0;
++#pragma unroll
++    for (int sl = 0; sl < 8; ++sl) {
++        mkeys[sl] = 0ull;
++        const int idx = tid + sl * 256;
++        if (idx < total) {
++            const unsigned long long u = base_part[idx];
++            if (u != 0ull) {
++                mkeys[sl] = u;
++                mmask |= (1u << sl);
++                local_valid++;
++            }
++        }
++    }
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++    if (local_valid > 0) atomicAdd(&s_n, local_valid);
++    __syncthreads();
++    const int total_valid = s_n;
++    const int want = total_valid < k_out ? total_valid : k_out;
++
++    if (tid < 64) s_top[tid] = 0ull;
++    __syncthreads();
++
++    if (want > 0) {
++        if (total_valid <= k_out) {
++            if (tid == 0) s_n = 0;
++            __syncthreads();
++#pragma unroll
++            for (int sl = 0; sl < 8; ++sl) {
++                if (mmask & (1u << sl)) {
++                    const int at = atomicAdd(&s_n, 1);
++                    if (at < 64) s_top[at] = mkeys[sl];
++                }
++            }
++            __syncthreads();
++        } else {
++            if (tid == 0) { s_prefix = 0ull; s_mask = 0ull; s_need = want; s_done = 0; }
++            __syncthreads();
++            for (int shift = 56; shift >= 0; shift -= 8) {
++                hist[tid] = 0;
++                __syncthreads();
++                const unsigned long long rp = s_prefix, rm = s_mask;
++#pragma unroll
++                for (int sl = 0; sl < 8; ++sl) {
++                    if ((mmask & (1u << sl)) && ((mkeys[sl] & rm) == rp)) {
++                        atomicAdd(&hist[(mkeys[sl] >> shift) & 255], 1);
++                    }
++                }
++                __syncthreads();
++                if (tid == 0) {
++                    int need = s_need, d = 255;
++                    for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++                    s_need = need;
++                    s_prefix = rp | ((unsigned long long)d << shift);
++                    s_mask = rm | (255ull << shift);
++                    s_done = (hist[d] == need);
++                }
++                __syncthreads();
++                if (s_done) break;
++            }
++            const unsigned long long rp = s_prefix, rm = s_mask;
++            if (tid == 0) s_n = 0;
++            __syncthreads();
++#pragma unroll
++            for (int sl = 0; sl < 8; ++sl) {
++                if ((mmask & (1u << sl)) && ((mkeys[sl] & rm) >= rp)) {
++                    const int at = atomicAdd(&s_n, 1);
++                    if (at < 64) s_top[at] = mkeys[sl];
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int m_sort = (k_out <= 32) ? 32 : 64;
++    for (int size = 2; size <= m_sort; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            if (tid < m_sort) {
++                const int j = tid ^ stride;
++                if (j > tid) {
++                    const bool desc = (tid & size) == 0;
++                    const unsigned long long a = s_top[tid], b = s_top[j];
++                    if (desc ? a < b : a > b) { s_top[tid] = b; s_top[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if (tid < k_out) {
++        out[(long long)s * k_out + tid] = s_top[tid];
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 46dc9330..9801feb3 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -25,6 +25,8 @@ pub const Widths = struct {
+     gm: std.AutoHashMapUnmanaged(u32, [2]u32) = .empty,
+     /// a release checkpoint's dense projections by weight prefix: FP8 blocks or BF16 (release_dense.zig)
+     release: std.StringHashMapUnmanaged(@import("release_dense.zig").Form) = .empty,
++    /// 0187: rank-local hot vocabulary column count when two-tensor Hot-Vocab `ds_head_hot`/`ds_head_cold` is loaded (0 = off).
++    ds_head_v_hot: u32 = 0,
+ 
+     pub fn k2(w: *const Widths, name: []const u8) !u32 {
+         return w.dense.get(name) orelse error.NoWidth;
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index e74820fc..7f08c1ce 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -155,11 +155,15 @@ pub fn headSources(e: *Emitter) ![]const L2Src {
+     return out.items;
+ }
+ 
+-/// 0180: DSpark draft head L2PF sources (`ds_head` sidecar if loaded, else target `head`).
++/// 0180/0187: DSpark draft head L2PF sources (`ds_head_hot` hot-vocab only if loaded, else `ds_head`, else target `head`).
+ pub fn dsHeadSources(e: *Emitter) ![]const L2Src {
+     var out: std.ArrayList(L2Src) = .empty;
+     const D: i64 = e.cfg.hidden;
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
++    if (e.w.dense.contains("ds_head_hot") and e.w.ds_head_v_hot > 0 and e.w.ds_head_v_hot < V) {
++        try e.linSrcs(&out, &.{"ds_head_hot"}, &.{D}, &.{@as(i64, e.w.ds_head_v_hot)});
++        return out.items;
++    }
+     const w: []const u8 = if (e.w.dense.contains("ds_head")) "ds_head" else "head";
+     try e.linSrcs(&out, &.{w}, &.{D}, &.{V});
+     return out.items;
+@@ -268,7 +272,7 @@ pub fn dsPrefetchX(e: *Emitter, nxt: u32) !void {
+ 
+ pub fn dsPrefetchHead(e: *Emitter) !void {
+     if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 8) == 0) return;
+-    if (e.w.dense.contains("ds_head")) {
++    if (e.w.dense.contains("ds_head_hot") or e.w.dense.contains("ds_head")) {
+         if (e.o.l2pf_budget_head < 16) return;
+         try e.paced("s.ds_head.pf", e.takeBudget(try e.srcSizes(try e.dsHeadSources()), e.o.l2pf_budget_head));
+         return;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 8386ecaf..b1ab0e38 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -630,6 +630,120 @@ fn loadDsHeadSidecar(
+     const data_base: u64 = 8 + @as(u64, hdr_len);
+     const hdr = try st.parseHeader(a, hdr_json, @intCast(file_size - data_base));
+ 
++    // 0187: Two-tensor Hot-Vocab sidecar (ds_head_hot + ds_head_cold + ds_head_perm + ds_head_hot_mask).
++    if (hdr.get("ds_head_hot.trellis")) |hot_tr| {
++        if (world != 2) return error.BadDsHead;
++        const hot_suh = hdr.get("ds_head_hot.suh") orelse return error.MissingDsHead;
++        const hot_svh = hdr.get("ds_head_hot.svh") orelse return error.MissingDsHead;
++        const hot_m1 = hdr.get("ds_head_hot.mul1") orelse return error.MissingDsHead;
++        const cold_tr = hdr.get("ds_head_cold.trellis") orelse return error.MissingDsHead;
++        const cold_svh = hdr.get("ds_head_cold.svh") orelse return error.MissingDsHead;
++        const cold_m1 = hdr.get("ds_head_cold.mul1") orelse return error.MissingDsHead;
++        const perm_e = hdr.get("ds_head_perm") orelse return error.MissingDsHead;
++        const mask_e = hdr.get("ds_head_hot_mask") orelse return error.MissingDsHead;
++
++        if (hot_tr.dtype != .i16 or hot_tr.rank != 3 or hot_suh.dtype != .f16 or hot_suh.rank != 1 or hot_svh.dtype != .f16 or hot_svh.rank != 1)
++            return error.BadDsHead;
++        if (cold_tr.dtype != .i16 or cold_tr.rank != 3 or cold_svh.dtype != .f16 or cold_svh.rank != 1)
++            return error.BadDsHead;
++        if (perm_e.dtype != .u32 or perm_e.rank != 2 or mask_e.dtype != .u8 or mask_e.rank != 1)
++            return error.BadDsHead;
++        if (hot_m1.end - hot_m1.begin != 4 or cold_m1.end - cold_m1.begin != 4) return error.BadDsHead;
++        var m1_h: [4]u8 = undefined;
++        var m1_c: [4]u8 = undefined;
++        if (try file.readPositionalAll(io, &m1_h, data_base + hot_m1.begin) != 4) return error.BadDsHead;
++        if (try file.readPositionalAll(io, &m1_c, data_base + cold_m1.begin) != 4) return error.BadDsHead;
++        if (try exl3.fromMarker(std.mem.readInt(u32, &m1_h, .little)) != .mul1) return error.BadDsHead;
++        if (try exl3.fromMarker(std.mem.readInt(u32, &m1_c, .little)) != .mul1) return error.BadDsHead;
++
++        const g_hot = try exl3.Group.fromShape(hot_tr.shape[0..3]);
++        const g_cold = try exl3.Group.fromShape(cold_tr.shape[0..3]);
++        if (g_hot.k() != cfg.hidden or g_cold.k() != cfg.hidden) return error.BadDsHead;
++        if (g_hot.n() + g_cold.n() != cfg.vocab) return error.BadDsHead;
++        if (g_hot.k2() < 4 or g_hot.k2() > 16 or g_cold.k2() < 4 or g_cold.k2() > 16) return error.BadDsHead;
++        if (hot_suh.shape[0] != g_hot.k() or hot_svh.shape[0] != g_hot.n() or cold_svh.shape[0] != g_cold.n()) return error.BadDsHead;
++        const p_hot = try g_hot.part(.col, rank, world);
++        const p_cold = try g_cold.part(.col, rank, world);
++        const v_rank: usize = @intCast(p_hot.group.n() + p_cold.group.n());
++        if (perm_e.shape[0] != world or perm_e.shape[1] != v_rank or mask_e.shape[0] != cfg.vocab) return error.BadDsHead;
++
++        // Read full perm table to verify TP=2 bijection and compute symmetric digest across ranks.
++        const perm_all_bytes = try a.alloc(u8, @intCast(perm_e.end - perm_e.begin));
++        if (try file.readPositionalAll(io, perm_all_bytes, data_base + perm_e.begin) != perm_all_bytes.len) return error.ShortRead;
++        var fnv: u64 = 14695981039346656037;
++        for (perm_all_bytes) |by| fnv = (fnv ^ by) *% 1099511628211;
++        // Validate every token ID in [0, vocab) appears exactly once across ranks.
++        const seen = try a.alloc(u8, cfg.vocab);
++        @memset(seen, 0);
++        for (0..world * v_rank) |idx| {
++            const tid = std.mem.readInt(u32, perm_all_bytes[4 * idx ..][0..4], .little);
++            if (tid >= cfg.vocab or seen[tid] != 0) return error.BadDsHead;
++            seen[tid] = 1;
++        }
++
++        const rank_perm_off: usize = @as(usize, rank) * v_rank * 4;
++        const perm_gpu_bytes = try gpa.alignedAlloc(u8, .@"16", v_rank * 4);
++        @memcpy(perm_gpu_bytes, perm_all_bytes[rank_perm_off..][0 .. v_rank * 4]);
++        const perm_host = try gpa.alloc(u32, v_rank);
++        errdefer gpa.free(perm_host);
++        for (perm_host, 0..) |*dst, idx| {
++            dst.* = std.mem.readInt(u32, perm_gpu_bytes[4 * idx ..][0..4], .little);
++        }
++        const hot_mask = try gpa.alloc(u8, cfg.vocab);
++        errdefer gpa.free(hot_mask);
++        if (try file.readPositionalAll(io, hot_mask, data_base + mask_e.begin) != hot_mask.len) return error.ShortRead;
++
++        var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = pack };
++        defer b.deinit();
++
++        const readTrellis = struct {
++            fn go(alloc: std.mem.Allocator, io_: std.Io, f_: std.Io.File, base: u64, pt: @TypeOf(p_hot)) ![]align(16) u8 {
++                const buf = try alloc.alignedAlloc(u8, .@"16", @intCast(pt.trellis.bytes()));
++                errdefer alloc.free(buf);
++                var i: u64 = 0;
++                while (i < pt.trellis.count) : (i += 1) {
++                    const dst = buf[@intCast(i * pt.trellis.len) ..][0..@intCast(pt.trellis.len)];
++                    if (try f_.readPositionalAll(io_, dst, base + pt.trellis.at(i)) != dst.len) return error.ShortRead;
++                }
++                return buf;
++            }
++        }.go;
++
++        try b.addRaw("ds_head_hot.trellis", .i16, &.{ p_hot.group.k_tiles, p_hot.group.n_tiles, p_hot.group.words }, try readTrellis(gpa, io, file, data_base + hot_tr.begin, p_hot));
++        const suh_bytes = try gpa.alignedAlloc(u8, .@"16", @intCast(p_hot.suh.bytes()));
++        if (try file.readPositionalAll(io, suh_bytes, data_base + hot_suh.begin + p_hot.suh.offset) != suh_bytes.len) {
++            gpa.free(suh_bytes);
++            return error.ShortRead;
++        }
++        try b.addRaw("ds_head_hot.suh", .f16, &.{p_hot.group.k()}, suh_bytes);
++        const svh_hot_bytes = try gpa.alignedAlloc(u8, .@"16", @intCast(p_hot.svh.bytes()));
++        if (try file.readPositionalAll(io, svh_hot_bytes, data_base + hot_svh.begin + p_hot.svh.offset) != svh_hot_bytes.len) {
++            gpa.free(svh_hot_bytes);
++            return error.ShortRead;
++        }
++        try b.addRaw("ds_head_hot.svh", .f16, &.{p_hot.group.n()}, svh_hot_bytes);
++
++        try b.addRaw("ds_head_cold.trellis", .i16, &.{ p_cold.group.k_tiles, p_cold.group.n_tiles, p_cold.group.words }, try readTrellis(gpa, io, file, data_base + cold_tr.begin, p_cold));
++        const svh_cold_bytes = try gpa.alignedAlloc(u8, .@"16", @intCast(p_cold.svh.bytes()));
++        if (try file.readPositionalAll(io, svh_cold_bytes, data_base + cold_svh.begin + p_cold.svh.offset) != svh_cold_bytes.len) {
++            gpa.free(svh_cold_bytes);
++            return error.ShortRead;
++        }
++        try b.addRaw("ds_head_cold.svh", .f16, &.{p_cold.group.n()}, svh_cold_bytes);
++        try b.addRaw("ds_head_perm", .u8, &.{v_rank * 4}, perm_gpu_bytes);
++
++        try weights.upload(driver, &b);
++        weights.ds_head_perm_host = perm_host;
++        weights.ds_head_hot_mask = hot_mask;
++        weights.ds_head_v_hot_rank = @intCast(p_hot.group.n());
++        weights.ds_head_perm_digest = fnv;
++        std.log.info("dspark hot-vocab draft head sidecar (rank {d}): {s} (hot={d} @ {d:.1}bpw K2={d} {d:.1} MiB, cold={d} @ {d:.1}bpw K2={d} {d:.1} MiB, perm_digest=0x{x:0>16}; strictly unbiased proposal-only)", .{
++            rank, path, p_hot.group.n(), g_hot.bits(), g_hot.k2(), @as(f64, @floatFromInt(p_hot.bytes())) / (1 << 20),
++            p_cold.group.n(), g_cold.bits(), g_cold.k2(), @as(f64, @floatFromInt(p_cold.bytes())) / (1 << 20), fnv,
++        });
++        return;
++    }
++
+     const tr_e = hdr.get("ds_head.trellis") orelse return error.MissingDsHead;
+     const suh_e = hdr.get("ds_head.suh") orelse return error.MissingDsHead;
+     const svh_e = hdr.get("ds_head.svh") orelse return error.MissingDsHead;
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index d0199cf1..0e38a2bc 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -30,6 +30,11 @@ pub const Weights = struct {
+     engram_shard_world: u32 = 1,
+     engram_wkv_fp8: bool = false,
+     engram_quant_fn: ?cuda.Function = null,
++    /// 0187: Host-side metadata for two-tensor Hot-Vocab DSpark draft head sidecar (null when off).
++    ds_head_perm_host: ?[]u32 = null,
++    ds_head_hot_mask: ?[]u8 = null,
++    ds_head_v_hot_rank: u32 = 0,
++    ds_head_perm_digest: u64 = 0,
+     fn finish(w: *Weights) !void {
+         if (w.dirty) try w.driver.?.synchronize();
+         w.dirty = false;
+@@ -43,6 +48,8 @@ pub const Weights = struct {
+         var keys = w.map.keyIterator();
+         while (keys.next()) |key| w.gpa.free(key.*);
+         w.map.deinit(w.gpa);
++        if (w.ds_head_perm_host) |p| w.gpa.free(p);
++        if (w.ds_head_hot_mask) |m| w.gpa.free(m);
+         w.* = undefined;
+     }
+     /// A failure closes admission. Host copy sources and device buffers remain owned until a successful drain.
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index a7045bac..16e50fa4 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -289,6 +289,17 @@ pub fn candidates(scratch: Allocator, logits: []const f32, id0: u32, ids: []i32,
+     candidatesWith(best, logits, id0, ids, vals);
+ }
+ 
++/// 0187: Like `candidates`, mapping local column indices through `perm` (matches dsCandidatesFast + dsCandsRemapPerm bit-for-bit).
++pub fn candidatesPerm(scratch: Allocator, logits: []const f32, perm: []const u32, ids: []i32, vals: []f32) !void {
++    try candidates(scratch, logits, 0, ids, vals);
++    for (ids) |*id| {
++        if (id.* >= 0) {
++            const col: usize = @intCast(id.*);
++            if (col < perm.len) id.* = @intCast(perm[col]);
++        }
++    }
++}
++
+ /// The most candidates a row keeps on `candidateRows`' threads (their lists live on the stack).
+ pub const max_candidates = 256;
+ 
+@@ -544,3 +555,15 @@ test "confidence EMA initializes, preserves empty input and follows the exact re
+     // Binary64 products 0.5 * 0.70 and 0.75 * 0.30, then their binary64 sum.
+     try std.testing.expectEqual(@as(u64, 0x3fe2666666666666), @as(u64, @bitCast(next)));
+ }
++
++test "candidatesPerm selects top-k in permuted order and remaps ids through perm" {
++    const a = std.testing.allocator;
++    const logits = [_]f32{ 1.0, 5.0, 5.0, 2.0, 9.0, 0.5 };
++    const perm = [_]u32{ 100, 200, 50, 300, 7, 400 };
++    var ids: [4]i32 = undefined;
++    var vals: [4]f32 = undefined;
++    try candidatesPerm(a, &logits, &perm, &ids, &vals);
++    // Top values: idx 4 (9.0 -> 7), idx 1 (5.0 -> 200), idx 2 (5.0 -> 50, tie broken by column idx 1 < 2), idx 3 (2.0 -> 300).
++    try std.testing.expectEqualSlices(i32, &.{ 7, 200, 50, 300 }, &ids);
++    try std.testing.expectEqualSlices(f32, &.{ 9.0, 5.0, 5.0, 2.0 }, &vals);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 0f7da87d..1e936ec6 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -244,12 +244,18 @@ pub const Pass = struct {
+         arm: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32, sampled: bool) void = null,
+         /// Optional common draft width hint set by rank 0 before arming or proposing a multi-slot round.
+         set_width: ?*const fn (ptr: *anyopaque, width: u32) void = null,
++        /// 0187: Optional prompt/committed token hook for deterministic rank-0 hot/cold vocab trigger.
++        note_tokens: ?*const fn (ptr: *anyopaque, slot: u32, tokens: []const u32, is_prompt: bool) void = null,
+     };
+ 
+     pub fn setWidth(p: Pass, width: u32) void {
+         if (p.vtable.set_width) |f| f(p.ptr, width);
+     }
+ 
++    pub fn noteTokens(p: Pass, slot: u32, tokens: []const u32, is_prompt: bool) void {
++        if (p.vtable.note_tokens) |f| f(p.ptr, slot, tokens, is_prompt);
++    }
++
+     pub fn ingest(p: Pass, slot: u32, start: u64, taps: Taps, rows: []const u32) !void {
+         return p.vtable.ingest(p.ptr, slot, start, taps, rows);
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index a0e274ec..a1dfdaff 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -199,6 +199,7 @@ pub const Lanes = struct {
+         x.pass.reset(slot);
+         x.policy.depth.reset(slot);
+         const ids = s.prompt();
++        x.pass.noteTokens(slot, ids, true);
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
+@@ -308,6 +309,8 @@ pub const Lanes = struct {
+     pub fn finished(x: *Lanes, st: *St, ids: []const u32, first_: u32) !void {
+         st.first = first_;
+         st.len = ids.len;
++        x.pass.noteTokens(st.slot, ids, true);
++        x.pass.noteTokens(st.slot, &.{first_}, false);
+         _ = x.scratch.reset(.retain_capacity);
+         const tr: usize = @min(x.target.taps(st.slot).rows, ids.len);
+         const rows = try x.scratch.allocator().alloc(u32, tr);
+@@ -540,6 +543,7 @@ pub const Lanes = struct {
+             }
+             if (r.position != at + 1) return error.PositionMismatch;
+             const anchor = if (r.first) |f| x.value(f) else r.follow[r.follow.len - 1];
++            if (r.follow.len > 0) x.pass.noteTokens(st.slot, r.follow, false) else x.pass.noteTokens(st.slot, &.{anchor}, false);
+             // commit warm: the next window's pending row, before the pass
+             if (x.target.vtable.warm != null and n_row0 < row0.len) {
+                 row0_ids[n_row0] = anchor;
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index b6e281f0..4f749814 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -86,6 +86,17 @@ pub const Dev = struct {
+     mk_fp8_on: bool = false,
+     mk_w2_fp8: ?cuda.DeviceBuffer = null,
+     mk_w2_scales: ?cuda.DeviceBuffer = null,
++    /// 0187: Two-tensor Hot-Vocab DSpark draft head + permuted FP8 Markov W2 state.
++    hv_on: bool = false,
++    hv_v_hot: usize = 0,
++    hv_v_cold: usize = 0,
++    hv_perm_dev: u64 = 0,
++    hv_perm_host: ?[]const u32 = null,
++    hv_cold_flags_dev: u64 = 0,
++    hv_cold_flags_host: ?cuda.HostBuffer = null,
++    hv_concat: ?cuda.DeviceBuffer = null,
++    hv_hot_rounds: u64 = 0,
++    hv_cold_rounds: u64 = 0,
+     full_tree_off: bool = true,
+     full_logged: bool = false,
+     full_nuc_logged: bool = false,
+@@ -277,7 +288,74 @@ pub const Dev = struct {
+         }
+     }
+ 
+-    /// Symmetric across-rank initialization of rank-local FP8 E4M3+UE8M0 Markov W2 table (0070).
++    /// 0187: Symmetric across-rank initialization of two-tensor Hot-Vocab DSpark head & perm digest verification.
++    pub fn initHotVocab(x: *Dev, r: *run.Runner, vocab_shard: usize) !void {
++        const perm_t = r.weights.get("ds_head_perm") orelse return;
++        const perm_host = r.weights.ds_head_perm_host orelse return;
++        const v_hot: usize = r.weights.ds_head_v_hot_rank;
++        const cold_ptr = r.addressOf("s.ds.cold_flags") orelse return;
++        const kf = r.kernels.others(r.stream).f;
++        const fns_ok = if (x.full_fns) |ff|
++            (ff.full_chain != null and ff.full_chain.?.top2_chunk_hv != null and
++                ff.full_nuc != null and ff.full_nuc.?.nuc_chunk_hv != null and
++                ff.full_topk != null and ff.full_topk.?.topk_local_hv != null)
++        else
++            false;
++        const local_ok = (x.world == 2 and v_hot > 0 and v_hot < vocab_shard and perm_host.len == vocab_shard and
++            kf.ds_markov_pack_fp8_perm != null and kf.ds_markov_scores_full_fp8_hv != null and
++            kf.ds_concat_hv != null and kf.ds_cands_remap_perm != null and (x.full_fns == null or fns_ok));
++        if (!local_ok) {
++            std.log.err("dspark hot-vocab: init check failed (world={d}, v_hot={d}, vocab_shard={d}, perm={d}, pack={}, scores={}, concat={}, remap={}, full_fns={}, fns_ok={})", .{
++                x.world, v_hot, vocab_shard, perm_host.len, kf.ds_markov_pack_fp8_perm != null, kf.ds_markov_scores_full_fp8_hv != null,
++                kf.ds_concat_hv != null, kf.ds_cands_remap_perm != null, x.full_fns != null, fns_ok,
++            });
++        }
++        const ag = x.agreement.agree();
++        const all_ok = try ag.all(ag.ctx, local_ok);
++        if (!all_ok) return error.BadDsHead;
++        // Verify TP=2 perm digest matches identically across ranks.
++        var send_d = try cuda.DeviceBuffer.alloc(x.d, 16);
++        defer send_d.free();
++        var recv_d = try cuda.DeviceBuffer.alloc(x.d, 16 * x.world);
++        defer recv_d.free();
++        const my_dig = [2]u64{ r.weights.ds_head_perm_digest, @intCast(v_hot) };
++        try cuda.DeviceBuffer.upload(send_d, 0, std.mem.sliceAsBytes(&my_dig));
++        try x.comm.allGather(send_d.ptr, recv_d.ptr, 2, .f64, x.stream.handle);
++        try x.stream.synchronize();
++        var all_dig: [4]u64 = undefined;
++        try cuda.DeviceBuffer.download(recv_d, 0, std.mem.sliceAsBytes(&all_dig));
++        if (all_dig[0] != all_dig[2] or all_dig[1] != all_dig[3]) {
++            std.log.err("dspark hot-vocab: TP=2 perm digest mismatch (r0=0x{x:0>16}/v={d} vs r1=0x{x:0>16}/v={d})", .{ all_dig[0], all_dig[1], all_dig[2], all_dig[3] });
++            return error.BadDsHead;
++        }
++        x.hv_cold_flags_host = try cuda.HostBuffer.alloc(x.d, 256);
++        x.hv_concat = try cuda.DeviceBuffer.alloc(x.d, x.rows_max * vocab_shard * 4);
++        x.hv_on = true;
++        x.hv_v_hot = v_hot;
++        x.hv_v_cold = vocab_shard - v_hot;
++        x.hv_perm_dev = perm_t.ptr;
++        x.hv_perm_host = perm_host;
++        x.hv_cold_flags_dev = cold_ptr;
++        // Safe full-vocab default before first round.
++        try x.stageColdFlag(true);
++        try x.stream.synchronize();
++        x.hv_cold_rounds = 0;
++        if (x.comm.rank() == 0) {
++            std.log.scoped(.dsv41).info("draft hot-vocab: enabled symmetrically across {d} ranks (v_hot={d}/rank, v_cold={d}/rank, perm_digest=0x{x:0>16})", .{ x.world, x.hv_v_hot, x.hv_v_cold, all_dig[0] });
++        }
++    }
++
++    /// 0187: Stage device [cold_skip, cold_on] flags (8 B async HtoD) before graph replay.
++    pub fn stageColdFlag(x: *Dev, cold_on: bool) !void {
++        if (!x.hv_on) return;
++        const h: []i32 = @alignCast(std.mem.bytesAsSlice(i32, x.hv_cold_flags_host.?.bytes[0..8]));
++        h[0] = if (cold_on) 0 else 1; // cold_skip for linear_skip
++        h[1] = if (cold_on) 1 else 0; // cold_on for _hv markov/topk/nuc/gumbel kernels
++        try cuda.DeviceBuffer.uploadAsync(.{ .d = x.d, .ptr = x.hv_cold_flags_dev, .len = 8 }, 0, std.mem.sliceAsBytes(h), x.stream.handle);
++        if (cold_on) x.hv_cold_rounds += 1 else x.hv_hot_rounds += 1;
++    }
++
++    /// Symmetric across-rank initialization of rank-local FP8 E4M3+UE8M0 Markov W2 table (0070/0187).
+     pub fn initMarkovFp8(x: *Dev, r: *run.Runner, vocab_shard: usize, vocab: usize, mk_rank: usize) !void {
+         const want = @import("sys").environment.read(bool, "TF_DSV41_MARKOV_FP8", false) catch false;
+         const kf = r.kernels.others(r.stream).f;
+@@ -286,8 +364,10 @@ pub const Dev = struct {
+         errdefer if (q_buf) |*b| b.free();
+         var s_buf: ?cuda.DeviceBuffer = null;
+         errdefer if (s_buf) |*b| b.free();
+-        var local_ok = (want and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
+-            kf.ds_markov_pack_fp8 != null and kf.ds_markov_scores_full_fp8 != null and mw2 != null);
++        const want_fp8 = want or x.hv_on;
++        var local_ok = (want_fp8 and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
++            kf.ds_markov_pack_fp8 != null and kf.ds_markov_scores_full_fp8 != null and mw2 != null and
++            (!x.hv_on or (kf.ds_markov_pack_fp8_perm != null and kf.ds_markov_scores_full_fp8_hv != null)));
+         const q_bytes = vocab_shard * mk_rank;
+         const s_bytes = ((vocab_shard + 31) / 32) * (mk_rank / 32);
+         if (local_ok) {
+@@ -311,7 +391,11 @@ pub const Dev = struct {
+             return;
+         }
+         const ops = r.kernels.others(r.stream);
+-        try ops.dsMarkovPackFp8(mw2.?.ptr, x.vocab_lo, vocab_shard, @intCast(vocab), @intCast(mk_rank), q_buf.?.ptr, s_buf.?.ptr);
++        if (x.hv_on) {
++            try ops.dsMarkovPackFp8Perm(mw2.?.ptr, x.hv_perm_dev, vocab_shard, @intCast(vocab), @intCast(mk_rank), q_buf.?.ptr, s_buf.?.ptr);
++        } else {
++            try ops.dsMarkovPackFp8(mw2.?.ptr, x.vocab_lo, vocab_shard, @intCast(vocab), @intCast(mk_rank), q_buf.?.ptr, s_buf.?.ptr);
++        }
+         try r.stream.synchronize();
+         x.mk_w2_fp8 = q_buf;
+         x.mk_w2_scales = s_buf;
+@@ -319,7 +403,7 @@ pub const Dev = struct {
+         s_buf = null;
+         x.mk_fp8_on = true;
+         if (x.comm.rank() == 0) {
+-            std.log.scoped(.dsv41).info("draft full: FP8 Markov W2 enabled (vocab_shard={d}, q={d} B, scales={d} B)", .{ vocab_shard, q_bytes, s_bytes });
++            std.log.scoped(.dsv41).info("draft full: FP8 Markov W2 enabled (vocab_shard={d}, perm={}, q={d} B, scales={d} B)", .{ vocab_shard, x.hv_on, q_bytes, s_bytes });
+         }
+     }
+ 
+@@ -327,10 +411,13 @@ pub const Dev = struct {
+         if (x.chain) |ch| ch.deinit();
+         const cs = x.cache.stats;
+         std.log.scoped(.dsv41).info("draft graphs: {t}, {d} passes ({d} FULL, {d} compact, {d} replay_miss), {d} graphed; {d} captured, {d} replayed, {d} eager; {d} checked, {d} mismatched", .{ x.active, x.stats.passes, x.stats.full_passes, x.stats.full_compact_passes, x.stats.replay_miss, x.stats.graphed, cs.captured, cs.replayed, cs.eager, x.checked, x.mismatches });
++        if (x.hv_on) std.log.scoped(.dsv41).info("draft hot-vocab: {d} hot-only passes, {d} cold/full passes", .{ x.hv_hot_rounds, x.hv_cold_rounds });
+         x.cache.deinit();
+         x.send.free();
+         x.gathered.free();
+         x.cands_scr.free();
++        if (x.hv_concat) |*b| b.free();
++        if (x.hv_cold_flags_host) |*b| b.free();
+         if (x.anchor_scores) |*b| b.free();
+         if (x.mk_w2_scales) |*b| b.free();
+         if (x.mk_w2_fp8) |*b| b.free();
+@@ -424,7 +511,7 @@ pub const Dev = struct {
+     /// Graphed two-rank full-vocab keyed Markov-Gumbel chain inside ds_out (0048/0049/0052b/0055).
+     /// alg=1: unrestricted GumbelTop2 (zero overhead for p>=1.0); alg=2: analytic K=64 short-prefix draft nucleus (p<1.0).
+     /// S, width (logical W), logit_width (physical P == W or J), and emit_j (J) are kept strictly separate.
+-    pub fn launchFull(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, S: usize, width: usize, logit_width: usize, emit_j_in: usize, alg: u8, pos_off: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
++    pub fn launchFull(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, logits_cold_t: ?calls.Tensor, S: usize, width: usize, logit_width: usize, emit_j_in: usize, alg: u8, pos_off: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
+         const emit_j: usize = if (emit_j_in > 0 and emit_j_in <= width) emit_j_in else width;
+         const rows: usize = @intCast(logits_t.shape[0]);
+         if (S == 0 or S > 4 or width == 0 or width > 5 or emit_j == 0 or emit_j > width) return error.Shape;
+@@ -447,7 +534,8 @@ pub const Dev = struct {
+             x.full_nuc_logged = true;
+             std.log.scoped(.dsv41).info("draft full: first FULL W={d} J={d} P={d} alg=2 analytic K=64 draft-nucleus pass (S={d}, pos_off={d})", .{ width, emit_j, logit_width, S, pos_off });
+         }
+-        const V: usize = @intCast(logits_t.shape[1]);
++        const use_hv = (x.hv_on and logits_cold_t != null);
++        const V: usize = if (use_hv) (x.hv_v_hot + x.hv_v_cold) else @intCast(logits_t.shape[1]);
+         const anc = x.anchor_scores orelse return error.NoMarkovFull;
+         if (S * V * 4 > anc.len) return error.Shape;
+         const fns = &(x.full_fns orelse return error.NoFullChain);
+@@ -456,6 +544,7 @@ pub const Dev = struct {
+         const mw1 = (r.weights.get("dspark.markov.w1") orelse return error.NoWeight).ptr;
+         const mw2 = (r.weights.get("dspark.markov.w2") orelse return error.NoWeight).ptr;
+         const lg_ptr = try r.tensorAddr(logits_t);
++        const lg_cold_ptr: u64 = if (use_hv) try r.tensorAddr(logits_cold_t.?) else 0;
+         const hid_ptr = try r.tensorAddr(hid_t);
+         const out_base = x.full_out.?.ptr;
+         const tok_ptr = out_base;
+@@ -464,26 +553,42 @@ pub const Dev = struct {
+         const prop = dspark.proposalCalibration();
+         // Best GB10 SM-saturation chunk size from standalone microbenchmark: 1024 at S=2, 2048 at S=1/3/4.
+         const chunk_sz: usize = if (S == 2) 1024 else 2048;
++        const cold_on_ptr: u64 = x.hv_cold_flags_dev + 4;
+         for (0..emit_j) |step_i| {
+             const a_step = if (step_i == 0) prop.alpha else prop.alpha_tail;
+             const b_step = if (step_i == 0) prop.beta else prop.beta_tail;
+-            if (x.mk_fp8_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null) {
++            if (use_hv) {
++                if (!x.mk_fp8_on or x.mk_w2_fp8 == null or x.mk_w2_scales == null) return error.NoMarkovFp8;
++                try ops.dsMarkovScoresFullFp8Hv(lg_ptr, lg_cold_ptr, x.hv_v_hot, x.hv_v_cold, V, cold_on_ptr, x.hv_perm_dev, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, x.mk_w2_fp8.?.ptr, x.mk_w2_scales.?.ptr, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
++            } else if (x.mk_fp8_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null) {
+                 try ops.dsMarkovScoresFullFp8(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, x.mk_w2_fp8.?.ptr, x.mk_w2_scales.?.ptr, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             } else {
+                 try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             }
+             if (use_topk) {
+-                try fns.dsTopkLocal(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, topk_k_out, x.full_topk_part.?.ptr, x.full_topk_cnt.?.ptr, x.full_topk_local.?.ptr);
++                if (use_hv) {
++                    try fns.dsTopkLocalHv(r.stream, anc.ptr, V, x.hv_v_hot, 2048, cold_on_ptr, x.hv_perm_dev, S, topk_k_out, x.full_topk_part.?.ptr, x.full_topk_cnt.?.ptr, x.full_topk_local.?.ptr);
++                } else {
++                    try fns.dsTopkLocal(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, topk_k_out, x.full_topk_part.?.ptr, x.full_topk_cnt.?.ptr, x.full_topk_local.?.ptr);
++                }
+                 // topk_k_out * S f64 words: 192 B/slot for k_out=24 (<= 768 B inline RDMA at S=4!), 512 B/slot for k_out=64.
+                 try x.comm.allGather(x.full_topk_local.?.ptr, x.full_topk_gath.?.ptr, topk_k_out * S, .f64, r.stream.handle);
+                 try fns.dsTopkMerge(r.stream, x.full_topk_gath.?.ptr, x.world, S, topk_k_out, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, tok_ptr, margin_ptr);
+             } else if (use_nuc) {
+-                try fns.dsNuc64Local(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
++                if (use_hv) {
++                    try fns.dsNuc64LocalHv(r.stream, anc.ptr, V, x.hv_v_hot, 2048, cold_on_ptr, x.hv_perm_dev, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
++                } else {
++                    try fns.dsNuc64Local(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
++                }
+                 // Each DsNucRecord = 560 B = 70 f64 words (560-2240 B/rank total <= 4096 B fast RoCE mailbox).
+                 try x.comm.allGather(x.full_nuc_local.?.ptr, x.full_nuc_gath.?.ptr, dk.sampling.Functions.ds_nuc_record_f64 * S, .f64, r.stream.handle);
+                 try fns.dsNuc64Merge(r.stream, x.full_nuc_gath.?.ptr, x.world, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_gamma, tok_ptr, margin_ptr);
+             } else {
+-                try fns.dsGumbelTop2Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
++                if (use_hv) {
++                    try fns.dsGumbelTop2LocalHv(r.stream, anc.ptr, V, x.hv_v_hot, chunk_sz, cold_on_ptr, x.hv_perm_dev, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
++                } else {
++                    try fns.dsGumbelTop2Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
++                }
+                 // Each GumbelTop2 = 32 B = 4 f64 words (32-128 B/rank total -> fast RoCE mailbox).
+                 try x.comm.allGather(x.full_local.?.ptr, x.full_gath.?.ptr, 4 * S, .f64, r.stream.handle);
+                 try fns.dsGumbelTop2Merge(r.stream, x.full_gath.?.ptr, x.world, S, width, step_i, x.full_params.?.ptr, tok_ptr, margin_ptr);
+@@ -500,19 +605,32 @@ pub const Dev = struct {
+ 
+     /// ds_out on the device for `rows` rows at offset `at` (no sync or alloc; graphable): candidates, gather, copies.
+     pub fn launch(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, at: usize) !void {
+-        return x.launchWidth(r, logits_t, hid_t, rows, at, rows, 0, 0);
++        return x.launchWidth(r, logits_t, hid_t, null, rows, at, rows, 0, 0);
+     }
+ 
+-    pub fn launchWidth(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, at: usize, width: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
++    pub fn launchWidth(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, logits_cold_t: ?calls.Tensor, rows: usize, at: usize, width: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
+         if (at + rows > x.rows_max) return error.Rows;
+         const k = x.k;
+-        const V: usize = @intCast(logits_t.shape[1]);
++        const use_hv = (x.hv_on and logits_cold_t != null);
++        const V: usize = if (use_hv) (x.hv_v_hot + x.hv_v_cold) else @intCast(logits_t.shape[1]);
+         const pk = rows * 2 * k * 4;
+         const ops = r.kernels.others(r.stream);
+         const send = x.send.ptr + at * 2 * k * 4;
+         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
+         const scr = x.cands_scr.ptr + at * x.mk_parts * k * 8;
+-        const do_rescue = (x.active == .graphs and (x.mk_anchor > 0 or x.mk_tail > 0));
++        const lg_hot_ptr = try r.tensorAddr(logits_t);
++        const lg_cold_ptr: u64 = if (use_hv) try r.tensorAddr(logits_cold_t.?) else 0;
++        var lg_ptr = lg_hot_ptr;
++        if (use_hv) {
++            const dst_full = (x.hv_concat orelse return error.Shape).ptr;
++            if (x.hv_concat.?.len < rows * V * 4) return error.Shape;
++            try ops.dsConcatHv(lg_hot_ptr, lg_cold_ptr, rows, x.hv_v_hot, x.hv_v_cold, dst_full);
++            lg_ptr = dst_full;
++        }
++        const n_slots_w: usize = if (width > 0) (rows / width) else 0;
++        const hv_rescue_ok = (!use_hv or (x.mk_fp8_on and x.mk_w2_fp8 != null and x.mk_w2_scales != null and
++            n_slots_w > 0 and n_slots_w <= 4 and x.anchor_scores != null and n_slots_w * V * 4 <= x.anchor_scores.?.len));
++        const do_rescue = (x.active == .graphs and (x.mk_anchor > 0 or x.mk_tail > 0) and hv_rescue_ok);
+         const row_ids = if (do_rescue) r.addressOf("w.ds.i64") else null;
+         const mw1 = if (row_ids != null) r.weights.get("dspark.markov.w1") else null;
+         const mw2 = if (row_ids != null) r.weights.get("dspark.markov.w2") else null;
+@@ -523,12 +641,23 @@ pub const Dev = struct {
+         const t_dst: u64 = if (use_tail) (x.tail_gathered.?.ptr + at * 2 * x.mk_tail * 4 * x.world) else 0;
+         if (do_rescue and row_ids != null and mw1 != null and mw2 != null and mk_rank > 0 and mk_rank <= 512 and mk_rank * 2 * vocab_use == mw1.?.len) {
+             const prop = dspark.proposalCalibration();
+-            const n_slots: usize = if (width > 0) (rows / width) else 0;
+-            const anc_ptr: u64 = if (x.mk_anchor == 2 and x.anchor_scores != null and n_slots * V * 4 <= x.anchor_scores.?.len) x.anchor_scores.?.ptr else 0;
+-            const eff_anc: u8 = if (x.mk_anchor == 2 and anc_ptr == 0) 1 else x.mk_anchor;
+-            try ops.dsCandidatesFastMarkov(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, x.mk_parts, scr, send, row_ids.?, width, @intCast(vocab_use), mw1.?.ptr, mw2.?.ptr, @intCast(mk_rank), prop.alpha, prop.beta, eff_anc, anc_ptr, if (use_tail) x.mk_tail else 0, t_send);
++            const anc_ptr: u64 = if (x.mk_anchor == 2 and x.anchor_scores != null and n_slots_w * V * 4 <= x.anchor_scores.?.len) x.anchor_scores.?.ptr else 0;
++            if (use_hv and anc_ptr != 0) {
++                try ops.dsMarkovScoresFullFp8Hv(lg_hot_ptr, lg_cold_ptr, x.hv_v_hot, x.hv_v_cold, V, x.hv_cold_flags_dev + 4, x.hv_perm_dev, n_slots_w, width, width, 0, @intCast(vocab_use), row_ids.?, 0, mw1.?.ptr, x.mk_w2_fp8.?.ptr, x.mk_w2_scales.?.ptr, @intCast(mk_rank), prop.alpha, prop.beta, anc_ptr);
++                try ops.dsCandidatesFastMarkov(lg_ptr, V, rows, V, k, x.vocab_lo, x.mk_parts, scr, send, row_ids.?, width, @intCast(vocab_use), mw1.?.ptr, mw2.?.ptr, @intCast(mk_rank), prop.alpha, prop.beta, 3, anc_ptr, if (use_tail) x.mk_tail else 0, t_send);
++                try ops.dsCandsRemapPerm(send, rows, k, x.vocab_lo, V, x.hv_perm_dev);
++                if (use_tail) try ops.dsCandsRemapPerm(t_send, rows, x.mk_tail, x.vocab_lo, V, x.hv_perm_dev);
++            } else {
++                const eff_anc: u8 = if (x.mk_anchor == 2 and anc_ptr == 0) 1 else x.mk_anchor;
++                try ops.dsCandidatesFastMarkov(lg_ptr, V, rows, V, k, x.vocab_lo, x.mk_parts, scr, send, row_ids.?, width, @intCast(vocab_use), mw1.?.ptr, mw2.?.ptr, @intCast(mk_rank), prop.alpha, prop.beta, eff_anc, anc_ptr, if (use_tail) x.mk_tail else 0, t_send);
++                if (use_hv) {
++                    try ops.dsCandsRemapPerm(send, rows, k, x.vocab_lo, V, x.hv_perm_dev);
++                    if (use_tail) try ops.dsCandsRemapPerm(t_send, rows, x.mk_tail, x.vocab_lo, V, x.hv_perm_dev);
++                }
++            }
+         } else {
+-            try ops.dsCandidatesFast(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send);
++            try ops.dsCandidatesFast(lg_ptr, V, rows, V, k, x.vocab_lo, scr, send);
++            if (use_hv) try ops.dsCandsRemapPerm(send, rows, k, x.vocab_lo, V, x.hv_perm_dev);
+         }
+         try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
+         if (use_tail) {
+@@ -597,7 +726,11 @@ pub const Dev = struct {
+         const rank = x.comm.rank();
+         const all: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[at * 2 * k * 4 * x.world ..][0 .. rows * 2 * k * 4 * x.world]));
+         for (0..rows) |i| {
+-            try dspark.candidates(x.gpa, host[i * V ..][0..V], x.vocab_lo, ids, vals);
++            if (x.hv_on and x.hv_perm_host != null) {
++                try dspark.candidatesPerm(x.gpa, host[i * V ..][0..V], x.hv_perm_host.?, ids, vals);
++            } else {
++                try dspark.candidates(x.gpa, host[i * V ..][0..V], x.vocab_lo, ids, vals);
++            }
+             const got = all[(rank * rows + i) * 2 * k ..][0 .. 2 * k];
+             for (0..k) |j| {
+                 const gid: i32 = @bitCast(got[k + j]);
+@@ -672,6 +805,9 @@ pub const Dev = struct {
+             if (x.full_topk_local) |b| b.ptr else 0,
+             if (x.full_topk_gath) |b| b.ptr else 0,
+             if (x.full_topk_cnt) |b| b.ptr else 0,
++            x.hv_perm_dev,
++            x.hv_cold_flags_dev,
++            if (x.hv_concat) |b| b.ptr else 0,
+             @intFromPtr(x.host.bytes.ptr),
+             @intFromPtr(x.stage.bytes.ptr),
+         };
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 15c2cb95..72db94e8 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -441,6 +441,35 @@ const Ds = struct {
+         try d.final();
+         const tail_n = e.n;
+         const V: i64 = (try @import("partition.zig").share(d.cfg().vocab, e.o.rank, e.o.world)).len;
++        if (e.o.format != .release_fp8 and e.w.dense.contains("ds_head_hot") and e.w.dense.contains("ds_head_cold") and e.w.ds_head_v_hot > 0 and e.w.ds_head_v_hot < V) {
++            const V_hot: i64 = @intCast(e.w.ds_head_v_hot);
++            const V_cold: i64 = V - V_hot;
++            const x_in = try e.buf("w.out", .{}, .bf16, &.{ tail_n, D });
++            const xh = try e.buf("L.ds_head_hot.xh", .{}, .f16, &.{ tail_n, D });
++            // Shared Cauchy-Schwarz suh: one rot_in serves both hot and cold linear passes.
++            try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x_in, try e.weight("ds_head_hot.suh", .{}, .f16, &.{D}), xh });
++            const k2_hot: i64 = try e.w.k2("ds_head_hot");
++            const pl_hot = dense.plan(@intCast(D), @intCast(V_hot));
++            const st_hot = dense.strides(@intCast(D), @intCast(k2_hot));
++            if (pl_hot[0] != 1) return error.Unsupported;
++            const logits_hot = try e.buf("w.ds.logits_hot", .{}, .f32, &.{ tail_n, V_hot });
++            try e.ext("tensorfold_exl3_linear_v4.linear", &.{
++                xh, try e.strips("ds_head_hot", D, V_hot), .{ .i = st_hot[0] }, .{ .i = st_hot[1] }, try e.weight("ds_head_hot.svh", .{}, .f16, &.{V_hot}), .none, logits_hot, .none,
++                try e.buf("L.ds_head_hot.cnt", .{}, .i32, &.{8 * @divExact(V_hot, 128)}), .{ .i = k2_hot }, .{ .i = 2 }, .{ .i = @intCast(pl_hot[0]) }, .{ .i = @intCast(pl_hot[1]) },
++            });
++            const k2_cold: i64 = try e.w.k2("ds_head_cold");
++            const pl_cold = dense.plan(@intCast(D), @intCast(V_cold));
++            const st_cold = dense.strides(@intCast(D), @intCast(k2_cold));
++            if (pl_cold[0] != 1) return error.Unsupported;
++            const logits_cold = try e.buf("w.ds.logits_cold", .{}, .f32, &.{ tail_n, V_cold });
++            const cold_flags = try e.buf("s.ds.cold_flags", .{}, .i32, &.{2});
++            try e.ext("tensorfold_exl3_linear_v4.linear_skip", &.{
++                xh, try e.strips("ds_head_cold", D, V_cold), .{ .i = st_cold[0] }, .{ .i = st_cold[1] }, try e.weight("ds_head_cold.svh", .{}, .f16, &.{V_cold}), .none, logits_cold, .none,
++                try e.buf("L.ds_head_cold.cnt", .{}, .i32, &.{8 * @divExact(V_cold, 128)}), .{ .i = k2_cold }, .{ .i = 2 }, .{ .i = @intCast(pl_cold[0]) }, .{ .i = @intCast(pl_cold[1]) }, cold_flags,
++            });
++            try e.glue("ds_out", &.{ logits_hot, try e.buf("L.mhc.c", .{}, .bf16, &.{ tail_n, D }), logits_cold });
++            return;
++        }
+         const logits = try e.buf("w.ds.logits", .{}, .f32, &.{ tail_n, V });
+         const head_w: []const u8 = if (e.w.dense.contains("ds_head")) "ds_head" else "head";
+         try e.upstream(head_w, try e.buf("w.out", .{}, .bf16, &.{ tail_n, D }), D, V, logits);
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index de78c54d..3c32f7a8 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -150,7 +150,9 @@ pub const GpuPass = struct {
+             } else {
+                 // every buffer a graphed pass bakes in, at its largest: the embedding's and exchanges' send
+                 _ = try x.device(&x.send, 2 * @as(usize, @intCast(n)) * cfg.hidden);
+-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, (try @import("partition.zig").share(cfg.vocab, f.opts.rank, world)).lo);
++                const vshare = try @import("partition.zig").share(cfg.vocab, f.opts.rank, world);
++                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, k, cfg.hidden, @intCast(n), conf != null, dsd.Dev.regionBytes(@intCast(st.len64()), @intCast(st.len32())), 1, vshare.lo);
++                try x.dev.?.initHotVocab(r, vshare.len);
+                 // the speculative pass from the device pick (needs TF_DSV41_GREEDY_GPU's pick and ds_stage)
+                 if (r.kernels.others(r.stream).f.ds_stage != null) {
+                     publish_pick = true;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 5b008734..eb7e385b 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -75,6 +75,7 @@ pub fn launchFrom(x: *GpuPass, start: u64, n: u32, pick: u64, nw: u32) !void {
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s64, .len = 8 * sv[0].len }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = s32, .len = 4 * sv[1].len }, 0, std.mem.sliceAsBytes(sv[1]), r.stream.handle);
+     try r.kernels.others(r.stream).dsStage(pick, nw, s64, s32, @intCast(st.n), @intCast(st.window), @intCast(emit.ringRows(x.f.cfg)), x.valid, x.shape.noise, stageOffsets(st));
++    try d.stageColdFlag(true);
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     try d.issueReplay(0, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = passBody });
+@@ -108,6 +109,7 @@ pub fn devLaunch(x: *GpuPass, anchor: u32, start: u64) !void {
+     const r = x.f.runner;
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i64") orelse return error.Unbound, .len = 8 * sv[0].len }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i32") orelse return error.Unbound, .len = 4 * sv[1].len }, 0, std.mem.sliceAsBytes(sv[1]), r.stream.handle);
++    try d.stageColdFlag(true);
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     try d.issue(0, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = passBody });
+@@ -192,10 +194,17 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     if (std.mem.eql(u8, step, "widen")) // q.to(fp32): exact
+         return k.widenF32(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), numel(c.args[0].arg.t));
+     if (std.mem.eql(u8, step, "ds_out")) {
++        const cold_t: ?calls.Tensor = if (c.args.len >= 3) c.args[2].arg.t else null;
+         if (x.dev) |dv| if (dv.on()) {
+-            x.last_logits = try r.tensorAddr(c.args[0].arg.t);
+-            x.last_v = @intCast(c.args[0].arg.t.shape[1]);
+-            return dv.launch(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(x.st.n), 0);
++            try dv.launchWidth(r, c.args[0].arg.t, c.args[1].arg.t, cold_t, @intCast(x.st.n), 0, @intCast(x.st.n), x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++            if (dv.hv_on and cold_t != null and dv.hv_concat != null) {
++                x.last_logits = dv.hv_concat.?.ptr;
++                x.last_v = dv.hv_v_hot + dv.hv_v_cold;
++            } else {
++                x.last_logits = try r.tensorAddr(c.args[0].arg.t);
++                x.last_v = @intCast(c.args[0].arg.t.shape[1]);
++            }
++            return;
+         };
+         return x.hostStep(r, c.args[0].arg.t, c.args[1].arg.t);
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index d43487cc..0d3ae85f 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -191,13 +191,13 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member
+ 
+ pub const FullSlotMsg = struct { seed: u64, temp: f64, top_p: f64 = 1.0, top_k: u32 = 0 };
+ 
+-pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool, buf: []i64) ![]const i64 {
++pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool, cold_on: bool, buf: []i64) ![]const i64 {
+     if (ms.len == 0 or ms.len != params.len or 4 + 6 * ms.len > buf.len) return error.BadPlan;
+     const ej: u32 = if (emit_j > 0 and emit_j <= width) emit_j else width;
+     buf[0] = op_propose_full;
+     buf[1] = @intCast(ms.len);
+     buf[2] = @intCast(at);
+-    buf[3] = @intCast((width & 0xFF) | ((ej & 0xFF) << 8) | (if (compact) @as(u32, 1 << 16) else 0));
++    buf[3] = @intCast((width & 0xFF) | ((ej & 0xFF) << 8) | (if (compact) @as(u32, 1 << 16) else 0) | (if (cold_on) @as(u32, 1 << 17) else 0));
+     for (ms, params, 0..) |m, p, i| {
+         buf[4 + 6 * i] = @as(i64, m.slot) | (@as(i64, p.top_k) << 16);
+         buf[5 + 6 * i] = m.anchor;
+@@ -209,7 +209,7 @@ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize
+     return buf[0 .. 4 + 6 * ms.len];
+ }
+ 
+-pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool } {
++pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool, cold_on: bool } {
+     if (msg.len < 4 or msg[0] != op_propose_full) return error.BadPlan;
+     const k: usize = @intCast(msg[1]);
+     if (k == 0 or k > ms_out.len or k > params_out.len or msg.len != 4 + 6 * k) return error.BadPlan;
+@@ -219,6 +219,7 @@ pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, par
+     const ej_raw: u32 = (packed_wj >> 8) & 0xFF;
+     const emit_j: u32 = if (ej_raw > 0 and ej_raw <= width) ej_raw else width;
+     const compact: bool = ((packed_wj >> 16) & 1) != 0;
++    const cold_on: bool = ((packed_wj >> 17) & 1) != 0;
+     for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
+         const raw_st: u64 = @bitCast(msg[4 + 6 * i]);
+         const slot: u32 = @intCast(raw_st & 0xFFFF);
+@@ -227,7 +228,7 @@ pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, par
+         m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 6 * i]), .start = @intCast(msg[6 + 6 * i]), .valid = valid[slot] };
+         p.* = .{ .seed = @bitCast(msg[7 + 6 * i]), .temp = @bitCast(msg[8 + 6 * i]), .top_p = @bitCast(msg[9 + 6 * i]), .top_k = top_k };
+     }
+-    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width, .emit_j = emit_j, .compact = compact };
++    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width, .emit_j = emit_j, .compact = compact, .cold_on = cold_on };
+ }
+ 
+ /// Where an ingest's taps rows are: `src` (0 "w.taps", 1 the stash, -1 not on the device) and the row within it.
+@@ -251,3 +252,30 @@ pub fn ungather(all: []const f32, world: usize, R: usize, k: usize, cand: []i32,
+         for (src[k..], cand[i * c + w * k ..][0..k]) |v, *o| o.* = @bitCast(v);
+     };
+ }
++
++test "proposeFullMsg / proposeFullOf roundtrips compact and cold_on flags" {
++    const ms = [_]Member{
++        .{ .slot = 0, .anchor = 42, .start = 100, .valid = 10 },
++        .{ .slot = 2, .anchor = 99, .start = 200, .valid = 20 },
++    };
++    const ps = [_]FullSlotMsg{
++        .{ .seed = 0x123456789abcdef0, .temp = 0.88, .top_p = 0.95, .top_k = 20 },
++        .{ .seed = 0x0fedcba987654321, .temp = 0.70, .top_p = 1.0, .top_k = 0 },
++    };
++    const valid = [_]u64{ 10, 0, 20, 0 };
++    var buf: [32]i64 = undefined;
++    var ms_out: [4]Member = undefined;
++    var ps_out: [4]FullSlotMsg = undefined;
++    for ([_]bool{ false, true }) |cold_on| {
++        const msg = try proposeFullMsg(&ms, &ps, 3, 3, 2, true, cold_on, &buf);
++        const got = try proposeFullOf(msg, &valid, &ms_out, &ps_out);
++        try std.testing.expectEqual(@as(usize, 2), got.ms.len);
++        try std.testing.expectEqual(@as(usize, 3), got.at);
++        try std.testing.expectEqual(@as(u32, 3), got.width);
++        try std.testing.expectEqual(@as(u32, 2), got.emit_j);
++        try std.testing.expect(got.compact);
++        try std.testing.expectEqual(cold_on, got.cold_on);
++        try std.testing.expectEqual(@as(u32, 20), got.params[0].top_k);
++        try std.testing.expectEqual(@as(u64, 0x123456789abcdef0), got.params[0].seed);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 8b225333..10d9925d 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -49,6 +49,10 @@ pub const SlotPass = struct {
+     slot_wide: [16]bool = @splat(false),
+     slot_conf_tail: [16]f32 = @splat(0),
+     slot_last_n: [16]u32 = @splat(0),
++    /// 0187: Per-slot deterministic hot/cold vocabulary fallback hysteresis countdown (rank 0) & mode.
++    slot_cold_cd: [16]u16 = @splat(0),
++    hv_hot_mask: ?[]const u8 = null,
++    hv_cold_mode: HvColdMode = .auto,
+     /// explicit calibration override width (bypasses economic/adaptive width selection during boot calib)
+     calib_width_override: ?u32 = null,
+     /// rank-0 aggregate round width set by Lanes before arming / proposing (0 = use legacy chooseWidthSlots)
+@@ -124,7 +128,8 @@ pub const SlotPass = struct {
+ 
+     pub const Begun = struct { n: usize, width: u32, emit_j: u32 = 0, groups: [16][2]usize, ng: usize, full: bool = false };
+ 
+-    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, emit_j: u32 = 0, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
++    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, emit_j: u32 = 0, cold_on: bool = false, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
++    pub const HvColdMode = enum { auto, force, off };
+     const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+     const Dl = struct { k: usize, width: u32, emit_j: u32 = 0, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
+     /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
+@@ -298,7 +303,10 @@ pub const SlotPass = struct {
+                 x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(max_len64, max_len32), nslots, vshare.lo);
+                 const kf = r.kernels.others(r.stream).f;
+                 try x.dev.?.initFull(kf.ds_markov_scores_full != null, kf.ds_compact_final != null, x.compact_w3j2 != null);
++                try x.dev.?.initHotVocab(r, vshare.len);
+                 try x.dev.?.initMarkovFp8(r, vshare.len, f.cfg.vocab, f.cfg.dspark_markov_rank);
++                x.hv_hot_mask = r.weights.ds_head_hot_mask;
++                x.hv_cold_mode = hvColdModeFromEnv();
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
+@@ -399,9 +407,46 @@ pub const SlotPass = struct {
+         return .{ .ptr = x, .vtable = if (x.dev != null) &vtable_begin else &vtable };
+     }
+ 
+-    const vtable: iface.Pass.VTable = .{ .ingest = ingest, .propose = proposeFold, .reset = reset, .markov = heads, .set_width = setWidth };
++    const vtable: iface.Pass.VTable = .{ .ingest = ingest, .propose = proposeFold, .reset = reset, .markov = heads, .set_width = setWidth, .note_tokens = noteTokens };
+     /// with the device path: the speculative pass too (draft/spec.zig), the whole round launched by `begin`
+-    const vtable_begin: iface.Pass.VTable = .{ .ingest = ingest, .propose = proposeFold, .reset = reset, .markov = heads, .begin = begin, .collect = collectFold, .arm = arm, .set_width = setWidth };
++    const vtable_begin: iface.Pass.VTable = .{ .ingest = ingest, .propose = proposeFold, .reset = reset, .markov = heads, .begin = begin, .collect = collectFold, .arm = arm, .set_width = setWidth, .note_tokens = noteTokens };
++
++    fn noteTokens(p: *anyopaque, slot: u32, tokens: []const u32, is_prompt: bool) void {
++        const x = self(p);
++        const mask = x.hv_hot_mask orelse return;
++        if (slot >= 16 or tokens.len == 0) return;
++        const start: usize = if (is_prompt and tokens.len > 256) tokens.len - 256 else 0;
++        var saw_cold = false;
++        for (tokens[start..]) |tok| {
++            if (tok < mask.len and mask[tok] == 0) {
++                saw_cold = true;
++                break;
++            }
++        }
++        if (saw_cold) {
++            x.slot_cold_cd[slot] = 128;
++        } else if (!is_prompt) {
++            x.slot_cold_cd[slot] -|= @intCast(@min(tokens.len, 128));
++        }
++    }
++
++    pub fn coldOnForSlots(x: *const SlotPass, slots: []const u32, anchors: ?[]const u32) bool {
++        const mask = x.hv_hot_mask orelse return false;
++        switch (x.hv_cold_mode) {
++            .force => return true,
++            .off => return false,
++            .auto => {},
++        }
++        for (slots) |sl| {
++            if (sl < 16 and x.slot_cold_cd[sl] > 0) return true;
++        }
++        if (anchors) |an| {
++            for (an) |tok| {
++                if (tok < mask.len and mask[tok] == 0) return true;
++            }
++        }
++        return false;
++    }
+ 
+     fn setWidth(p: *anyopaque, width: u32) void {
+         const x = self(p);
+@@ -467,6 +512,7 @@ pub const SlotPass = struct {
+             x.slot_wide[slot] = false;
+             x.slot_conf_tail[slot] = 0;
+             x.slot_last_n[slot] = 0;
++            x.slot_cold_cd[slot] = 0;
+         }
+     }
+ 
+@@ -653,7 +699,8 @@ pub const SlotPass = struct {
+                     if (sl >= x.nslots) return error.BadPlan;
+                     const w: u32 = if (msg.len >= 6) @intCast(msg[5]) else x.f.cfg.dspark_block;
+                     const ej: u32 = if (msg.len >= 7) @intCast(msg[6]) else x.emitJForWidth(w);
+-                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = msg[4] != 0, .width = w, .emit_j = ej };
++                    const s_word = msg[4];
++                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = (s_word & 1) != 0, .width = w, .emit_j = ej, .cold_on = (s_word & 2) != 0 };
+                     return;
+                 }
+                 const e = x.prev_ext orelse return error.BadPlan;
+@@ -687,7 +734,7 @@ pub const SlotPass = struct {
+                 const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                 var fp: [4]FullSlotParam = undefined;
+                 for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .top_p = p.top_p, .sampled = 1, .top_k = @intCast(p.top_k) };
+-                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width, got.emit_j, got.compact);
++                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width, got.emit_j, got.compact, got.cold_on);
+                 try x.dev.?.settle();
+                 return;
+             },
+@@ -794,6 +841,16 @@ pub fn batchProjFromEnv() !BatchProj {
+     };
+ }
+ 
++/// TF_DSV41_DS_HEAD_COLD: auto (default: hot-only w/ cold fallback), force/1 (always full-vocab), off/0 (hot-only).
++pub fn hvColdModeFromEnv() SlotPass.HvColdMode {
++    const raw = std.c.getenv("TF_DSV41_DS_HEAD_COLD") orelse return .auto;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    if (s.len == 0 or std.mem.eql(u8, s, "auto")) return .auto;
++    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "force") or std.mem.eql(u8, s, "full") or std.mem.eql(u8, s, "on")) return .force;
++    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "hot")) return .off;
++    return .auto;
++}
++
+ /// The batched projection's most rows: a row window's (rowtab's largest bucket; linear.cu takes up to 128).
+ pub const proj_rows_max = rowtab.buckets[rowtab.buckets.len - 1];
+ /// TF_DSV41_DRAFT_BATCH_PROJ=check: rounds whose rows are compared
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index f68e366e..87a6e237 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -105,18 +105,20 @@ pub fn arm(p: *anyopaque, slot: u32, start: u64, n_rows: u32, sampled: bool) voi
+     x.noteVerify(slot, n_rows);
+     const w = x.widthOfSlot(slot);
+     const ej = x.emitJForWidth(w);
++    const cold_on = x.coldOnForSlots(&.{slot}, null);
++    const s_word: i64 = @as(i64, @intFromBool(sampled)) | (if (cold_on) @as(i64, 2) else 0);
+     if (x.hasPortfolio()) {
+-        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled), w, ej }) catch |e| {
++        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, s_word, w, ej }) catch |e| {
+             std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
+             return;
+         };
+     } else {
+-        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled) }) catch |e| {
++        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, s_word }) catch |e| {
+             std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
+             return;
+         };
+     }
+-    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled, .width = w, .emit_j = ej };
++    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled, .width = w, .emit_j = ej, .cold_on = cold_on };
+ }
+ 
+ pub fn dropDevice(x: *SlotPass) void {
+@@ -231,6 +233,15 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         }
+     }
+     const fshape: FullShape = if (use_full) resolveFullShape(x, d, n, k, ej, fparams[0..k]) else .{ .width = n, .emit_j = n, .logit_width = n, .compact = false, .alg = 0, .key_alg = 0 };
++    var round_cold_on = !use_full;
++    if (!round_cold_on) {
++        for (slots[0..k]) |sl| {
++            if (x.armed[sl].?.cold_on) {
++                round_cold_on = true;
++                break;
++            }
++        }
++    }
+     const eff_ej: u32 = fshape.emit_j;
+     const alg: u8 = fshape.alg;
+     const key_alg: u8 = fshape.key_alg;
+@@ -301,6 +312,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + moff, .len = 8 * 3 * gk }, 0, std.mem.sliceAsBytes(mem), r.stream.handle);
+         try ops.dsStageRows(dev + 8 * scr_acc, dev + moff, gk, s64, s32, n, W, ring, x.one.shape.noise, .{ lay.ids, lay.positions, lay.tokens, lay.counts, lay.lo, lay.hi });
+         if (use_full) try d.stageFullParams(fparams[0..gk]);
++        try d.stageColdFlag(round_cold_on);
+         x.stats.passes += 1;
+         x.stats.slots += gk;
+         x.cur_at = at;
+@@ -438,14 +450,17 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+         const fshape = resolveFullShape(x, d, width, asks.len, emit_j, fp[0..asks.len]);
+         b.emit_j = fshape.emit_j;
+         var ms: [4]rows.Member = undefined;
+-        for (x.order[0..asks.len], ms[0..asks.len]) |i, *m| {
++        var anchors: [4]u32 = undefined;
++        for (x.order[0..asks.len], ms[0..asks.len], 0..) |i, *m, j| {
+             const a = asks[i];
+             if (a.slot >= x.nslots) return error.Slots;
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
++            anchors[j] = a.anchor;
+         }
++        const cold_on = x.coldOnForSlots(sls[0..asks.len], anchors[0..asks.len]);
+         var buf: [4 + 6 * 4]i64 = undefined;
+-        try x.sendOp(try rows.proposeFullMsg(ms[0..asks.len], fmsg[0..asks.len], 0, width, fshape.emit_j, fshape.compact, &buf));
+-        try x.devGroupFull(ms[0..asks.len], fp[0..asks.len], 0, width, fshape.emit_j, fshape.compact);
++        try x.sendOp(try rows.proposeFullMsg(ms[0..asks.len], fmsg[0..asks.len], 0, width, fshape.emit_j, fshape.compact, cold_on, &buf));
++        try x.devGroupFull(ms[0..asks.len], fp[0..asks.len], 0, width, fshape.emit_j, fshape.compact, cold_on);
+         try d.settle();
+         try d.mark();
+         x.begun = b;
+@@ -674,6 +689,7 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     const r = f.runner;
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i64") orelse return error.Unbound, .len = 8 * @as(usize, @intCast(lay.len64)) }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i32") orelse return error.Unbound, .len = 4 * @as(usize, @intCast(lay.end32)) }, 0, std.mem.sliceAsBytes(sv[1][0..@intCast(lay.end32)]), r.stream.handle);
++    try d.stageColdFlag(true);
+     x.stats.passes += 1;
+     x.stats.slots += ms.len;
+     x.cur_at = at;
+@@ -692,7 +708,7 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+ }
+ 
+ /// One FULL group on the device: statics + FullSlotParam staged, full-vocab chain graphed inside ds_out.
+-pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam, at: usize, width: u32, emit_j: u32, compact_req: bool) !void {
++pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam, at: usize, width: u32, emit_j: u32, compact_req: bool, cold_on: bool) !void {
+     const d = x.dev.?;
+     const f = x.f;
+     const n: u32 = width;
+@@ -706,6 +722,7 @@ pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @imp
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i64") orelse return error.Unbound, .len = 8 * @as(usize, @intCast(lay.len64)) }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i32") orelse return error.Unbound, .len = 4 * @as(usize, @intCast(lay.end32)) }, 0, std.mem.sliceAsBytes(sv[1][0..@intCast(lay.end32)]), r.stream.handle);
+     try d.stageFullParams(fparams);
++    try d.stageColdFlag(cold_on);
+     x.stats.passes += 1;
+     x.stats.slots += ms.len;
+     x.cur_at = at;
+@@ -820,13 +837,22 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         return;
+     }
+     if (std.mem.eql(u8, step, "ds_out")) {
++        const cold_t: ?calls.Tensor = if (c.args.len >= 3) c.args[2].arg.t else null;
+         if (x.dev) |dv| if (dv.on()) {
+-            x.last_logits = try r.tensorAddr(c.args[0].arg.t);
+-            x.last_v = @intCast(c.args[0].arg.t.shape[1]);
+             if (x.cur_full) {
+-                return dv.launchFull(r, c.args[0].arg.t, c.args[1].arg.t, x.cur_k, x.cur_width, x.cur_logit_width, x.cur_emit_j, x.cur_full_alg, x.cur_pos_off, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++                x.last_logits = try r.tensorAddr(c.args[0].arg.t);
++                x.last_v = @intCast(c.args[0].arg.t.shape[1]);
++                return dv.launchFull(r, c.args[0].arg.t, c.args[1].arg.t, cold_t, x.cur_k, x.cur_width, x.cur_logit_width, x.cur_emit_j, x.cur_full_alg, x.cur_pos_off, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++            }
++            try dv.launchWidth(r, c.args[0].arg.t, c.args[1].arg.t, cold_t, @intCast(c.args[0].arg.t.shape[0]), x.cur_at, x.cur_width, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++            if (dv.hv_on and cold_t != null and dv.hv_concat != null) {
++                x.last_logits = dv.hv_concat.?.ptr;
++                x.last_v = dv.hv_v_hot + dv.hv_v_cold;
++            } else {
++                x.last_logits = try r.tensorAddr(c.args[0].arg.t);
++                x.last_v = @intCast(c.args[0].arg.t.shape[1]);
+             }
+-            return dv.launchWidth(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_at, x.cur_width, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++            return;
+         };
+         return x.hostStep(r, c.args[0].arg.t, c.args[1].arg.t);
+     }
+diff --git a/zig/src/families/deepseek_v41/gate_forward.zig b/zig/src/families/deepseek_v41/gate_forward.zig
+index 20d0ebf2..b1e60580 100644
+--- a/zig/src/families/deepseek_v41/gate_forward.zig
++++ b/zig/src/families/deepseek_v41/gate_forward.zig
+@@ -37,7 +37,9 @@ pub fn widths(a: std.mem.Allocator, w: *const load.Weights, p: *const plan.Plan)
+             continue;
+         }
+         if (!std.mem.endsWith(u8, name, ".trellis") or e.value_ptr.rank != 3) continue;
+-        try out.dense.put(a, name[0 .. name.len - ".trellis".len], @intCast(e.value_ptr.shape[2] / 8));
++        const base = name[0 .. name.len - ".trellis".len];
++        try out.dense.put(a, base, @intCast(e.value_ptr.shape[2] / 8));
++        if (std.mem.eql(u8, base, "ds_head_hot")) out.ds_head_v_hot = @intCast(e.value_ptr.shape[1] * 16);
+     }
+     for (p.layers) |*l| {
+         if (l.experts[0].form != .exl3) continue; // MXFP4 experts: no EXL3 widths (release_moe.zig)
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 9fab7e9e..351d5cad 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -189,6 +189,83 @@ pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_s
+     try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+ }
+ 
++/// 0187: Permuted rank-local packer: BF16 W2[perm[col]] -> E4M3 q[V, R_mk] + UE8M0 scales.
++pub fn dsMarkovPackFp8Perm(o: Ops, w2: u64, perm: u64, V: usize, vocab: u32, markov_rank: u32, out_q: u64, out_s: u64) !void {
++    const f = o.f.ds_markov_pack_fp8_perm orelse return error.NoMarkovFp8;
++    if (V == 0 or markov_rank == 0 or (markov_rank & 31) != 0) return error.Shape;
++    const n_vblk = (V + 31) / 32;
++    const n_kblk = @as(usize, markov_rank) / 32;
++    const n_blks = n_vblk * n_kblk;
++    var a: cuda.Args = .{};
++    a.add(w2);
++    a.add(perm);
++    a.add(@as(c_int, @intCast(V)));
++    a.add(@as(c_int, @intCast(vocab)));
++    a.add(@as(c_int, @intCast(markov_rank)));
++    a.add(out_q);
++    a.add(out_s);
++    try o.go(f, .{ (n_blks + 7) / 8, 1, 1 }, 256, 0, null, &a);
++}
++
++/// 0187: Two-tensor Hot-Vocab FP8 Markov scoring with device cold_on_dev and explicit V_stride != V_active.
++pub fn dsMarkovScoresFullFp8Hv(o: Ops, lg_hot: u64, lg_cold: u64, V_hot: usize, V_cold: usize, V_stride: usize, cold_on_dev: u64, perm: u64, n_slots: usize, width: usize, logit_width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2_q: u64, w2_s: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
++    const f = o.f.ds_markov_scores_full_fp8_hv orelse return error.NoMarkovFp8;
++    if (n_slots == 0 or n_slots > 4 or V_stride == 0 or logit_width == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(lg_hot);
++    a.add(lg_cold);
++    a.add(@as(c_int, @intCast(V_hot)));
++    a.add(@as(c_int, @intCast(V_cold)));
++    a.add(@as(c_int, @intCast(V_stride)));
++    a.add(cold_on_dev);
++    a.add(perm);
++    a.add(@as(c_int, @intCast(n_slots)));
++    a.add(@as(c_int, @intCast(width)));
++    a.add(@as(c_int, @intCast(logit_width)));
++    a.add(@as(c_int, @intCast(step_i)));
++    a.add(@as(c_int, @intCast(vocab)));
++    a.add(row_ids);
++    a.add(prev_toks);
++    a.add(w1);
++    a.add(w2_q);
++    a.add(w2_s);
++    a.add(@as(c_int, @intCast(markov_rank)));
++    a.add(alpha);
++    a.add(beta);
++    a.add(out_scores);
++    try o.go(f, .{ (V_stride + 7) / 8, 1, 1 }, 256, 0, null, &a);
++}
++
++/// 0187: Stitch [rows, V_hot] + [rows, V_cold] -> [rows, V_hot + V_cold] (non-FULL path only).
++pub fn dsConcatHv(o: Ops, lg_hot: u64, lg_cold: u64, rows: usize, V_hot: usize, V_cold: usize, out_full: u64) !void {
++    const f = o.f.ds_concat_hv orelse return error.NoMarkovFp8;
++    const V = V_hot + V_cold;
++    if (rows == 0 or V == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(lg_hot);
++    a.add(lg_cold);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(V_hot)));
++    a.add(@as(c_int, @intCast(V_cold)));
++    a.add(out_full);
++    try o.go(f, .{ (V + 255) / 256, rows, 1 }, 256, 0, null, &a);
++}
++
++/// 0187: Remap packed candidate IDs (id0 + col) -> perm[col] in place (non-FULL path only).
++pub fn dsCandsRemapPerm(o: Ops, packed_buf: u64, rows: usize, k: usize, id0: u32, V: usize, perm: u64) !void {
++    const f = o.f.ds_cands_remap_perm orelse return error.NoMarkovFp8;
++    const n = rows * k;
++    if (n == 0) return;
++    var a: cuda.Args = .{};
++    a.add(packed_buf);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(k)));
++    a.add(@as(c_int, @intCast(id0)));
++    a.add(@as(c_int, @intCast(V)));
++    a.add(perm);
++    try o.go(f, .{ (n + 255) / 256, 1, 1 }, 256, 0, null, &a);
++}
++
+ /// Vision row fill on rank 0 (0074).
+ pub fn visionFill(o: Ops, ids: u64, n: usize, vbase: i64, src_rows: u64, n_src: usize, D: usize, dst_rows: u64) !void {
+     const f = o.f.vision_fill orelse return error.NoVisionKernel;
+@@ -274,25 +351,29 @@ pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize,
+     if (rows == 0) return;
+     if (V < 4096 or parts == 0 or parts * k > 2048 or scratch == 0) return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+     const n_slots: usize = if (width > 0) (rows / width) else 0;
++    const pre_scored = (anchor_mode == 3 and anchor_scores != 0 and width > 0 and n_slots > 0 and n_slots <= 16 and
++        o.f.ds_cands_part_anchor != null);
+     const use_full = (anchor_mode == 2 and anchor_scores != 0 and width > 0 and n_slots > 0 and n_slots <= 16 and
+         o.f.ds_markov_anchor_scores != null and o.f.ds_cands_part_anchor != null and row_ids != 0 and w1 != 0 and w2 != 0);
+-    if (use_full) {
+-        var a0: cuda.Args = .{};
+-        a0.add(lg);
+-        a0.add(@as(i64, @intCast(ld)));
+-        a0.add(@as(c_int, @intCast(V)));
+-        a0.add(@as(c_int, @intCast(id0)));
+-        a0.add(row_ids);
+-        a0.add(@as(c_int, @intCast(width)));
+-        a0.add(@as(c_int, @intCast(n_slots)));
+-        a0.add(@as(c_int, @intCast(vocab)));
+-        a0.add(w1);
+-        a0.add(w2);
+-        a0.add(@as(c_int, @intCast(markov_rank)));
+-        a0.add(alpha);
+-        a0.add(beta);
+-        a0.add(anchor_scores);
+-        try o.go(o.f.ds_markov_anchor_scores.?, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a0);
++    if (use_full or pre_scored) {
++        if (use_full) {
++            var a0: cuda.Args = .{};
++            a0.add(lg);
++            a0.add(@as(i64, @intCast(ld)));
++            a0.add(@as(c_int, @intCast(V)));
++            a0.add(@as(c_int, @intCast(id0)));
++            a0.add(row_ids);
++            a0.add(@as(c_int, @intCast(width)));
++            a0.add(@as(c_int, @intCast(n_slots)));
++            a0.add(@as(c_int, @intCast(vocab)));
++            a0.add(w1);
++            a0.add(w2);
++            a0.add(@as(c_int, @intCast(markov_rank)));
++            a0.add(alpha);
++            a0.add(beta);
++            a0.add(anchor_scores);
++            try o.go(o.f.ds_markov_anchor_scores.?, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a0);
++        }
+ 
+         var a1: cuda.Args = .{};
+         a1.add(lg);
+@@ -314,7 +395,7 @@ pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize,
+         a1.add(scratch);
+         try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
+     }
+-    const skip_mk: c_int = if (use_full or anchor_mode == 0) 1 else 0;
++    const skip_mk: c_int = if (use_full or pre_scored or anchor_mode == 0) 1 else 0;
+     var a2: cuda.Args = .{};
+     a2.add(lg);
+     a2.add(@as(i64, @intCast(ld)));
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 1cded4df..fd5baef3 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -78,6 +78,10 @@ pub const Functions = struct {
+     ds_markov_scores_full: ?cuda.Function = null,
+     ds_markov_pack_fp8: ?cuda.Function = null,
+     ds_markov_scores_full_fp8: ?cuda.Function = null,
++    ds_markov_pack_fp8_perm: ?cuda.Function = null,
++    ds_markov_scores_full_fp8_hv: ?cuda.Function = null,
++    ds_concat_hv: ?cuda.Function = null,
++    ds_cands_remap_perm: ?cuda.Function = null,
+     vision_fill: ?cuda.Function = null,
+     image_keep: ?cuda.Function = null,
+     image_split: ?cuda.Function = null,
+@@ -199,6 +203,10 @@ pub const Functions = struct {
+         f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+         f.ds_markov_pack_fp8 = m_glue.function("dsv41_ds_markov_pack_fp8") catch null;
+         f.ds_markov_scores_full_fp8 = m_glue.function("dsv41_ds_markov_scores_full_fp8") catch null;
++        f.ds_markov_pack_fp8_perm = m_glue.function("dsv41_ds_markov_pack_fp8_perm") catch null;
++        f.ds_markov_scores_full_fp8_hv = m_glue.function("dsv41_ds_markov_scores_full_fp8_hv") catch null;
++        f.ds_concat_hv = m_glue.function("dsv41_ds_concat_hv") catch null;
++        f.ds_cands_remap_perm = m_glue.function("dsv41_ds_cands_remap_perm") catch null;
+         f.vision_fill = m_glue.function("dsv41_vision_fill") catch null;
+         f.image_keep = m_glue.function("dsv41_image_keep") catch null;
+         f.image_split = m_glue.function("dsv41_image_split") catch null;
+@@ -1052,6 +1060,10 @@ pub const Ops = struct {
+     pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+     pub const dsMarkovPackFp8 = glue_ops.dsMarkovPackFp8;
+     pub const dsMarkovScoresFullFp8 = glue_ops.dsMarkovScoresFullFp8;
++    pub const dsMarkovPackFp8Perm = glue_ops.dsMarkovPackFp8Perm;
++    pub const dsMarkovScoresFullFp8Hv = glue_ops.dsMarkovScoresFullFp8Hv;
++    pub const dsConcatHv = glue_ops.dsConcatHv;
++    pub const dsCandsRemapPerm = glue_ops.dsCandsRemapPerm;
+     pub const visionFill = glue_ops.visionFill;
+     pub const imageKeep = glue_ops.imageKeep;
+     pub const imageSplit = glue_ops.imageSplit;
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 9f2defb1..7b95532e 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -43,17 +43,20 @@ pub const Functions = struct {
+         top2_fin: cuda.Function,
+         top2_merge: cuda.Function,
+         conf_finalize: cuda.Function,
++        top2_chunk_hv: ?cuda.Function = null,
+     };
+ 
+     pub const FullNuc = struct {
+         nuc_chunk: cuda.Function,
+         nuc_fin: cuda.Function,
+         nuc_merge: cuda.Function,
++        nuc_chunk_hv: ?cuda.Function = null,
+     };
+ 
+     pub const FullTopk = struct {
+         topk_local: cuda.Function,
+         topk_merge: cuda.Function,
++        topk_local_hv: ?cuda.Function = null,
+     };
+ 
+     pub const ds_topk_small: usize = 24;
+@@ -229,6 +232,7 @@ pub const Functions = struct {
+             .top2_fin = fcs[1],
+             .top2_merge = fcs[2],
+             .conf_finalize = fcs[3],
++            .top2_chunk_hv = m.function("dsv41_ds_gumbel_top2_chunk_hv") catch null,
+         };
+         var fns_nuc: [3]cuda.Function = undefined;
+         var fn_ok = true;
+@@ -242,10 +246,15 @@ pub const Functions = struct {
+             .nuc_chunk = fns_nuc[0],
+             .nuc_fin = fns_nuc[1],
+             .nuc_merge = fns_nuc[2],
++            .nuc_chunk_hv = m.function("dsv41_ds_nuc64_chunk_hv") catch null,
+         };
+         if (m.function("dsv41_ds_topk_local") catch null) |fl| {
+             if (m.function("dsv41_ds_topk_merge") catch null) |fm| {
+-                f.full_topk = .{ .topk_local = fl, .topk_merge = fm };
++                f.full_topk = .{
++                    .topk_local = fl,
++                    .topk_merge = fm,
++                    .topk_local_hv = m.function("dsv41_ds_topk_local_hv") catch null,
++                };
+             }
+         }
+         var nfs: [5]cuda.Function = undefined;
+@@ -842,6 +851,81 @@ pub const Functions = struct {
+         try cuda.launch.launch(ft.topk_local, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    pub fn dsGumbelTop2LocalHv(f: *const Functions, s: cuda.Stream, scores: u64, V_stride: usize, V_hot: usize, chunk_sz: usize, cold_on_dev: u64, perm: u64, S: usize, width: usize, step_i: usize, row_pos: u64, sparams: u64, part: u64, out: u64) !void {
++        const fc = f.full_chain orelse return error.NoFullChain;
++        const fn_hv = fc.top2_chunk_hv orelse return error.NoFullChain;
++        const chunks = std.math.divCeil(usize, V_stride, chunk_sz) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(scores);
++            args.add(@as(c_int, @intCast(V_stride)));
++            args.add(@as(c_int, @intCast(V_hot)));
++            args.add(@as(c_int, @intCast(chunk_sz)));
++            args.add(cold_on_dev);
++            args.add(perm);
++            args.add(@as(c_int, @intCast(width)));
++            args.add(@as(c_int, @intCast(step_i)));
++            args.add(row_pos);
++            args.add(sparams);
++            args.add(part);
++            try cuda.launch.launch(fn_hv, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(out);
++        try cuda.launch.launch(fc.top2_fin, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn dsNuc64LocalHv(f: *const Functions, s: cuda.Stream, scores: u64, V_stride: usize, V_hot: usize, chunk_sz: usize, cold_on_dev: u64, perm: u64, S: usize, width: usize, step_i: usize, row_pos: u64, sparams: u64, part: u64, out: u64) !void {
++        const fn_nuc = f.full_nuc orelse return error.NoFullNuc;
++        const fn_hv = fn_nuc.nuc_chunk_hv orelse return error.NoFullNuc;
++        const chunks = std.math.divCeil(usize, V_stride, chunk_sz) catch unreachable;
++        if (chunks == 0 or chunks > ds_nuc_max_chunks) return error.Shape;
++        {
++            var args: cuda.Args = .{};
++            args.add(scores);
++            args.add(@as(c_int, @intCast(V_stride)));
++            args.add(@as(c_int, @intCast(V_hot)));
++            args.add(@as(c_int, @intCast(chunk_sz)));
++            args.add(cold_on_dev);
++            args.add(perm);
++            args.add(@as(c_int, @intCast(width)));
++            args.add(@as(c_int, @intCast(step_i)));
++            args.add(row_pos);
++            args.add(sparams);
++            args.add(part);
++            try cuda.launch.launch(fn_hv, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(sparams);
++        args.add(out);
++        try cuda.launch.launch(fn_nuc.nuc_fin, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn dsTopkLocalHv(f: *const Functions, s: cuda.Stream, scores: u64, V_stride: usize, V_hot: usize, chunk_sz: usize, cold_on_dev: u64, perm: u64, S: usize, k_out: usize, part: u64, cnt: u64, out: u64) !void {
++        const ft = f.full_topk orelse return error.NoFullNuc;
++        const fn_hv = ft.topk_local_hv orelse return error.NoFullNuc;
++        const chunks = std.math.divCeil(usize, V_stride, chunk_sz) catch unreachable;
++        if (chunks == 0 or chunks > ds_nuc_max_chunks or k_out == 0 or k_out > ds_topk_max) return error.Shape;
++        var args: cuda.Args = .{};
++        args.add(scores);
++        args.add(@as(c_int, @intCast(V_stride)));
++        args.add(@as(c_int, @intCast(V_hot)));
++        args.add(@as(c_int, @intCast(chunk_sz)));
++        args.add(cold_on_dev);
++        args.add(perm);
++        args.add(@as(c_int, @intCast(k_out)));
++        args.add(part);
++        args.add(cnt);
++        args.add(out);
++        try cuda.launch.launch(fn_hv, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++    }
++
+     pub fn dsTopkMerge(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, S: usize, k_out: usize, width: usize, step_i: usize, row_pos: u64, sparams: u64, out_tok: u64, out_margin: u64) !void {
+         const ft = f.full_topk orelse return error.NoFullNuc;
+         var args: cuda.Args = .{};
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 68732b32..398f472d 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -338,6 +338,7 @@ pub const Served = struct {
+             "TF_DSV41_BUCKET_VERIFY",
+             "TF_DSV41_SHORT_IDX_SKIP",
+             "TF_DSV41_DS_HEAD",
++            "TF_DSV41_DS_HEAD_COLD",
+         };
+         for (keys) |k| {
+             h.update(k);
+-- 
+2.43.0
+

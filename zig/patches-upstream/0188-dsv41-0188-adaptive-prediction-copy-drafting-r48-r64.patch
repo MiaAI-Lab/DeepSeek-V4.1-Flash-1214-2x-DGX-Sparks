@@ -1,0 +1,255 @@
+From b09b2ca63a6b76f5cdfcd28f38d115ceaea9ac56 Mon Sep 17 00:00:00 2001
+From: TensorFold Dev <dev@tensorfold.local>
+Date: Thu, 31 Dec 2026 07:28:48 +0200
+Subject: [PATCH 2/2] dsv41(0188): adaptive prediction copy-drafting R=48
+ default (R=64 opt-in) with chunked DSpark ingest
+
+---
+ zig/src/families/deepseek_v41/draft/costs.zig |  3 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  2 +-
+ .../families/deepseek_v41/draft/lookup.zig    | 67 +++++++++++++++++--
+ .../families/deepseek_v41/dspark_slots.zig    |  6 +-
+ .../deepseek_v41/dspark_slots_ingest.zig      | 17 +++--
+ zig/src/families/deepseek_v41/rowtab.zig      |  6 +-
+ .../families/deepseek_v41/serve_engine.zig    |  2 +-
+ zig/src/families/deepseek_v41/serve_lanes.zig |  2 +-
+ 8 files changed, 84 insertions(+), 21 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/costs.zig b/zig/src/families/deepseek_v41/draft/costs.zig
+index d9a7a764..118e4c5a 100644
+--- a/zig/src/families/deepseek_v41/draft/costs.zig
++++ b/zig/src/families/deepseek_v41/draft/costs.zig
+@@ -4,7 +4,8 @@ const Allocator = std.mem.Allocator;
+ 
+ pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+ pub const slot_rows = 16; // a slot's ordinary decode window / verify_multi calib width (MAX_ROWS)
+-pub const copy_rows = 32; // 0173: high-confidence C=1 prediction copy-drafting window cap (reuses R=32 row bucket)
++pub const copy_rows = 48; // 0188: default C=1 prediction copy-drafting window cap (reuses R=48 row bucket)
++pub const copy_rows_max = 64; // 0188: maximum opt-in C=1 prediction copy-drafting window cap (R=64 bucket)
+ pub const max_draft_slots = 4; // reachable D[S, W] draft table width (S = 1..4)
+ pub const max_draft_widths = 6; // indexed by width W = 1..5
+ pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index a1dfdaff..805bdebc 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -140,7 +140,7 @@ pub const Lanes = struct {
+     pub fn model(x: *Lanes, arena: Allocator, batch_rows: u32) !lanes.Model {
+         x.policy.depth.forward_rows = batch_rows;
+         const v = x.policy.depth.costs.verify;
+-        const win_max: u32 = if (@import("lookup.zig").copyR32Enabled()) costs_mod.copy_rows else costs_mod.slot_rows;
++        const win_max: u32 = @import("lookup.zig").copyMaxRows();
+         const window = try arena.alloc(lanes.config.Cost, @min(v.len, win_max));
+         for (window, 0..) |*w, i| w.* = .{ .width = @intCast(i + 1), .ms = v[i] };
+         const shared = try arena.alloc(lanes.config.Cost, @min(v.len, batch_rows));
+diff --git a/zig/src/families/deepseek_v41/draft/lookup.zig b/zig/src/families/deepseek_v41/draft/lookup.zig
+index cafb59ad..8ce99d38 100644
+--- a/zig/src/families/deepseek_v41/draft/lookup.zig
++++ b/zig/src/families/deepseek_v41/draft/lookup.zig
+@@ -26,9 +26,9 @@ pub const vbase: u32 = 1 << 24;
+ /// OpenAI `prediction` boundary sentinel (>= vbase, so proposeRanked stops cleanly before it; 0072).
+ pub const pred_sep: u32 = vbase + 1;
+ pub const max_rows = depth.slot_rows; // 16
+-pub const copy_max_rows = costs_mod.copy_rows; // 32 (0173: high-confidence prediction copy windows)
++pub const copy_max_rows = costs_mod.copy_rows_max; // 64 (0188: max stack cap for prediction copy windows)
+ 
+-/// 0173: toggleable R=32 prediction copy windows (default on; TF_DSV41_COPY_R32=0 reverts to R=16).
++/// 0173/0188: toggleable >16 prediction copy windows (default on; TF_DSV41_COPY_R32=0 reverts to R=16).
+ pub fn copyR32Enabled() bool {
+     const raw = std.c.getenv("TF_DSV41_COPY_R32") orelse return true;
+     const s = std.mem.span(raw);
+@@ -36,6 +36,19 @@ pub fn copyR32Enabled() bool {
+     return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
+ }
+ 
++/// 0188: C=1 prediction copy window cap (default 48; TF_DSV41_COPY_MAX_ROWS=16|32|48|64, TF_DSV41_COPY_R32=0 -> 16).
++pub fn copyMaxRows() u32 {
++    if (!copyR32Enabled()) return costs_mod.slot_rows;
++    const raw = std.c.getenv("TF_DSV41_COPY_MAX_ROWS") orelse return costs_mod.copy_rows;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return costs_mod.copy_rows;
++    const parsed = std.fmt.parseInt(u32, s, 10) catch return costs_mod.copy_rows;
++    if (parsed <= costs_mod.slot_rows) return costs_mod.slot_rows;
++    if (parsed <= 32) return 32;
++    if (parsed <= 48) return 48;
++    return costs_mod.copy_rows_max;
++}
++
+ pub fn bandOf(length: i64) usize {
+     var b: usize = 0;
+     for (bands, 0..) |x, i| if (length >= x.least) {
+@@ -393,8 +406,10 @@ pub const Planner = struct {
+         r.out.clearRetainingCapacity();
+         if (!drafts or room <= 0) return &.{};
+         if (p.set.lookup) {
+-            const allow_r32 = copyR32Enabled() and p.set.copy_drafter and r.prompt_offset > 0 and r.copy_streak >= 2 and p.costs.verify.len >= copy_max_rows;
+-            const eff_max: i64 = if (allow_r32) copy_max_rows else p.set.max_rows;
++            const cfg_copy_max = copyMaxRows();
++            const streak_cap: u32 = if (r.copy_streak >= 3) cfg_copy_max else @min(32, cfg_copy_max);
++            const allow_wide = cfg_copy_max > costs_mod.slot_rows and p.set.copy_drafter and r.prompt_offset > 0 and r.copy_streak >= 2 and p.costs.verify.len >= streak_cap;
++            const eff_max: i64 = if (allow_wide) @intCast(streak_cap) else p.set.max_rows;
+             const cap: usize = @intCast(@min(eff_max - 1, room));
+             const count: usize = if (p.set.copy_drafter and !r.doubled) @min(cap, initial_offer) else cap;
+             var length = if (p.set.copy_drafter)
+@@ -445,8 +460,8 @@ pub const Planner = struct {
+                 for (qs[0..ds.len]) |*x| x.* = q_eff;
+                 const rate = p.altRate(r);
+                 var best = depth.bestK(qs[0..@min(ds.len, @as(usize, @intCast(p.set.max_rows - 1)))], p.costs.verify, rate, 1);
+-                // 0173: when prediction copy streak unlocked >15 drafts, pick k maximizing measured copy tok/s E(k)/(verify[k]+fixed).
+-                if (allow_r32 and b >= 2 and ds.len > @as(usize, @intCast(p.set.max_rows - 1))) {
++                // 0173/0188: when prediction copy streak unlocked >15 drafts, pick k maximizing measured copy tok/s E(k)/(verify[k]+fixed).
++                if (allow_wide and b >= 2 and ds.len > @as(usize, @intCast(p.set.max_rows - 1))) {
+                     const fixed_ms: f64 = 8.0;
+                     var best_k_r32: usize = best.k;
+                     var best_tps: f64 = 0.0;
+@@ -664,3 +679,43 @@ test "lookup plan: wired JsonCopy drafts across JSON-escape splits and beats sho
+     try pl.observe(&r, ds.len + 1, ds.len, expected[0..ds.len]);
+     try std.testing.expect(!r.last_json);
+ }
++
++test "lookup plan: 0188 prediction streak ramps 8 -> 16 -> 32 -> 48 and demotes on divergence" {
++    const gpa = std.testing.allocator;
++    var verify: [64]f64 = undefined;
++    for (&verify, 0..) |*v, i| v.* = 22.0 + 3.0 * @as(f64, @floatFromInt(i));
++    const c: costs_mod.Costs = .{ .verify = &verify, .draft = 3.0 };
++    const pl = Planner.init(.{ .plan = true, .copy_drafter = true, .min_match = 4 }, &c, true);
++    var pred: [256]u32 = undefined;
++    for (&pred, 0..) |*x, i| x.* = @intCast(1000 + i);
++    const prompt = pred[0..20];
++    var r = try pl.startWithPrediction(gpa, prompt, &pred);
++    defer r.deinit();
++
++    // Streak 0 -> initial_offer (8)
++    const d0 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expectEqual(@as(usize, 8), d0.len);
++    try pl.observe(&r, d0.len + 1, d0.len, pred[20 .. 20 + d0.len]);
++    try std.testing.expectEqual(@as(u8, 1), r.copy_streak);
++
++    // Streak 1 -> 15 drafts (R=16)
++    const d1 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expectEqual(@as(usize, 15), d1.len);
++    try pl.observe(&r, d1.len + 1, d1.len, pred[28 .. 28 + d1.len]);
++    try std.testing.expectEqual(@as(u8, 2), r.copy_streak);
++
++    // Streak 2 -> up to 31 drafts (R=32)
++    const d2 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expect(d2.len > 15 and d2.len <= 31);
++    try pl.observe(&r, d2.len + 1, d2.len, pred[43 .. 43 + d2.len]);
++    try std.testing.expectEqual(@as(u8, 3), r.copy_streak);
++
++    // Streak 3 -> up to 47 drafts (R=48)
++    const d3 = try pl.window(&r, 200, true, &.{});
++    try std.testing.expect(d3.len > 31 and d3.len <= 47);
++
++    // Divergence demotes immediately back to streak 0 (<= 8)
++    try pl.observe(&r, d3.len + 1, 2, &.{ 99999, 99998, 99997 });
++    try std.testing.expectEqual(@as(u8, 0), r.copy_streak);
++    try std.testing.expect(!r.doubled);
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 10d9925d..f46f6a09 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -156,9 +156,9 @@ pub const SlotPass = struct {
+             const cg = @min(@min(nslots, 4), narrowGroup(nslots, 3));
+             for (1..cg + 1) |k| try p.add(try emit.emitPassSlotsCompact(a, f.cfg, f.widths, f.opts, 3, 2, @intCast(k), nslots));
+         }
+-        // the overlapped ingests' own scratch, at a row window's most rows a slot
++        // the overlapped ingests' own scratch, at DSpark's per-slot ingest cap (32)
+         const ovl = try overlapFromEnv();
+-        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
++        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.dspark_ingest_max, 0, .{ .ring_slots = nslots })));
+         // the batched projection at a row window's most rows; the check's one-slot projections on their own roles
+         const bp = try batchProjFromEnv();
+         if (bp != .off) {
+@@ -166,7 +166,7 @@ pub const SlotPass = struct {
+             try p.add(pj);
+             if (ovl) try p.add(try emit.sideRoles(a, pj));
+         }
+-        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, "w.taps"), "w.chk."));
++        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.dspark_ingest_max, 0, "w.taps"), "w.chk."));
+     }
+ 
+     /// On every rank after the one-slot pass and the row windows (`prev`: the forward's extension so far, slots').
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index 5fc67339..2c920e24 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -79,8 +79,8 @@ pub fn projCheck(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
+     const D: usize = x.f.cfg.hidden;
+     const mx = r.addressOf(if (prefix != null) "w.ovl.w.ds.mx" else "w.ds.mx") orelse return error.Unbound;
+     const chk = r.addressOf("w.chk.w.ds.mx") orelse return error.Unbound;
+-    const got = try a.alloc(u16, rowtab.seg_max * D);
+-    const want = try a.alloc(u16, rowtab.seg_max * D);
++    const got = try a.alloc(u16, rowtab.dspark_ingest_max * D);
++    const want = try a.alloc(u16, rowtab.dspark_ingest_max * D);
+     var ok = true;
+     for (slots) |sl| {
+         const pd = b.pend[sl].?;
+@@ -129,11 +129,16 @@ pub fn ingest(p: *anyopaque, slot: u32, start: u64, taps: iface.Taps, rws: []con
+     if (taps.map != null) return error.NotAPrefix; // trees are refused with several slots (batch.zig)
+     // a device-launched round already ingested this slot's window rows (afterPick): the same rows, positions
+     if (x.dl) |dl| if (rws[0] == 0 and std.mem.indexOfScalar(u32, dl.slots[0..dl.k], slot) != null) if (x.bat.?.pend[slot]) |pd| if (pd.start == start and rws.len <= pd.n) return;
+-    const n: u32 = @intCast(rws.len);
+     const r = x.f.runner;
+-    const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[0], n, x.one.ingest_rows, r.addressOf("w.taps") orelse return error.Unbound, x.stash);
+-    try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start), at.src, at.skip, n });
+-    try x.doIngest(slot, start, at, n);
++    const taps_base = r.addressOf("w.taps") orelse return error.Unbound;
++    var off: usize = 0;
++    while (off < rws.len) {
++        const chunk: u32 = @intCast(@min(rws.len - off, x.one.ingest_rows));
++        const at = try rows.locate(taps.address, taps.rows, 2 * @as(u64, taps.stride), rws[off], chunk, x.one.ingest_rows, taps_base, x.stash);
++        try x.sendOp(&.{ rows.op_ingest, slot, @intCast(start + off), at.src, at.skip, chunk });
++        try x.doIngest(slot, start + off, at, chunk);
++        off += chunk;
++    }
+ }
+ 
+ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !void {
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 8050481a..37308114 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -3,8 +3,10 @@
+ const std = @import("std");
+ 
+ pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
+-/// rows a slot's window holds at most (0173: widened from 16 to 32 for C=1 prediction copy windows; calib slot_rows stays 16)
+-pub const seg_max = 32;
++/// rows a slot's window holds at most (0188: widened to 64 for C=1 prediction copy windows; calib slot_rows stays 16)
++pub const seg_max = 64;
++/// max rows for DSpark overlapped ingest scratch (keeps DSpark side-stream buffers at 32 rows; wider windows chunk ingest)
++pub const dspark_ingest_max = 32;
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+ pub const ncol = 6;
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 398f472d..c46c1eb3 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -152,7 +152,7 @@ pub const Served = struct {
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        const win_max: u32 = if (lookup.copyR32Enabled()) costs_mod.copy_rows else costs_mod.slot_rows;
++        const win_max: u32 = lookup.copyMaxRows();
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+         // Table pricing keeps HTTP == CLI replay; lane allocation and TF_DSV41_DRAFT_TIMED enable live timing.
+diff --git a/zig/src/families/deepseek_v41/serve_lanes.zig b/zig/src/families/deepseek_v41/serve_lanes.zig
+index 17d362c8..2ed2d647 100644
+--- a/zig/src/families/deepseek_v41/serve_lanes.zig
++++ b/zig/src/families/deepseek_v41/serve_lanes.zig
+@@ -166,7 +166,7 @@ pub const Served = struct {
+         const trees = if (dspark_on) backend.trees orelse try tree.Settings.fromEnv() else tree.Settings{};
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = backend.shape, .slots = backend.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettingsFor(&calib_env.env, backend.shape.block), .spec = if (dspark_on) try spec.Settings.fromEnvOr2(backend.spec_default, backend.spec_nucleus_default) else .{}, .plain_streams_default = 3, .steps = backend.steps, .step_rows = backend.prefill_step });
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+-        const win_max: u32 = if (lookup.copyR32Enabled()) costs_mod.copy_rows else costs_mod.slot_rows;
++        const win_max: u32 = lookup.copyMaxRows();
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+         s.x.policy.depth.forward_rows = backend.forward_rows;
+         // drafts sized from cost tables, not the wall clock, so HTTP == CLI replay (TF_DSV41_DRAFT_TIMED=1: measured)
+-- 
+2.43.0
+

@@ -1,0 +1,58 @@
+From 4abbad940ac7e9e73b15e94537c4a78243a25a70 Mon Sep 17 00:00:00 2001
+From: opt <opt@local>
+Date: Wed, 30 Dec 2026 10:56:08 +0200
+Subject: [PATCH] dsv41-0176: unified (W2/J2, W3/J2, W3/J3) draft width policy
+ and S=3 R=13..15 calib
+
+---
+ zig/src/families/deepseek_v41/calib_gpu.zig   |  2 +-
+ zig/src/families/deepseek_v41/draft/depth.zig | 20 +++++++++++++------
+ 2 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index be3592d6..6697abcd 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -289,7 +289,7 @@ fn measureSampledMatrices(
+     const v_spec = [_]VCell{
+         .{ .s = 1, .r = 1 }, .{ .s = 1, .r = 2 }, .{ .s = 1, .r = 3 }, .{ .s = 1, .r = 4 }, .{ .s = 1, .r = 5 }, .{ .s = 1, .r = 6 },
+         .{ .s = 2, .r = 2 }, .{ .s = 2, .r = 3 }, .{ .s = 2, .r = 4 }, .{ .s = 2, .r = 6 }, .{ .s = 2, .r = 8 }, .{ .s = 2, .r = 9 }, .{ .s = 2, .r = 10 }, .{ .s = 2, .r = 11 }, .{ .s = 2, .r = 12 },
+-        .{ .s = 3, .r = 3 }, .{ .s = 3, .r = 6 }, .{ .s = 3, .r = 8 }, .{ .s = 3, .r = 9 }, .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 16 },
++        .{ .s = 3, .r = 3 }, .{ .s = 3, .r = 6 }, .{ .s = 3, .r = 8 }, .{ .s = 3, .r = 9 }, .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 13 }, .{ .s = 3, .r = 14 }, .{ .s = 3, .r = 15 }, .{ .s = 3, .r = 16 },
+         .{ .s = 4, .r = 4 }, .{ .s = 4, .r = 6 }, .{ .s = 4, .r = 7 }, .{ .s = 4, .r = 8 }, .{ .s = 4, .r = 9 }, .{ .s = 4, .r = 10 }, .{ .s = 4, .r = 11 }, .{ .s = 4, .r = 12 }, .{ .s = 4, .r = 13 }, .{ .s = 4, .r = 14 }, .{ .s = 4, .r = 15 }, .{ .s = 4, .r = 16 },
+     };
+     var v_cells: [v_spec.len]VCell = undefined;
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 2c060d15..a04a5a04 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -399,15 +399,23 @@ pub const Depth = struct {
+                 best_u = u;
+             }
+         }
++        // 0176: unified (W2/J2, W3/J2, W3/J3) portfolio scoring so cheaper W=2 never starves W=3 J=3 on code.
++        if (adapt_j and std.mem.indexOfScalar(u32, cands_buf[0..nc], 3) != null) {
++            const u_j3 = d.evalWidthUtilityJ(S, qmat[0..S], 3, 3, true, 0.45);
++            if (u_j3 >= best_u * 1.02) {
++                d.last_round_width = 3;
++                if (3 < d.diag_w_picks.len) d.diag_w_picks[3] += 1;
++                if (3 == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++                return 3 | (@as(u32, 3) << 8);
++            }
++            d.last_round_width = best_w;
++            if (best_w < d.diag_w_picks.len) d.diag_w_picks[best_w] += 1;
++            if (best_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++            return if (best_w == 3) (3 | (@as(u32, 2) << 8)) else best_w;
++        }
+         d.last_round_width = best_w;
+         if (best_w < d.diag_w_picks.len) d.diag_w_picks[best_w] += 1;
+         if (best_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
+-        if (adapt_j and best_w == 3) {
+-            const u_j2 = d.evalWidthUtilityJ(S, qmat[0..S], 3, 2, true, 0.0);
+-            const u_j3 = d.evalWidthUtilityJ(S, qmat[0..S], 3, 3, true, 0.45);
+-            const chosen_j: u32 = if (u_j3 >= u_j2 * 1.02) 3 else 2;
+-            return best_w | (chosen_j << 8);
+-        }
+         return best_w;
+     }
+ 

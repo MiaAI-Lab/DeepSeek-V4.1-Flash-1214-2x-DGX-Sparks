@@ -325,6 +325,7 @@ done
 check_runtime_memory_knobs
 check_session_disk_knobs
 check_prepared_knobs
+check_prompt_split_knobs
 # Rank 0 reads the draft cost table from its /cache mount. Check it before stopping a live pair.
 if [[ -n "$CALIB_FILE" && "${CALIB,,}" != measure && "${CALIB,,}" != default ]]; then
   [[ "$CALIB_FILE" == /cache/* && "$CALIB_FILE/" != */../* && "$CALIB_FILE" != *[[:cntrl:]]* ]] || \
@@ -354,6 +355,21 @@ done
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
 [[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
 [[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
+roce_wfe="${ROCE_WFE:-${TF_TP_ROCE_WFE:-}}"
+[[ -z "$roce_wfe" || "$roce_wfe" =~ ^(0|1)$ ]] || die "ROCE_WFE must be 0 or 1, not $roce_wfe"
+roce_wfe_spin="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
+[[ -z "$roce_wfe_spin" || "$roce_wfe_spin" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "ROCE_WFE_SPIN must be a non-negative integer, not $roce_wfe_spin"
+kv_fp4="${KV_FP4:-${TF_DSV41_KV_FP4:-}}"
+[[ -z "$kv_fp4" || "$kv_fp4" =~ ^(0|1)$ ]] || die "KV_FP4 must be 0 or 1, not $kv_fp4"
+engram_async="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-}}"
+[[ -z "$engram_async" || "$engram_async" =~ ^(0|1)$ ]] || die "ENGRAM_ASYNC must be 0 or 1, not $engram_async"
+engram_trace="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-}}"
+[[ -z "$engram_trace" || "$engram_trace" =~ ^(0|1)$ ]] || die "ENGRAM_TRACE must be 0 or 1, not $engram_trace"
+engram_lanes="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
+[[ -z "$engram_lanes" || "$engram_lanes" =~ ^[1-8]$ ]] || die "ENGRAM_IO_LANES must be 1 to 8, not $engram_lanes"
+engram_depth="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
+[[ -z "$engram_depth" || "$engram_depth" =~ ^(128|256|512|1024|2048|4096)$ ]] || die "ENGRAM_IO_DEPTH must be 128, 256, 512, 1024, 2048, or 4096, not $engram_depth"
+[[ "$DROP_CACHES" =~ ^(auto|0|1)$ ]] || die "DROP_CACHES must be auto, 0, or 1, not $DROP_CACHES"
 [[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
 engram_x8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
 [[ "$engram_x8" =~ ^(0|1)$ ]] || die "ENGRAM_X8 must be 0 or 1, not $engram_x8"
@@ -461,7 +477,13 @@ log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
 for r in 0 1; do
   log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
 done
-log "Memory guardrails: pool=$POOL_TOKENS tokens (context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / ws=${PF_WS_FLOOR_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} programs_max=${PROGRAMS_MAX}${DRAFT_GRAPHS_MAX:+ draft_graphs_max=$DRAFT_GRAPHS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+_kv_fmt="fp8"
+[[ "${KV_FP4:-${TF_DSV41_KV_FP4:-0}}" != 1 ]] || _kv_fmt="fp4"
+_kv_gib=$(kv_pool_gib)
+log "Memory guardrails: pool=$POOL_TOKENS tokens (${_kv_fmt}, ~${_kv_gib} GiB/rank, context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / ws=${PF_WS_FLOOR_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} programs_max=${PROGRAMS_MAX}${DRAFT_GRAPHS_MAX:+ draft_graphs_max=$DRAFT_GRAPHS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+if [[ "$_kv_fmt" == fp4 ]] && (( POOL_TOKENS > 2359296 )); then
+  warn "POOL_TOKENS=$POOL_TOKENS with KV_FP4=1 (~${_kv_gib} GiB/rank) may leave <5.0 GiB worst serving MemAvailable on rank 0; 2359296 (~2.83 GiB/rank, +50% KV) is the qualified GB10 profile."
+fi
 if (( _POOL_TOKENS_DEFAULTED && CONTEXT < 1048576 )); then
   _suggested_pool=$(( ((CONTEXT + 511) / 512) * 512 * PARALLEL ))
   warn "CONTEXT=$CONTEXT limits each stream, but the shared KV pool is still POOL_TOKENS=$POOL_TOKENS."
@@ -769,6 +791,44 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
     fi
   done
   unset _ahost _ares _astatus _amib _asize _aver
+fi
+
+gb10_prelaunch_mem_hygiene() {
+  local before after sw dropped=0
+  before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")
+  if [[ "$DROP_CACHES" != 0 ]]; then
+    sync 2>/dev/null || true
+    if [[ -w /proc/sys/vm/drop_caches ]]; then
+      if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then dropped=1; fi
+    elif command -v sudo >/dev/null 2>&1; then
+      if sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null; then dropped=1; fi
+    fi
+  fi
+  after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  echo "$dropped $before $after $sw"
+}
+
+if (( ! DRY )) && [[ "$DROP_CACHES" != 0 ]]; then
+  for r in 0 1; do
+    if (( r == 0 )); then
+      _mhost="this node"
+      _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ?"
+    else
+      _mhost="$(worker_host 1)"
+      _mres=$(worker 1 "$(declare -f gb10_prelaunch_mem_hygiene); DROP_CACHES=$(printf '%q' "$DROP_CACHES") gb10_prelaunch_mem_hygiene" 2>/dev/null) || _mres="0 ? ? ?"
+    fi
+    read -r _mdrop _mbef _maft _msw <<< "$_mres"
+    if [[ "$_mdrop" == 1 ]]; then
+      log "GB10 page-cache flush: rank $r ($_mhost): MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw})"
+    elif [[ "$DROP_CACHES" == 1 ]]; then
+      warn "GB10 page-cache flush: rank $r ($_mhost) skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw})"
+    fi
+    if [[ "$_msw" =~ ^[0-9]+$ ]] && (( _msw > 10 )); then
+      warn "GB10 unified memory: rank $r ($_mhost) has vm.swappiness=$_msw (>10); set vm.swappiness=1 to prevent swap thrashing"
+    fi
+  done
+  unset _mhost _mres _mdrop _mbef _maft _msw
 fi
 
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"

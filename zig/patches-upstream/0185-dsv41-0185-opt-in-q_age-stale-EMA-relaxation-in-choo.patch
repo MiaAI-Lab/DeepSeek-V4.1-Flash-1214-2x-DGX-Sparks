@@ -1,0 +1,134 @@
+From 89f7f9de8c41b6bad2d504dc9e0dd38ffd0a460f Mon Sep 17 00:00:00 2001
+From: Neon <neon@spark7>
+Date: Thu, 31 Dec 2026 05:20:04 +0200
+Subject: [PATCH 185/186] dsv41: 0185 opt-in q_age stale-EMA relaxation in
+ chooseDraftWidth (TF_DSV41_Q_DECAY)
+
+---
+ .../families/deepseek_v41/draft/calib_env.zig |  1 +
+ zig/src/families/deepseek_v41/draft/depth.zig | 41 ++++++++++++++++++-
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 4 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 3f7145b1..c3acc39f 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -251,6 +251,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.emit_j = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_EMIT_J", get("TF_DSV41_DSPARK_EMIT_J"), 0);
+     s.ds_compact = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT", get("TF_DSV41_DS_COMPACT"), true);
+     s.ds_compact_adapt = try @import("sys").environment.value(bool, "TF_DSV41_DS_COMPACT_ADAPT", get("TF_DSV41_DS_COMPACT_ADAPT"), false);
++    s.q_decay = try @import("sys").environment.value(bool, "TF_DSV41_Q_DECAY", get("TF_DSV41_Q_DECAY"), false);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index a04a5a04..a8e04ea2 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -33,6 +33,7 @@ pub const Settings = struct {
+     emit_j: u32 = 0, // TF_DSV41_DSPARK_EMIT_J: decoupled FULL emission depth J (0 => J==W, else min(J,W))
+     ds_compact: bool = true, // TF_DSV41_DS_COMPACT: post-final-attention W=3->J=2 compaction at S>=3
+     ds_compact_adapt: bool = false, // TF_DSV41_DS_COMPACT_ADAPT: per-round adaptive J=2/J=3 on W=3 S>=3
++    q_decay: bool = false, // TF_DSV41_Q_DECAY: relax stale unobserved tail q_ema entries toward live extrapolation
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -108,6 +109,7 @@ pub const Slot = struct {
+     /// Causal per-position calibrated acceptance EMA for aggregate width economics U(W).
+     q_ema: [5]f64 = .{ 0.65, 0.55, 0.48, 0.42, 0.38 },
+     q_seen: [5]bool = @splat(false),
++    q_age: [5]u32 = @splat(0),
+ 
+     fn noteQs(st: *Slot, qs: []const f64) void {
+         const lim = @min(qs.len, st.q_ema.len);
+@@ -115,6 +117,10 @@ pub const Slot = struct {
+             const q = @min(@max(qs[j], 0.0), calib.q_max);
+             st.q_ema[j] = if (st.q_seen[j]) 0.70 * st.q_ema[j] + 0.30 * q else q;
+             st.q_seen[j] = true;
++            st.q_age[j] = 0;
++        }
++        for (lim..st.q_ema.len) |j| {
++            if (st.q_seen[j] and st.q_age[j] < 32) st.q_age[j] += 1;
+         }
+     }
+ 
+@@ -375,12 +381,19 @@ pub const Depth = struct {
+             const cal = d.calForConst(sm);
+             for (0..cap_w) |j| {
+                 if (st_opt) |st| {
+-                    if (st.q_seen[j]) {
++                    if (st.q_seen[j] and (!d.set.q_decay or j == 0 or st.q_age[j] == 0)) {
+                         qmat[si][j] = st.q_ema[j];
+                     } else if (j > 0) {
+                         const f_prev = @max(cal.factor(j - 1), 0.1);
+                         const f_cur = cal.factor(j);
+-                        qmat[si][j] = @min(@max(qmat[si][j - 1] * @min(f_cur / f_prev, tail_cap), 0.05), calib.q_max);
++                        const ratio = if (d.set.q_decay) @min(@max(f_cur / f_prev, 0.85), tail_cap) else @min(f_cur / f_prev, tail_cap);
++                        const extrap = @min(@max(qmat[si][j - 1] * ratio, 0.05), calib.q_max);
++                        if (st.q_seen[j] and d.set.q_decay) {
++                            const w_fresh = std.math.pow(f64, 0.70, @as(f64, @floatFromInt(st.q_age[j])));
++                            qmat[si][j] = w_fresh * st.q_ema[j] + (1.0 - w_fresh) * extrap;
++                        } else {
++                            qmat[si][j] = extrap;
++                        }
+                     } else {
+                         qmat[si][j] = if (sm) 0.62 else 0.78;
+                     }
+@@ -906,3 +919,27 @@ test "generalized bonus counterfactual teaches omitted pos k>=1 only on full-pre
+     try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
+     try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
+ }
++
++test "q_decay unfreezes stale tail q_ema so trapped W=3 streams escape to W=5" {
++    const gpa = std.testing.allocator;
++    var verify = [_]f64{ 23.75, 26.84, 29.69, 33.57, 35.81, 38.91 };
++    var c: Costs = .{ .verify = &verify, .draft = 3.208 };
++    c.draft_by_w[3][0] = 3.208;
++    c.draft_by_w[5][0] = 3.683;
++    var d_off = try Depth.init(gpa, c, 5, .{ .narrow_width = 3, .q_decay = false });
++    defer d_off.deinit();
++    var d_on = try Depth.init(gpa, c, 5, .{ .narrow_width = 3, .q_decay = true });
++    defer d_on.deinit();
++    const st_off = try d_off.state(0);
++    const st_on = try d_on.state(0);
++    st_off.noteQs(&.{ 0.30, 0.28, 0.26, 0.25, 0.20 });
++    st_on.noteQs(&.{ 0.30, 0.28, 0.26, 0.25, 0.20 });
++    for (0..8) |_| {
++        st_off.noteQs(&.{ 0.90, 0.88, 0.86 });
++        st_on.noteQs(&.{ 0.90, 0.88, 0.86 });
++    }
++    const w_off = d_off.chooseDraftWidth(&.{0}, &.{true}, 3, 5, 3);
++    const w_on = d_on.chooseDraftWidth(&.{0}, &.{true}, 3, 5, 3);
++    try std.testing.expectEqual(@as(u32, 3), w_off);
++    try std.testing.expectEqual(@as(u32, 5), w_on);
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index acc325dc..a4b75847 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 144, 75, 46, 58 }, counts);
++    try t.expectEqual([4]usize{ 145, 75, 46, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 5c8cc309..edcc37f6 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -181,6 +181,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+     .{ .name = "TF_DSV41_DS_COMPACT_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (per-round adaptive J=2/J=3 on W=3 S>=3 when acceptance clears +2% margin; default 0)" },
++    .{ .name = "TF_DSV41_Q_DECAY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (relax stale unobserved tail q_ema entries in chooseDraftWidth toward live extrapolated acceptance; default 0)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16 }, .forms = "0 (off), 1..6 (all), or 11..16 (backbone-only) for 0059/0181 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+-- 
+2.43.0
+

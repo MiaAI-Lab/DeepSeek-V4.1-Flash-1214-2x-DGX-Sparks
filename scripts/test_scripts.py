@@ -1964,5 +1964,78 @@ class SharedBf16PlanKnob(StartRestart):
             self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
 
 
+class WarmindKnobs(StartRestart):
+    """ROCE_WFE, ROCE_WFE_SPIN, KV_FP4, and DROP_CACHES forward and validate cleanly."""
+
+    def test_defaults_omit_opt_in_knobs(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_TP_ROCE_WFE=", out)
+        self.assertNotIn("TF_TP_ROCE_WFE_SPIN=", out)
+        self.assertNotIn("TF_DSV41_KV_FP4=", out)
+
+    def test_opt_in_knobs_forward_to_both_ranks(self):
+        code, out = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "ROCE_WFE": "1",
+            "ROCE_WFE_SPIN": "4096",
+            "KV_FP4": "1",
+            "DROP_CACHES": "0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_TP_ROCE_WFE=1"), 2, out)
+        self.assertEqual(out.count("TF_TP_ROCE_WFE_SPIN=4096"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_KV_FP4=1"), 2, out)
+
+    def test_invalid_values_fail_before_launch(self):
+        for env, expected in (
+            ({"ROCE_WFE": "2"}, "ROCE_WFE must be 0 or 1"),
+            ({"TF_TP_ROCE_WFE": "yes"}, "ROCE_WFE must be 0 or 1"),
+            ({"ROCE_WFE_SPIN": "-5"}, "ROCE_WFE_SPIN must be a non-negative integer"),
+            ({"KV_FP4": "yes"}, "KV_FP4 must be 0 or 1"),
+            ({"TF_DSV41_KV_FP4": "2"}, "KV_FP4 must be 0 or 1"),
+            ({"DROP_CACHES": "always"}, "DROP_CACHES must be auto, 0, or 1"),
+        ):
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(expected, out)
+
+    def test_engram_async_and_kv_pool_estimator(self):
+        code, out = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "ENGRAM_ASYNC": "1",
+            "ENGRAM_IO_LANES": "2",
+            "ENGRAM_IO_DEPTH": "1024",
+            "ENGRAM_TRACE": "1",
+            "KV_FP4": "1",
+            "POOL_TOKENS": "2359296",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_ASYNC=1"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_IO_LANES=2"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_IO_DEPTH=1024"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_TRACE=1"), 2, out)
+        self.assertIn("fp4, ~2.83 GiB/rank", out)
+
+        code_w, out_w = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "KV_FP4": "1",
+            "POOL_TOKENS": "3145728",
+        })
+        self.assertEqual(code_w, 0, out_w)
+        self.assertIn("may leave <5.0 GiB", out_w)
+
+        for env, expected in (
+            ({"ENGRAM_ASYNC": "2"}, "ENGRAM_ASYNC must be 0 or 1"),
+            ({"ENGRAM_IO_LANES": "9"}, "ENGRAM_IO_LANES must be 1 to 8"),
+            ({"ENGRAM_IO_DEPTH": "300"}, "ENGRAM_IO_DEPTH must be"),
+        ):
+            with self.subTest(env=env):
+                c2, o2 = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertNotEqual(c2, 0, o2)
+                self.assertIn(expected, o2)
+
+
 if __name__ == "__main__":
     unittest.main()

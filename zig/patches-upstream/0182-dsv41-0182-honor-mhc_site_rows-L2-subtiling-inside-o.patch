@@ -1,0 +1,141 @@
+From 6e779f0bcbbff704b74a7c46c425a42c8a53295e Mon Sep 17 00:00:00 2001
+From: Antigravity <ag@local>
+Date: Wed, 30 Dec 2026 18:21:16 +0200
+Subject: [PATCH] dsv41: 0182 honor MHC_SITE_ROWS L2 sub-tiling inside
+ overlapped sitePieces and pin L.mhc.part/c at offset 0
+
+---
+ .../deepseek_v41/block_prefill_mhc.zig        | 45 +++++++++-----
+ zig/src/families/deepseek_v41/pfovl_test.zig  | 59 +++++++++++++++++++
+ 2 files changed, 88 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill_mhc.zig b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+index a8fcdf31..ea903952 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_mhc.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_mhc.zig
+@@ -105,23 +105,36 @@ pub fn sitePieces(s: *Seg, L: u32, which: []const u8, k: i64, overlapped: bool)
+     while (p < k) : (p += 1) {
+         const r = pieceAt(n, k, p);
+         const m = r[1] - r[0];
+-        e.n = m;
+-        if (overlapped) {
+-            if (p + 1 < k) e.br_wait = @intCast(p + 1) else e.br_join = true;
++        // 0182: honor TF_DSV41_MHC_SITE_ROWS inside overlapped exchange pieces (PF_OVERLAP_SITE=1) so
++        // L.mhc.part + L.mhc.c stay inside GB10's 24 MiB L2 cache between site_kernel and _finish_k,
++        // and pin both intermediates at offset 0 across sub-pieces to avoid cold DRAM writeback/re-read.
++        const sub_k: i64 = if (overlapped and e.o.mhc_site_rows > 0 and m > e.o.mhc_site_rows) blk: {
++            const cand = cdiv(m, e.o.mhc_site_rows);
++            break :blk if (m >= cand * pf_rows) cand else 1;
++        } else 1;
++        var sp: i64 = 0;
++        while (sp < sub_k) : (sp += 1) {
++            const sr = if (sub_k == 1) [2]i64{ 0, m } else pieceAt(m, sub_k, sp);
++            const r0 = r[0] + sr[0];
++            const sm = sr[1] - sr[0];
++            e.n = sm;
++            if (overlapped and sp == 0) {
++                if (p + 1 < k) e.br_wait = @intCast(p + 1) else e.br_join = true;
++            }
++            const xr = try rowsOf(e, x, .bf16, r0, sm, 4 * D);
++            const nx: [3]Arg = .{ try rowsOf(e, next[0], .f32, r0, sm, 4), try rowsOf(e, next[1], .f32, r0, sm, 4), try rowsOf(e, next[2], .f32, r0, sm, 16) };
++            const pr = try e.view(part.t.role, .f32, &.{ sm, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, 0);
++            const cr = try rowsOf(e, c, .bf16, 0, sm, D);
++            try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
++                xr,                                                                          xr,
++                try e.view(g.t.role, .bf16, &.{ W, sm, D }, &.{ n * D, D, 1 }, r0 * D * 2), try rowsOf(e, prev[1], .f32, r0, sm, 4),
++                try rowsOf(e, prev[2], .f32, r0, sm, 16),                                    try rowsOf(e, prev[0], .f32, r0, sm, 4),
++                fnw,                                                                         pr,
++                cr,                                                                          if (tap) |t| try e.view(t.t.role, .bf16, &.{ sm, D }, t.t.stride, t.t.offset + r0 * t.t.stride[0] * 2) else b0,
++                .{ .i = sm },                                                                .{ .i = @backingInt(moe.Mode.boundary) },
++            });
++            try s.finish(.{ L, which }, nx, nw, pr, cr, r0);
+         }
+-        const xr = try rowsOf(e, x, .bf16, r[0], m, 4 * D);
+-        const nx: [3]Arg = .{ try rowsOf(e, next[0], .f32, r[0], m, 4), try rowsOf(e, next[1], .f32, r[0], m, 4), try rowsOf(e, next[2], .f32, r[0], m, 16) };
+-        const pr = try e.view(part.t.role, .f32, &.{ m, 4, 40, 32 }, &.{ 4 * 40 * 32, 40 * 32, 32, 1 }, r[0] * 4 * 40 * 32 * 4);
+-        const cr = try rowsOf(e, c, .bf16, r[0], m, D);
+-        try e.ext("tf_dsv41_mhc_pf_v1.run", &.{
+-            xr,                                                                          xr,
+-            try e.view(g.t.role, .bf16, &.{ W, m, D }, &.{ n * D, D, 1 }, r[0] * D * 2), try rowsOf(e, prev[1], .f32, r[0], m, 4),
+-            try rowsOf(e, prev[2], .f32, r[0], m, 16),                                   try rowsOf(e, prev[0], .f32, r[0], m, 4),
+-            fnw,                                                                         pr,
+-            cr,                                                                          if (tap) |t| try e.view(t.t.role, .bf16, &.{ m, D }, t.t.stride, t.t.offset + r[0] * t.t.stride[0] * 2) else b0,
+-            .{ .i = m },                                                                 .{ .i = @backingInt(moe.Mode.boundary) },
+-        });
+-        try s.finish(.{ L, which }, nx, nw, pr, cr, r[0]);
+     }
+     e.coef = 1 - e.coef;
+ }
+diff --git a/zig/src/families/deepseek_v41/pfovl_test.zig b/zig/src/families/deepseek_v41/pfovl_test.zig
+index c6d5bda1..d6b36d6c 100644
+--- a/zig/src/families/deepseek_v41/pfovl_test.zig
++++ b/zig/src/families/deepseek_v41/pfovl_test.zig
+@@ -357,6 +357,65 @@ test "TF_DSV41_MHC_SITE_ROWS: the reader, and every boundary site in row pieces
+     }
+ }
+ 
++test "0182: PF_OVERLAP_SITE honors MHC_SITE_ROWS sub-tiling and pins L.mhc.part/c at offset 0" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(aa);
++    const layers = [_]u32{ 1, 2, 3 };
++    const D: i64 = cfg.hidden;
++    const base: block.Options = .{ .world = 2, .branches = true, .gm_v2 = .one, .pf_overlap = 2, .pf_overlap_site = true, .limit = 1 << 16, .rope_rows = (1 << 16) + 2048 };
++    for ([_]i64{ 512, 256 }) |tile| {
++        var o = base;
++        o.mhc_site_rows = tile;
++        const cs = try bp.emitPrefill(aa, &cfg, &w, o, &layers, 2048, 0, false);
++        const sub_per_site: usize = @intCast(@divExact(2048, tile));
++        const sites: usize = 2 * layers.len - 1;
++        // 1 whole site at layer 1 hc_attn + sites * sub_per_site sub-tiled boundary sites
++        try testing.expectEqual(1 + sites * sub_per_site, count(cs, "tf_dsv41_mhc_pf_v1.run"));
++        try testing.expectEqual(1 + sites * sub_per_site, count(cs, "_finish_k"));
++        const sh = try branches.shared(aa, cs);
++        for (sh) |r| {
++            const okr = std.mem.eql(u8, r, "L.part") or std.mem.eql(u8, r, "L.moe16") or std.mem.eql(u8, r, "L.recv.attn") or std.mem.eql(u8, r, "L.recv.moe");
++            try testing.expect(okr);
++        }
++        var next_row: i64 = 0;
++        var waits: usize = 0;
++        var joins: usize = 0;
++        for (cs, 0..) |c, idx| {
++            if (!std.mem.eql(u8, c.name, "tf_dsv41_mhc_pf_v1.run")) continue;
++            const R = c.args[10].arg.i;
++            if (R == 2048) continue;
++            try testing.expectEqual(tile, R);
++            try testing.expectEqual(next_row * 4 * D * 2, c.args[0].arg.t.offset);
++            try testing.expectEqual(@as(i64, 0), c.args[7].arg.t.offset); // L.mhc.part pinned at offset 0
++            try testing.expectEqual(@as(i64, 0), c.args[8].arg.t.offset); // L.mhc.c pinned at offset 0
++            if (next_row == 0) {
++                try testing.expectEqual(@as(u8, 1), c.wait);
++                try testing.expect(!c.join);
++                waits += 1;
++            } else if (next_row == 1024) {
++                try testing.expectEqual(@as(u8, 0), c.wait);
++                try testing.expect(c.join);
++                joins += 1;
++            } else {
++                try testing.expectEqual(@as(u8, 0), c.wait);
++                try testing.expect(!c.join);
++            }
++            const fin = cs[idx + 1];
++            try testing.expectEqualStrings("_finish_k", fin.name);
++            try testing.expectEqual(tile, fin.grid[0]);
++            for (fin.args) |x| if (std.mem.eql(u8, x.name, "OUT")) try testing.expectEqual(next_row * D * 2, x.arg.t.offset);
++            next_row += R;
++            if (next_row == 2048) next_row = 0;
++        }
++        try testing.expectEqual(@as(i64, 0), next_row);
++        try testing.expectEqual(sites, waits);
++        try testing.expectEqual(sites, joins);
++    }
++}
++
+ test "combine_add falls back to combine + moe_sum when hidden is not divisible by 4" {
+     const bm = @import("block_prefill_moe.zig");
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+-- 
+2.43.0
+

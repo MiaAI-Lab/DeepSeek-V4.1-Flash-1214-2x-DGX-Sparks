@@ -1,0 +1,217 @@
+From 733f145858f81962595ae5fe0b62fdf45889267d Mon Sep 17 00:00:00 2001
+From: Antigravity <ag@local>
+Date: Wed, 30 Dec 2026 16:48:36 +0200
+Subject: [PATCH] dsv41: 0181 launch high-priority tp_roce before deferred
+ proj_coef (TF_DSV41_MHC_PROJ_DEFER=6/16)
+
+---
+ zig/src/families/deepseek_v41/block.zig       | 41 ++++++++++++-------
+ zig/src/families/deepseek_v41/block_calls.zig |  1 +
+ zig/src/families/deepseek_v41/branches.zig    | 10 ++++-
+ .../families/deepseek_v41/branches_test.zig   |  2 +-
+ zig/src/families/deepseek_v41/run.zig         | 15 +++++--
+ zig/src/platform/environment_dsv41_rules.zig  |  2 +-
+ 6 files changed, 51 insertions(+), 20 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 209f03eb..93684e6a 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -278,34 +278,36 @@ pub const Emitter = struct {
+         x.defer_join = e.df_join;
+         e.df_side = false;
+         e.df_join = false;
++        var post_append: ?calls.Call = null;
+         if (e.marks == null) {
+             if ((x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) or e.df_is_proj) {
+-                try e.placeProjCoef(&x);
++                post_append = try e.placeProjCoef(&x);
+             } else if (e.o.coef_late) {
+                 try e.lateCoef(&x);
+             }
+         }
+         try e.out.append(e.a, x);
++        if (post_append) |pc| try e.out.append(e.a, pc);
+     }
+ 
+-    /// 0059: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
+-    /// Modes: 1..5 (all) or 11..15 (backbone-only): %10 => 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
+-    fn placeProjCoef(e: *Emitter, x: *const calls.Call) !void {
++    /// 0059 / 0181: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
++    /// Modes: 1..6 (all) or 11..16 (backbone-only): %10 => 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down, 6=exch-first+hi-prio/exch-first+hi-prio.
++    fn placeProjCoef(e: *Emitter, x: *calls.Call) !?calls.Call {
+         if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
+             e.df_at = e.out.items.len;
+             e.df_is_proj = true;
+             e.df_wob_at = null;
+-            return;
++            return null;
+         }
+         const at = e.df_at orelse {
+             e.df_is_proj = false;
+-            return;
++            return null;
+         };
+         const mode = e.o.mhc_proj_defer % 10;
+         if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
+         if (x.defer_join) {
+-            // Mode 4 (exch/exch) hitting defer_join before exchange (e.g. DSpark ds_compact_final): fall back to before wo_b.
+-            if (mode == 4 and e.df_which_attn) {
++            // Mode 4/6 (exch/exch) hitting defer_join before exchange (e.g. DSpark ds_compact_final): fall back to before wo_b.
++            if ((mode == 4 or mode == 6) and e.df_which_attn) {
+                 if (e.df_wob_at) |wob_idx| {
+                     if (wob_idx > at) {
+                         const c = e.out.orderedRemove(at);
+@@ -317,31 +319,42 @@ pub const Emitter = struct {
+             e.df_at = null;
+             e.df_is_proj = false;
+             e.df_wob_at = null;
+-            return;
++            return null;
+         }
+         if (mode <= 1) {
+             e.df_at = null;
+             e.df_is_proj = false;
+-            return;
++            return null;
+         }
+-        if (x.side) return; // never relocate inside a branch side-stream region
++        if (x.side) return null; // never relocate inside a branch side-stream region
+         const match: bool = if (e.df_which_attn) switch (mode) {
+             2, 5 => std.mem.eql(u8, x.name, "tf_dsv41_attn_cuda_v1.attn"),
+             3 => e.df_mark_wob,
+-            4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
++            4, 6 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+             else => false,
+         } else switch (mode) {
+-            2, 3, 4 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
++            2, 3, 4, 6 => x.glue and std.mem.startsWith(u8, x.name, "glue.exchange"),
+             5 => std.mem.eql(u8, x.name, "tf_dsv41_x3ld_epi_v1.down"),
+             else => false,
+         };
+-        if (!match) return;
++        if (!match) return null;
+         e.df_at = null;
+         e.df_is_proj = false;
+         e.df_wob_at = null;
+         const c = e.out.orderedRemove(at);
+         std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
++        if (mode == 6) {
++            // 0181: launch tp_roce FIRST on high-priority branch stream so proj_coef (160 blocks) cannot starve SM scheduling / RDMA doorbell.
++            x.defer_fork = true;
++            if (e.o.branches and e.n <= e.o.branch_rows and !x.fork and !x.join) {
++                x.fork = true;
++                x.side = true;
++                e.br_join = true;
++            }
++            return c;
++        }
+         try e.out.append(e.a, c);
++        return null;
+     }
+ 
+     /// TF_DSV41_COEF_LATE: a deferred coef launch moves to just before the next exchange of its fork region; same data.
+diff --git a/zig/src/families/deepseek_v41/block_calls.zig b/zig/src/families/deepseek_v41/block_calls.zig
+index 99765cf9..9679af5b 100644
+--- a/zig/src/families/deepseek_v41/block_calls.zig
++++ b/zig/src/families/deepseek_v41/block_calls.zig
+@@ -52,6 +52,7 @@ pub const Call = struct {
+     mark: u8 = 0, // TF_DSV41_PF_OVERLAP_SITE: on a side call, record side mark m after it
+     wait: u8 = 0, // on a main call, wait for mark m only (a `join` still waits for all)
+     defer_side: bool = false, // TF_DSV41_MHC_DEFER: an mHC coefficient launch on the deferred stream
++    defer_fork: bool = false, // 0181: record deferred stream fork before this call so a following defer_side runs concurrently
+     defer_join: bool = false, // the main stream waits for it first (the coefficients' reader)
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/branches.zig b/zig/src/families/deepseek_v41/branches.zig
+index 0f994d04..1b862827 100644
+--- a/zig/src/families/deepseek_v41/branches.zig
++++ b/zig/src/families/deepseek_v41/branches.zig
+@@ -188,16 +188,24 @@ pub fn sharedDeferred(a: std.mem.Allocator, cs: []const calls.Call) ![]const []c
+     var side_t: std.StringHashMapUnmanaged(void) = .empty;
+     var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+     var open = false;
++    var pre_fork = false;
+     for (cs) |c| {
+         if (c.defer_join) {
+             if (!open) return error.JoinWithoutFork;
+             open = false;
++            pre_fork = false;
+             side_t.clearRetainingCapacity();
+         }
++        if (c.defer_fork) {
++            if (open or pre_fork) return error.DeferredTwice;
++            pre_fork = true;
++            main_t.clearRetainingCapacity();
++        }
+         if (c.defer_side) {
+             if (open) return error.DeferredTwice; // mhc: one pending coefficient set at a time
+             open = true;
+-            main_t.clearRetainingCapacity();
++            if (!pre_fork) main_t.clearRetainingCapacity();
++            pre_fork = false;
+         }
+         const mine = if (c.defer_side) &side_t else &main_t;
+         const other = if (c.defer_side) &main_t else &side_t;
+diff --git a/zig/src/families/deepseek_v41/branches_test.zig b/zig/src/families/deepseek_v41/branches_test.zig
+index 40216771..98a08f4a 100644
+--- a/zig/src/families/deepseek_v41/branches_test.zig
++++ b/zig/src/families/deepseek_v41/branches_test.zig
+@@ -84,7 +84,7 @@ test "TF_DSV41_MHC_PROJ_DEFER modes 1..5: zero shared deferred roles on backbone
+     const cfg: Config = .{};
+     var backbone: [40]u32 = undefined;
+     for (&backbone, 0..) |*l, i| l.* = @intCast(i);
+-    for ([_]u8{ 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }) |mode| {
++    for ([_]u8{ 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16 }) |mode| {
+         const ob: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = mode, .branch_rows = 24 };
+         for ([_]i64{ 1, 8, 12, 16 }) |n| {
+             const on = try block.emit(a, &cfg, &w, ob, &backbone, n, 4000, true);
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097e..f2f7a955 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -233,6 +233,13 @@ pub const Runner = struct {
+     /// Issues one call on the runner's stream; L2 prefetchers go to the side stream (skipped without TF_DSV41_L2PF).
+     pub fn issue(r: *Runner, c: *const calls.Call) !void {
+         defer if (r.progress) |progress| progress.touch();
++        if (c.defer_fork) {
++            if (r.dfr) |d| {
++                try d.fork.record(r.stream);
++                try d.stream.wait(d.fork);
++                d.open = true;
++            }
++        }
+         if (r.br) |b| {
+             if (c.join) try r.joinBranch();
+             if (c.wait > 0) {
+@@ -260,9 +267,11 @@ pub const Runner = struct {
+         if (r.dfr) |d| {
+             if (c.defer_join) try r.joinDeferred();
+             if (c.defer_side) {
+-                try d.fork.record(r.stream);
+-                try d.stream.wait(d.fork);
+-                d.open = true;
++                if (!d.open) {
++                    try d.fork.record(r.stream);
++                    try d.stream.wait(d.fork);
++                    d.open = true;
++                }
+                 d.launches += 1;
+                 const main = r.stream;
+                 r.stream = d.stream;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 65b019e9..dff66817 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -181,7 +181,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+     .{ .name = "TF_DSV41_DS_COMPACT_ADAPT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (per-round adaptive J=2/J=3 on W=3 S>=3 when acceptance clears +2% margin; default 0)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+-    .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
++    .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16 }, .forms = "0 (off), 1..6 (all), or 11..16 (backbone-only) for 0059/0181 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+-- 
+2.43.0
+

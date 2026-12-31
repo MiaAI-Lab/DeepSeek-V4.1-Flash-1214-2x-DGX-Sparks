@@ -456,7 +456,7 @@ dsv41_engine_env() {
     "TF_DSV41_DRAFTS=$DRAFTS"
     "TF_DSV41_SLOT_DRAFTS=$DRAFTS"
     "TF_DSV41_SPEC_DRAFT=$DRAFTS"
-    "TF_DSV41_DRAFT_GRAPHS=$DRAFTS"
+    "TF_DSV41_DRAFT_GRAPHS=${DRAFT_GRAPHS:-$DRAFTS}"
     "TF_DSV41_GRAPHS=$GRAPHS"
     "TF_DSV41_R1=$R1"
     "TF_DSV41_OWN_PREFILL=$OWN_PREFILL"
@@ -601,6 +601,7 @@ dsv41_engine_env() {
   [[ -z "${TF_DSV41_DIAG:-}" ]] || _out+=("TF_DSV41_DIAG=$TF_DSV41_DIAG")
   [[ -z "${TF_DSV41_WIN_PROF:-}" ]] || _out+=("TF_DSV41_WIN_PROF=$TF_DSV41_WIN_PROF")
   [[ -z "${TF_DSV41_PHASES:-}" ]] || _out+=("TF_DSV41_PHASES=$TF_DSV41_PHASES")
+  [[ -z "${TF_DSV41_PHASES_OUT:-}" ]] || _out+=("TF_DSV41_PHASES_OUT=$TF_DSV41_PHASES_OUT")
   [[ -z "${TF_DSV41_PROMPT_PROF:-}" ]] || _out+=("TF_DSV41_PROMPT_PROF=$TF_DSV41_PROMPT_PROF")
   [[ -z "$L2PF_SITE_MASK" ]] || _out+=("TF_DSV41_L2PF_SITE_MASK=$L2PF_SITE_MASK")
   [[ -z "$L2PF_O_NO_IX" ]] || _out+=("TF_DSV41_L2PF_O_NO_IX=$L2PF_O_NO_IX")
@@ -627,6 +628,9 @@ dsv41_engine_env() {
   [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
   [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
   [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
+  [[ -z "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-}}" ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=${PF_ROUTER_SPLIT:-$TF_DSV41_PF_ROUTER_SPLIT}")
+  [[ -z "${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-}}" ]] || _out+=("TF_DSV41_PF_SEARCH_SPLIT=${PF_SEARCH_SPLIT:-$TF_DSV41_PF_SEARCH_SPLIT}")
+  [[ -z "${DS_COMPACT_ADAPT:-${TF_DSV41_DS_COMPACT_ADAPT:-}}" ]] || _out+=("TF_DSV41_DS_COMPACT_ADAPT=${DS_COMPACT_ADAPT:-$TF_DSV41_DS_COMPACT_ADAPT}")
   [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
   [[ -z "${PREFETCH_LATE:-${TF_DSV41_PREFETCH_LATE:-}}" ]] || _out+=("TF_DSV41_PREFETCH_LATE=${PREFETCH_LATE:-$TF_DSV41_PREFETCH_LATE}")
   [[ -z "${GM_AHEAD:-${TF_DSV41_GM_AHEAD:-}}" ]] || _out+=("TF_DSV41_GM_AHEAD=${GM_AHEAD:-$TF_DSV41_GM_AHEAD}")
@@ -674,8 +678,31 @@ dsv41_engine_env() {
   [[ -z "${ROCE_BLOCKS:-${TF_TP_ROCE_BLOCKS:-}}" ]] || _out+=("TF_TP_ROCE_BLOCKS=${ROCE_BLOCKS:-$TF_TP_ROCE_BLOCKS}")
   [[ -z "${ROCE_EXT_VERBS:-${TF_TP_ROCE_EXT_VERBS:-}}" ]] || _out+=("TF_TP_ROCE_EXT_VERBS=${ROCE_EXT_VERBS:-$TF_TP_ROCE_EXT_VERBS}")
   [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
+  [[ -z "${ROCE_WFE:-${TF_TP_ROCE_WFE:-}}" ]] || _out+=("TF_TP_ROCE_WFE=${ROCE_WFE:-$TF_TP_ROCE_WFE}")
+  [[ -z "${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}" ]] || _out+=("TF_TP_ROCE_WFE_SPIN=${ROCE_WFE_SPIN:-$TF_TP_ROCE_WFE_SPIN}")
+  [[ -z "${KV_FP4:-${TF_DSV41_KV_FP4:-}}" ]] || _out+=("TF_DSV41_KV_FP4=${KV_FP4:-$TF_DSV41_KV_FP4}")
+  [[ -z "${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-}}" ]] || _out+=("TF_DSV41_ENGRAM_ASYNC=${ENGRAM_ASYNC:-$TF_DSV41_ENGRAM_ASYNC}")
+  [[ -z "${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}" ]] || _out+=("TF_DSV41_ENGRAM_IO_LANES=${ENGRAM_IO_LANES:-$TF_DSV41_ENGRAM_IO_LANES}")
+  [[ -z "${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}" ]] || _out+=("TF_DSV41_ENGRAM_IO_DEPTH=${ENGRAM_IO_DEPTH:-$TF_DSV41_ENGRAM_IO_DEPTH}")
+  [[ -z "${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-}}" ]] || _out+=("TF_DSV41_ENGRAM_TRACE=${ENGRAM_TRACE:-$TF_DSV41_ENGRAM_TRACE}")
   [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
   [[ -z "${TF_DSV41_BOOT_TRACE:-}" ]] || _out+=("TF_DSV41_BOOT_TRACE=$TF_DSV41_BOOT_TRACE")
+  [[ -z "${REPLAY_RUNS:-${TF_DSV41_REPLAY_RUNS:-}}" ]] || _out+=("TF_DSV41_REPLAY_RUNS=${REPLAY_RUNS:-$TF_DSV41_REPLAY_RUNS}")
+  [[ -z "${PIECE_RUNS:-${TF_DSV41_PIECE_RUNS:-}}" ]] || _out+=("TF_DSV41_PIECE_RUNS=${PIECE_RUNS:-$TF_DSV41_PIECE_RUNS}")
+  [[ -z "${TAIL_JOIN:-${TF_DSV41_TAIL_JOIN:-}}" ]] || _out+=("TF_DSV41_TAIL_JOIN=${TAIL_JOIN:-$TF_DSV41_TAIL_JOIN}")
+  [[ -z "${JOIN_DRAFTS:-${TF_DSV41_JOIN_DRAFTS:-}}" ]] || _out+=("TF_DSV41_JOIN_DRAFTS=${JOIN_DRAFTS:-$TF_DSV41_JOIN_DRAFTS}")
+  [[ -z "${L39_PRUNE:-${TF_DSV41_L39_PRUNE:-}}" ]] || _out+=("TF_DSV41_L39_PRUNE=${L39_PRUNE:-$TF_DSV41_L39_PRUNE}")
+  [[ -z "${COPY_R32:-${TF_DSV41_COPY_R32:-}}" ]] || _out+=("TF_DSV41_COPY_R32=${COPY_R32:-$TF_DSV41_COPY_R32}")
+  [[ -z "${COPY_MAX_ROWS:-${TF_DSV41_COPY_MAX_ROWS:-}}" ]] || _out+=("TF_DSV41_COPY_MAX_ROWS=${COPY_MAX_ROWS:-$TF_DSV41_COPY_MAX_ROWS}")
+  [[ -z "${PF_OVERLAP_DIRECT:-${TF_DSV41_PF_OVERLAP_DIRECT:-}}" ]] || _out+=("TF_DSV41_PF_OVERLAP_DIRECT=${PF_OVERLAP_DIRECT:-$TF_DSV41_PF_OVERLAP_DIRECT}")
+  [[ -z "${CED_FOLD:-${TF_DSV41_CED_FOLD:-}}" ]] || _out+=("TF_DSV41_CED_FOLD=${CED_FOLD:-$TF_DSV41_CED_FOLD}")
+  [[ -z "${DS_HEAD:-${TF_DSV41_DS_HEAD:-}}" ]] || _out+=("TF_DSV41_DS_HEAD=${DS_HEAD:-$TF_DSV41_DS_HEAD}")
+  [[ -z "${DS_HEAD_COLD:-${TF_DSV41_DS_HEAD_COLD:-}}" ]] || _out+=("TF_DSV41_DS_HEAD_COLD=${DS_HEAD_COLD:-$TF_DSV41_DS_HEAD_COLD}")
+  [[ -z "${STOP_MODEL:-${TF_DSV41_STOP_MODEL:-}}" ]] || _out+=("TF_DSV41_STOP_MODEL=${STOP_MODEL:-$TF_DSV41_STOP_MODEL}")
+  [[ -z "${DEPTH_PROBE_PCT:-${TF_DSV41_DEPTH_PROBE_PCT:-}}" ]] || _out+=("TF_DSV41_DEPTH_PROBE_PCT=${DEPTH_PROBE_PCT:-$TF_DSV41_DEPTH_PROBE_PCT}")
+  [[ -z "${Q_DECAY:-${TF_DSV41_Q_DECAY:-}}" ]] || _out+=("TF_DSV41_Q_DECAY=${Q_DECAY:-$TF_DSV41_Q_DECAY}")
+  [[ -z "${DRAFT_TEMP_SCALE_TOPK:-${TF_DSV41_DRAFT_TEMP_SCALE_TOPK:-}}" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE_TOPK=${DRAFT_TEMP_SCALE_TOPK:-$TF_DSV41_DRAFT_TEMP_SCALE_TOPK}")
+  [[ -z "${DRAFT_TEMP_FLOOR:-${TF_DSV41_DRAFT_TEMP_FLOOR:-}}" ]] || _out+=("TF_DSV41_DRAFT_TEMP_FLOOR=${DRAFT_TEMP_FLOOR:-$TF_DSV41_DRAFT_TEMP_FLOOR}")
   [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
   [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
   [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
@@ -687,6 +714,27 @@ dsv41_engine_env() {
   if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
     _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
   fi
+}
+
+# Pre-launch page-cache flush on GB10 unified memory (auto: best-effort non-fatal, 1: warn if sudo unavailable, 0: skip)
+DROP_CACHES="${DROP_CACHES:-auto}"
+
+# Authoritative per-rank KV pool sizing estimator (replicated KV_SPLIT=0: 1790 B/tok FP8, 1290 B/tok FP4; halved for KV_SPLIT=1).
+kv_bytes_per_token() {
+  local fp4="${KV_FP4:-${TF_DSV41_KV_FP4:-0}}"
+  local base=1790
+  [[ "$fp4" != 1 ]] || base=1290
+  if [[ "${KV_SPLIT:-0}" == 1 ]]; then
+    echo $(( (base + 1) / 2 ))
+  else
+    echo "$base"
+  fi
+}
+
+kv_pool_gib() {
+  local bpt
+  bpt=$(kv_bytes_per_token)
+  awk -v n="${POOL_TOKENS:-1572864}" -v b="$bpt" 'BEGIN { printf "%.2f", (n * b) / 1073741824.0 }'
 }
 
 # Compatibility stubs for stop.sh (formerly scripts/port.sh)
@@ -705,6 +753,13 @@ die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c
 hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
+
+check_prompt_split_knobs() {
+  [[ "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}" =~ ^[01]$ ]] || die "PF_ROUTER_SPLIT must be 0 or 1, not ${PF_ROUTER_SPLIT:-$TF_DSV41_PF_ROUTER_SPLIT}"
+  [[ "${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}" =~ ^(0|off|1|stream|all)$ ]] || die "PF_SEARCH_SPLIT must be 0, stream or all, not ${PF_SEARCH_SPLIT:-$TF_DSV41_PF_SEARCH_SPLIT}"
+  [[ "${DS_COMPACT_ADAPT:-${TF_DSV41_DS_COMPACT_ADAPT:-0}}" =~ ^[01]$ ]] || die "DS_COMPACT_ADAPT must be 0 or 1, not ${DS_COMPACT_ADAPT:-$TF_DSV41_DS_COMPACT_ADAPT}"
+  [[ "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}" != 1 || "$PF_ROUTER_TC" != 1 ]] || die "PF_ROUTER_SPLIT=1 does not work with PF_ROUTER_TC=1: set one of them"
+}
 
 check_prepared_knobs() {
   [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"

@@ -1,0 +1,144 @@
+From f354d7b30840b5678845094198a469e2467210cb Mon Sep 17 00:00:00 2001
+From: neon <neon@local>
+Date: Wed, 30 Dec 2026 04:05:22 +0200
+Subject: [PATCH 171/172] dsv41(0171): prune Layer-39 CED decoder replay and
+ enumerate 3-4 slot replay runs
+
+---
+ zig/src/families/deepseek_v41/aot_needs.zig   | 17 ++++++++
+ .../families/deepseek_v41/block_prefill.zig   | 25 ++++++++++++
+ .../deepseek_v41/block_prefill_attn.zig       | 40 +++++++++++++++++++
+ 3 files changed, 82 insertions(+)
+
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 3c9489bf..9da27ca0 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -517,6 +517,23 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const
+                 try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = k }, .{ .slot = 1, .start = 0, .n = ced.keep } });
+                 try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = k } });
+             }
++            // 0171: 3-slot and 4-slot replay runs (total crosses pf_rows=256 and covers all mod-16 residues).
++            if (sv.slots >= 3) {
++                k = 33;
++                while (k <= 48) : (k += 1) {
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = 33 }, .{ .slot = 1, .start = 0, .n = 33 }, .{ .slot = 2, .start = 0, .n = k } });
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = k } });
++                }
++                try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep } });
++            }
++            if (sv.slots >= 4) {
++                k = 33;
++                while (k <= 48) : (k += 1) {
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = 33 }, .{ .slot = 1, .start = 0, .n = 33 }, .{ .slot = 2, .start = 0, .n = 33 }, .{ .slot = 3, .start = 0, .n = k } });
++                    try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep }, .{ .slot = 3, .start = 0, .n = k } });
++                }
++                try run(n, cfg, w, sv.o, dec, .decoder, &.{ .{ .slot = 0, .start = 0, .n = ced.keep }, .{ .slot = 1, .start = 0, .n = ced.keep }, .{ .slot = 2, .start = 0, .n = ced.keep }, .{ .slot = 3, .start = 0, .n = ced.keep } });
++            }
+             for ([_]bool{ false, true }) |first| {
+                 const mc: MultiCtx = .{ .c = c, .first = first };
+                 try scan(n, .{ .ctx = &mc, .emit = tailsAt }, ced.keep, sv.o.limit - 1);
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 479d05e9..47362e6f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -289,6 +289,7 @@ pub const Seg = struct {
+     pub const blockPos = block_prefill_attn.blockPos;
+     pub const compProj = block_prefill_attn.compProj;
+     pub const encoderEnd = block_prefill_attn.encoderEnd;
++    pub const decoderEnd = block_prefill_attn.decoderEnd;
+     pub const attention = block_prefill_attn.attention;
+     pub const core = block_prefill_attn.core;
+ 
+@@ -377,6 +378,22 @@ pub const Seg = struct {
+             } else try s.site(L, "hc_attn", .boundary);
+             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+             if ((s.part == .encoder or s.part == .rewind) and i + 1 == layers.len) return s.encoderEnd(L);
++            // 0171: CED decoder replay final reuse-only layer (L39): hc_attn wrote w.taps[2] and w.out;
++            // only L39's SWA ring is read afterward, so skip wq_b/attn/wo/exchange/ffn/moe/exchange.
++            if (s.part == .decoder and !head and !e.o.trace and !e.o.front_stage and
++                i + 1 == layers.len and e.cfg.mode(L) == .reuse and decoderPruneEnabled())
++            {
++                const W: i64 = e.cfg.window;
++                const ring_ok = if (s.multi) |segs| blk: {
++                    for (segs) |sp| if (sp.n + W - 1 > 2 * W) break :blk false;
++                    break :blk true;
++                } else !s.staged;
++                if (ring_ok) {
++                    try s.decoderEnd(L);
++                    s.unpend();
++                    return;
++                }
++            }
+             try s.attention(L);
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+@@ -416,6 +433,14 @@ pub const Seg = struct {
+     }
+ };
+ 
++/// 0171: toggleable Layer-39 CED decoder replay pruning (default on; TF_DSV41_L39_PRUNE=0 disables).
++fn decoderPruneEnabled() bool {
++    const raw = std.c.getenv("TF_DSV41_L39_PRUNE") orelse return true;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++}
++
+ /// The CED stash glue's tensors: the run's streams, normed input and coefficients, then the ring's roles.
+ pub fn stashArgs(e: *E) ![10]Arg {
+     const D: i64 = e.cfg.hidden;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 3f938406..a418aa0f 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -174,6 +174,46 @@ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     try s.leave(total);
+ }
+ 
++/// 0171: CED decoder replay final reuse-only layer (Layer 39): only w.taps[2] (written by hc_attn)
++/// and Layer 39's SWA ring (written here) are read afterward; skips wq_b/rope/fused/wo/exchange/ffn/moe/exchange.
++pub fn decoderEnd(s: *Seg, L: u32) !void {
++    const e = s.e;
++    const n = e.n;
++    const D: i64 = e.cfg.hidden;
++    const hd: i64 = e.cfg.head_dim;
++    const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
++    const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
++    try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
++    try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
++    const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
++    const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
++    // Join any deferred mHC coef/proj_coef side stream (short <=16-row tails under COEF_LATE / 0059).
++    moe.awaitCoefs(e);
++    try e.triton("_rms2", .{ n, 2, 1 }, &.{
++        .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
++        .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
++        .{ .name = "inv_ka", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(e.cfg.q_lora)) } },      .{ .name = "XB", .arg = kva },
++        .{ .name = "xb_rs", .arg = .{ .i = hd } },                                                .{ .name = "WB", .arg = try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}) },
++        .{ .name = "OB", .arg = kv },                                                             .{ .name = "ob_rs", .arg = .{ .i = hd } },
++        .{ .name = "KB", .arg = .{ .i = hd } },                                                   .{ .name = "inv_kb", .arg = .{ .f = 1.0 / @as(f64, @floatFromInt(hd)) } },
++        .{ .name = "eps", .arg = .{ .f = E.dec(e.cfg.eps) } },                                    .{ .name = "BK", .arg = .{ .i = 512 } },
++        .{ .name = "NARROW", .arg = .{ .b = true } },                                             .{ .name = "PDL", .arg = .{ .b = false } },
++    });
++    if (s.multi) |segs| {
++        for (segs, 0..) |sp, j| {
++            try s.enter(sp, j);
++            const rows = try s.swa(L);
++            try s.kvStore(try rowsOf(e, kv, .bf16, e.row0, e.n, hd), rows, 0);
++        }
++        try s.leave(n);
++    } else {
++        const rows = try s.swa(L);
++        try s.kvStore(kv, rows, 0);
++    }
++}
++
+ pub fn attention(s: *Seg, L: u32) !void {
+     const e = s.e;
+     const n = e.n;
+-- 
+2.43.0
+

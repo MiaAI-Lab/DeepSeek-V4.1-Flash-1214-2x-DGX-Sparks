@@ -1,0 +1,262 @@
+From 5d6b6f0936469c9e9499ce20df91433c638d15c9 Mon Sep 17 00:00:00 2001
+From: opt <opt@local>
+Date: Wed, 30 Dec 2026 02:30:59 +0200
+Subject: [PATCH 168/170] dsv41: 0168 widen CPU affinity isolation off pinned
+ plan and RoCE cores
+
+---
+ zig/src/fabric/tp/planlink.zig                | 47 +++++++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |  1 +
+ zig/src/families/deepseek_v41/engram_gate.zig |  9 ++++
+ zig/src/families/deepseek_v41/engram_io.zig   |  9 ++++
+ .../deepseek_v41/model_supervisor.zig         |  5 ++
+ .../families/deepseek_v41/serve_engine.zig    |  2 +
+ .../families/deepseek_v41/sessions_gpu.zig    |  2 +-
+ zig/src/sessions/jobs.zig                     |  3 ++
+ zig/src/sessions/store.zig                    |  3 ++
+ 9 files changed, 80 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/fabric/tp/planlink.zig b/zig/src/fabric/tp/planlink.zig
+index 809ca48a..e0c31288 100644
+--- a/zig/src/fabric/tp/planlink.zig
++++ b/zig/src/fabric/tp/planlink.zig
+@@ -10,6 +10,10 @@ pub const max_ranks = 64;
+ 
+ /// The CPU a plan thread pinned itself to (TF_TP_PLAN_PIN), -1 until one did; an engine's CPU isolation keeps off it.
+ pub var pinned_cpu: std.atomic.Value(i32) = .init(-1);
++/// The RoCE proxy CPU avoided by `pinOnce` (TF_TP_ROCE_CPU), -1 when unset.
++pub var avoided_cpu: std.atomic.Value(i32) = .init(-1);
++var initial_mask: if (builtin.os.tag == .linux) linux.cpu_set_t else void = if (builtin.os.tag == .linux) @splat(0) else {};
++var has_initial_mask: std.atomic.Value(bool) = .init(false);
+ 
+ pub const Error = error{ PeerClosed, TooLarge, NotRankZero, NotFollower };
+ 
+@@ -234,6 +238,8 @@ pub const PlanLink = struct {
+         p.pinned = true;
+         if (comptime builtin.os.tag != .linux) return;
+         const want = p.pin orelse return;
++        var orig: linux.cpu_set_t = @splat(0);
++        const got_orig = linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &orig)) == .SUCCESS;
+         const cpu = switch (want) {
+             .cpu => |c| c,
+             .auto => bestCpu(p.avoid) orelse {
+@@ -241,6 +247,11 @@ pub const PlanLink = struct {
+                 return;
+             },
+         };
++        if (got_orig and !has_initial_mask.load(.acquire)) {
++            initial_mask = orig;
++            if (p.avoid) |a| avoided_cpu.store(@intCast(a), .release);
++            has_initial_mask.store(true, .release);
++        }
+         pinTo(cpu) catch |e| {
+             log.warn("[tensorfold] tp: TF_TP_PLAN_PIN: CPU {d} refused ({t}); the plan thread stays unpinned", .{ cpu, e });
+             return;
+@@ -265,6 +276,42 @@ pub fn pinTo(cpu: u32) !void {
+     try linux.sched_setaffinity(0, &set);
+ }
+ 
++fn clearCpu(set: *linux.cpu_set_t, cpu: u32) void {
++    if (cpu >= linux.CPU_SETSIZE) return;
++    set[cpu / @bitSizeOf(usize)] &= ~(@as(usize, 1) << @intCast(cpu % @bitSizeOf(usize)));
++}
++
++fn countCpus(set: linux.cpu_set_t) usize {
++    var n: usize = 0;
++    for (set) |word| n += @popCount(word);
++    return n;
++}
++
++/// Restores a helper/worker thread's affinity to the process's initial CPU mask minus the pinned plan core
++/// (and minus the RoCE proxy core when other CPUs remain), preventing inherited single-core pileups.
++pub fn leavePlanCore() void {
++    if (comptime builtin.os.tag != .linux) return;
++    const plan_c = pinned_cpu.load(.acquire);
++    if (plan_c < 0 or !has_initial_mask.load(.acquire)) return;
++    var set = initial_mask;
++    clearCpu(&set, @intCast(plan_c));
++    const avoid_c = avoided_cpu.load(.acquire);
++    if (avoid_c >= 0) {
++        var without_avoid = set;
++        clearCpu(&without_avoid, @intCast(avoid_c));
++        if (countCpus(without_avoid) > 0) set = without_avoid;
++    }
++    if (countCpus(set) == 0) return;
++    linux.sched_setaffinity(0, &set) catch {};
++}
++
++/// Calls `leavePlanCore()` when `pinned_cpu` is set and returns true once done (false if not yet pinned).
++pub fn leavePlanCoreIfPinned() bool {
++    if (pinned_cpu.load(.acquire) < 0) return false;
++    leavePlanCore();
++    return true;
++}
++
+ /// Auto pin: the allowed CPU (not `avoid`) with the highest cpu_capacity, lowest on ties; null when all are equal.
+ pub fn bestCpu(avoid: ?u32) ?u32 {
+     var set: linux.cpu_set_t = undefined;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index da52cddc..0a95cb2a 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -182,6 +182,7 @@ pub const Model = struct {
+         else
+             &.{};
+         try m.session.open(&m.driver, m.tcfg, image);
++        @import("engram_io.zig").on_helper_thread = tp.planlink.leavePlanCoreIfPinned;
+         var inventory_group: cuda.tp_group.Group = .{ .lib = m.session.lib, .comm = m.session.nccl.comm, .rank = m.session.nccl.me, .world = m.session.nccl.size };
+         m.benchmark_group = try @import("core").benchmark_group.cuda(a, io, &m.ctx, &inventory_group, m.stream);
+         m.supervisor = .{ .io = io, .ctx = m, .healthy = @import("model_health.zig").context, .fail = @import("model_health.zig").failed, .progress = if (stall_ns > 0) &m.progress else null, .stall_ns = stall_ns };
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 270ea3b9..fdd8af62 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -336,7 +336,16 @@ pub const Gate = struct {
+     // -- the worker ------------------------------------------------------------------------------------------------
+ 
+     fn loop(g: *Gate) void {
++        var left_plan = false;
++        if (@import("tp").planlink.pinned_cpu.load(.acquire) >= 0) {
++            @import("tp").planlink.leavePlanCore();
++            left_plan = true;
++        }
+         while (true) {
++            if (!left_plan and @import("tp").planlink.pinned_cpu.load(.acquire) >= 0) {
++                @import("tp").planlink.leavePlanCore();
++                left_plan = true;
++            }
+             _ = std.c.pthread_mutex_lock(&g.mu);
+             while (g.jobs.items.len == 0 and !g.stop) _ = std.c.pthread_cond_wait(&g.work, &g.mu);
+             if (g.jobs.items.len == 0) {
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 1ab92412..d0b9c6a3 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -12,6 +12,10 @@ const row_bytes = engram_rows.row_bytes;
+ const merge_gap = engram_rows.merge_gap;
+ const page = engram_rows.page;
+ 
++/// Optional CPU-isolation hook installed by CUDA serving (`tp.planlink.leavePlanCoreIfPinned`) so neutral tools
++/// like `tf-dsv41-engram-pack` do not depend on the `tp` module. Returns true once the thread has left the plan core.
++pub var on_helper_thread: ?*const fn () bool = null;
++
+ /// One extent of a batch: file bytes [off, off + len) into the batch buffer at `at`, its rows `first .. + count`.
+ const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
+ const Read = struct { off: u64, len: u64, at: usize };
+@@ -456,9 +460,13 @@ pub const Keepalive = struct {
+     }
+ 
+     fn keepaliveMain(ka: *Keepalive) void {
++        var left_plan = if (on_helper_thread) |f| f() else false;
+         _ = std.c.pthread_mutex_lock(&ka.mu);
+         defer _ = std.c.pthread_mutex_unlock(&ka.mu);
+         while (!ka.stop) {
++            if (!left_plan) if (on_helper_thread) |f| {
++                left_plan = f();
++            };
+             const now = nowNs();
+             if (now >= ka.active_until_ns) {
+                 ka.awake = false;
+@@ -547,6 +555,7 @@ pub fn stopPool(r: *Rows) void {
+ 
+ /// A reader thread: extents off the queue until `stop` (the queue drained first).
+ pub fn worker(r: *Rows) void {
++    if (on_helper_thread) |f| _ = f();
+     const p = r.pool.?;
+     while (true) {
+         p.lock();
+diff --git a/zig/src/families/deepseek_v41/model_supervisor.zig b/zig/src/families/deepseek_v41/model_supervisor.zig
+index 355b3be6..92d1ea81 100644
+--- a/zig/src/families/deepseek_v41/model_supervisor.zig
++++ b/zig/src/families/deepseek_v41/model_supervisor.zig
+@@ -79,7 +79,12 @@ pub const Supervisor = struct {
+     }
+ 
+     fn run(s: *Supervisor) void {
++        var left_plan = false;
+         while (!s.stopping.load(.acquire)) {
++            if (!left_plan and @import("tp").planlink.pinned_cpu.load(.acquire) >= 0) {
++                @import("tp").planlink.leavePlanCore();
++                left_plan = true;
++            }
+             if (s.check()) return;
+             std.Io.sleep(s.io, .fromMilliseconds(100), .awake) catch {};
+         }
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index f4c346d0..e9d1352a 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -232,6 +232,8 @@ pub const Served = struct {
+             std.log.warn("dsv41 prediction: TF_DSV41_PREDICTION=1 requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; disabled", .{});
+         }
+         try s.host.start();
++        // LaneHost's worker inherited the pinned plan core; release the main thread so HTTP accept & connection threads never collide with it.
++        @import("tp").planlink.leavePlanCore();
+         s.rec = Recorder.init(gpa, io, s.host.engine());
+         return s;
+     }
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 889aaf04..b8020af7 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -55,7 +55,7 @@ fn flag(name: [:0]const u8) !bool {
+ 
+ /// The store's policy from the family's options: an unset residency stays unlimited, as sessions.Policy reads null.
+ fn policy(o: Options) sessions.store.Policy {
+-    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .async_io = o.async_io };
++    return .{ .ram_bytes = o.ram_bytes, .chats = o.resident, .resident_bytes = o.resident_bytes, .skip_covered = o.skip_covered, .delta = o.delta, .async_io = o.async_io, .on_thread = @import("tp").planlink.leavePlanCore };
+ }
+ 
+ test "the default session options keep idle chats unlimited; an explicit 0 keeps none" {
+diff --git a/zig/src/sessions/jobs.zig b/zig/src/sessions/jobs.zig
+index bf1acb55..4ac5c34a 100644
+--- a/zig/src/sessions/jobs.zig
++++ b/zig/src/sessions/jobs.zig
+@@ -86,6 +86,7 @@ pub const Runner = struct {
+     work: Io.Condition = .init, // the tier thread alone waits here: a job queued, or stop
+     finished: Io.Condition = .init, // waiters for a job: broadcast after each one, never waited on with a timeout
+     stop: bool = false,
++    on_thread: ?*const fn () void = null,
+ 
+     pub fn init(gpa: std.mem.Allocator, io: Io, d: *Disk) Runner {
+         return .{ .gpa = gpa, .io = io, .disk = d };
+@@ -169,6 +170,7 @@ pub const Runner = struct {
+     }
+ 
+     fn loop(r: *Runner) void {
++        if (r.on_thread) |f| f();
+         while (true) {
+             const j = blk: {
+                 r.mutex.lockUncancelable(r.io);
+@@ -177,6 +179,7 @@ pub const Runner = struct {
+                 if (r.head == r.queue.items.len) return;
+                 break :blk r.popNext();
+             };
++            if (r.on_thread) |f| f();
+             j.run(r.disk, r.io);
+             r.mutex.lockUncancelable(r.io);
+             r.finished.broadcast(r.io);
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index c14c080a..cb24eb60 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -45,6 +45,8 @@ pub const Policy = struct {
+     delta: bool = true,
+     /// parks and restores on the tier thread (settled by the plan)
+     async_io: bool = false,
++    /// optional hook invoked once on the async tier thread at startup (e.g. CPU affinity isolation)
++    on_thread: ?*const fn () void = null,
+ };
+ 
+ pub const Extra = struct {
+@@ -138,6 +140,7 @@ pub const Store = struct {
+         if (d) |dd| {
+             const r = try gpa.create(jobs.Runner);
+             r.* = jobs.Runner.init(gpa, io, dd);
++            r.on_thread = policy.on_thread;
+             s.runner = r;
+             if (policy.async_io) r.startThread() catch |e| {
+                 gpa.destroy(r);
+-- 
+2.43.0
+

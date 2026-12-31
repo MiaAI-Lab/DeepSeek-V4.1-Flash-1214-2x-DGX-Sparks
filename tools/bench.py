@@ -372,10 +372,22 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=3600)
     ap.add_argument("--health", action="store_true", help="snapshot GET /health before and after (raw)")
     ap.add_argument("--metrics", action="store_true", help="snapshot GET /metrics before and after (raw)")
+    ap.add_argument("--gb10-health", action="store_true", help="run GB10 zero-swap & Xid guardrail check before/after")
+    ap.add_argument("--worker", default=None, help="worker SSH host for --gb10-health (e.g. spark8)")
+    ap.add_argument("--no-fail-on-swap", action="store_true", help="do not fail --gb10-health on swap-out delta > 0")
+    ap.add_argument("--no-fail-on-xid", action="store_true", help="do not fail --gb10-health on new NVRM Xid")
     ap.add_argument("--compare", nargs=2, metavar=("A.json", "B.json"), help="diff two saved runs and exit")
     a = ap.parse_args()
     if a.compare:
         return compare(*a.compare)
+    gh_mod = None
+    gb10_before = None
+    if a.gb10_health:
+        tools_dir = os.path.dirname(os.path.abspath(__file__))
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import gb10_health as gh_mod  # type: ignore
+        gb10_before = gh_mod.collect_cluster(worker=a.worker)
     c = Ctx()
     c.url, c.model, c.reps, c.seed = a.url.rstrip("/"), a.model, a.reps, a.seed
     c.thinking, c.timeout, c.decode_tokens = a.thinking, a.timeout, a.decode_tokens
@@ -400,6 +412,26 @@ def main() -> int:
     for name, on in (("health", a.health), ("metrics", a.metrics)):
         if on:
             doc["snapshots"][name + "_after"] = get_json_or_text(c, "/" + name)
+    gb10_failed = False
+    if gh_mod is not None and gb10_before is not None:
+        gb10_after = gh_mod.collect_cluster(worker=a.worker)
+        gb10_deltas = gh_mod.diff_cluster(gb10_before, gb10_after)
+        gb10_passed, gb10_reasons = gh_mod.check_gates(
+            gb10_deltas,
+            fail_on_swap=not a.no_fail_on_swap,
+            fail_on_xid=not a.no_fail_on_xid,
+        )
+        doc["gb10_health"] = {
+            "before": gb10_before,
+            "after": gb10_after,
+            "deltas": gb10_deltas,
+            "passed": gb10_passed,
+            "reasons": gb10_reasons,
+        }
+        gb10_failed = not gb10_passed
+        print("\ngb10_health:")
+        print(gh_mod.format_summary(gb10_deltas))
+        print(f"  gate: {'PASS' if gb10_passed else 'FAIL'} {gb10_reasons or ''}")
     for r in runs:
         r.pop("t_first", None) if r.get("suite") != "multi" else None
     doc["runs"], doc["summary"] = runs, summarize(runs)
@@ -413,7 +445,7 @@ def main() -> int:
             json.dump(doc, f, indent=1)
         print(f"wrote {a.out}")
     wrong = any(r.get("suite") == "needle" and not r.get("correct") for r in runs)
-    return 1 if wrong or doc["summary"]["errors"] else 0
+    return 1 if wrong or doc["summary"]["errors"] or gb10_failed else 0
 
 
 if __name__ == "__main__":

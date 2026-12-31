@@ -19,7 +19,7 @@ This repository is a recipe: scripts, a Dockerfile, and a patch series that run 
 - **[lxman](https://github.com/lxman)**: patches `0114` (`tool_choice: "none"` prefix cache preservation, #277), `0116` (unspaced `function_calls` & nested DSML parsing, #273), `0117` (deliver active decode tokens before non-join finals, #281), `0119` (TensorFold #9830 `forgetDamaged` & slot growth, #292), `0123` (forced tool-call grammar probe/`$defs`/pattern/property order, #307), `0124` (`tool_choice: "none"` suppressed DSML stripping, #308), `0125`–`0126` (prepared digest cache & opt-in prepared-only boot, #274), plus `start.sh` fail-fast vision startup (#268), `TOOL_GRAMMAR`/sampling knobs (#312), `SESSION_DISK=0` RAM-only toggle (#310), `VISION_ADAPTIVE_TOKENS` (#309), and `POOL_TOKENS` sizing docs (#269).
 - **[jds1-ai](https://github.com/jds1-ai)**: patch `0115` (pre-image text snapshot preservation across image swaps, #265).
 - **[matrixfede](https://github.com/matrixfede)**: patch `0118` (vision image socket deadline / `VisionIo` fix, #271), vision sidecar reply streaming & buffer release (#270), and forwarding non-exported local NCCL memory overrides (#298).
-- **[hackenschere](https://github.com/hackenschere)**: patch `0120` (count piece GPU time as prefill so writing streams keep `PREFILL_SHARE`, #287), parallel rank-0/rank-1 Triton `aot-needs` checks (#288), `PARALLEL=6` many-agents profile docs (#299), and patches `0134`–`0135` (graph-capture failure backoff & `longpf.window` prefetch stream join fixing `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`, #314).
+- **[hackenschere](https://github.com/hackenschere)**: patch `0120` (count piece GPU time as prefill so writing streams keep `PREFILL_SHARE`, #287), parallel rank-0/rank-1 Triton `aot-needs` checks (#288), `PARALLEL=6` many-agents profile docs (#299), patches `0134`–`0135` (graph-capture failure backoff & `longpf.window` prefetch stream join fixing `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`, #314), plus `v1.7.0` contributions: CUDA context search kernel (`STREAM_SEARCH`), `SESSION_REWIND`, single key selection across context lengths, and `ENGRAM_WKV_FP8` threshold fix.
 - **[JesstLe](https://github.com/JesstLe)**: `VISION_ON_WORKER=auto` memory-aware vision sidecar placement and `./start.sh vision` live endpoint tracking (#313).
 - **[olivierzach](https://github.com/olivierzach)**: patch `0121` (stop whole-prompt replay prefill on client disconnect, #285).
 - **[alessio-ds](https://github.com/alessio-ds)**: patch `0122` (bounded 600 s slow-body upload deadline, #294).
@@ -30,6 +30,21 @@ This repository is a recipe: scripts, a Dockerfile, and a patch series that run 
 - **[christiantakle](https://github.com/christiantakle)**: multi-stage BuildKit `zig/Dockerfile` keeping Zig out of the runtime image with compiler cache reuse (#280).
 - **[Coinupbtc](https://github.com/Coinupbtc)**: `VISION_WARMUP=1` vs `VISION_IDLE_UNLOAD_S>0` warning (#306).
 - **[jensenloke](https://github.com/jensenloke)**: opt-in `tools/dsml_guard.py` client-side DSML guard (#301).
+- **[plotarmordev](https://github.com/plotarmordev)**: patch `0136` (parse well-formed unoffered DSML tool calls whole and streamed, #372).
+- **Maciej Kowalik ([`@koniaik`](https://github.com/koniaik))**: patch `0137` (keep rotated `dense3` launches off the `LIN2` cluster path).
+- **PLI Labs ([`@ProprietaryLegal`](https://github.com/ProprietaryLegal))**: exact 8-bit `engram.wkv` for 2–16 row decode windows (`ENGRAM_X8`), prefill expert weight prefetch (`GM_AHEAD`), late Engram read-ahead (`PREFETCH_LATE`), and parallel startup readers (`PREPARED_READERS`, `ADMIT_READERS`).
+- **colum**: chat message/opener caching (`0146`–`0147`), GPU draft start with `top_k` (`0148`), lazy JSON-escaped shadow copy index (`0150`), full-disk session survival / PTX MCM fences / `prompt_memo` under `VISION=1` / prefill fairness (`0152`–`0155`), bit-exact tiled prefill router GEMM (`0156`), async NVMe session parks with single-thread restore priority (`0157`–`0158`, #344), `SESSION_DISK_KEEP` cleanup, stream-search recovery, and Engram X8 launch-contract tests.
+- **Michael Jordan**: patch `0162` (bound top-level XML tool string `minLength`/`maxLength`/unknown `format`, #345 / #332) and patch `0163` (include comm backend in `calibConfigId` and `meta.comm`, #348 / #346).
+- **Zero**: `LOOP_GUARD_STOP` (#330), patch `0164` (`TOOL_NONE_GRAMMAR` decode suppression & truncated DSML opener stripping, #352 / #336), patch `0165` (bounded Engram `io_uring`/AIO reap waits & 60s gate wait, #354 / #295), patch `0166` (opt-in `SHARED_BF16_PLAN`, #357 / #160), and patch `0167` (`dense_gb10` 8-warp split-K for 6.0 bpw projections, #362).
+- **Joshua Cartu ([`@jcartu`](https://github.com/jcartu)) / [WARMIND](https://github.com/jcartu/WARMIND)** (MIT): clean-room design inspiration for five GB10 / DeepSeek-V4.1 improvements written for TensorFold (zero code copied from WARMIND):
+  - GB10 unified-memory zero-swap (`Δpswpout == 0`) & NVRM Xid (`ΔXid == 0`) fail-closed guardrails (`tools/gb10_health.py`, `tools/bench.py --gb10-health`, and `start.sh` `DROP_CACHES` / `vm.swappiness` pre-launch hygiene);
+  - `OOD-15` coarse-grained logprob KL & solo-vs-concurrent / prefix-cache isolation verification methodology (`tools/parity_ood_check.py`);
+  - Cauchy-Schwarz `suh`/`svh` balancing + Hessian-weighted Block-LDLQ low-bit EXL3 `mul1` draft-head quantization (`tools/quant_ds_head_hessian.py`, `tools/quant_mul1_v2.cu`, producing `ds_head_3p5bpw_cs.safetensors`; Cauchy-Schwarz Hadamard scaling formulation also building on ExLlamaV3 / `repne`);
+  - Patch `0183` (`TF_TP_ROCE_WFE=1` / `ROCE_WFE=1`): aarch64 `FEAT_WFxT` `WFET` doorbell parking on the RoCE proxy (dropping idle CPU from ~100% busy-spin to ~2% on GB10);
+  - Patch `0184` (`TF_DSV41_KV_FP4=1` / `KV_FP4=1`): opt-in 4-bit E2M1 MLA compressed KV cache (`384 B/row` NoPE + lossless BF16 RoPE, SWA kept FP8).
+- **[`aliasocracy`](https://huggingface.co/aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2)**, **[NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference)** (`hfi#1351` by Ted / `Backroads4Me` and `el8`), and **[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)** (`recipes#839` by `Aspect05`): cross-architecture GB10 TP=2 performance comparison and clean-room design inspiration (zero code copied):
+  - Patch `0190` (`TF_DSV41_ENGRAM_ASYNC=1` / `ENGRAM_ASYNC=1`, `ENGRAM_IO_LANES`, `ENGRAM_IO_DEPTH`, `ENGRAM_TRACE`): persistent parked multi-lane `io_uring` Engram worker pool with strict urgent-over-prefetch priority, inspired by the parked Engram disk-lane helper thread architecture in `NVIDIA/hyperflare-inference#1351`;
+  - Authoritative FP4/FP8 KV pool sizing guardrails in `scripts/config.sh` / `start.sh` (`2.36M` qualified opt-in FP4 KV profile) and independent verification of our FP64 sampling, RoCE MR ordering, and Engram NVMe paths motivated by `WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2` and `hyperflare-recipes#839`.
 
 ## Sister Recipes, Vision Sidecar, and Operations Tools
 
@@ -52,6 +67,11 @@ This repository is a recipe: scripts, a Dockerfile, and a patch series that run 
 - **[laidick](https://github.com/laidick)**: `LOOP_GUARD=1` configuration and `bash -c` worker shell execution.
 - **[npushkarev](https://github.com/npushkarev)**: `scripts/local.sh.c1-example` single-stream low-latency tuning and GB10 P-core notes.
 - **[Mikehutu](https://github.com/Mikehutu)**: `tools/smoothness.py` improvements.
+- **Glen Workman**: `BUILD_JOBS` Docker native build parallelism build-arg and validation.
+- **Matias ([`@matias-casal`](https://github.com/matias-casal))**: vision prompt-reuse, swapped image-order, and per-request cache-count validation checks.
+- **Ravindu ([`@Xza85hrf`](https://github.com/Xza85hrf))**: `start.sh` running-pair readiness wait and API-key preservation fixes.
+- **[bikepresentball](https://github.com/bikepresentball)**: documentation for the shipped `systemd` user unit and `supervise.sh`.
+- **Ash Hart ([`ashhart`](https://github.com/ashhart))**: draft calibration pinning (`CALIB_FILE`) for controlled single-stream benchmarks.
 
 ## Hardware and Base Container
 

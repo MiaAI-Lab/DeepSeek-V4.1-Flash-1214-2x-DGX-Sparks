@@ -1,0 +1,241 @@
+From 78cec2454be64483586e81dc2fbe037273d73494 Mon Sep 17 00:00:00 2001
+From: Antigravity <ag@local>
+Date: Wed, 30 Dec 2026 13:31:38 +0200
+Subject: [PATCH] dsv41: 0180 low-bit full-vocabulary EXL3 mul1 DSpark draft
+ head sidecar (TF_DSV41_DS_HEAD)
+
+---
+ zig/src/families/deepseek_v41/block.zig       |  1 +
+ .../families/deepseek_v41/block_prefetch.zig  | 15 ++++
+ zig/src/families/deepseek_v41/cuda_model.zig  | 87 +++++++++++++++++++
+ zig/src/families/deepseek_v41/dspark_emit.zig |  3 +-
+ zig/src/families/deepseek_v41/l2pf.zig        | 20 +++++
+ zig/src/families/deepseek_v41/named.zig       |  5 ++
+ .../families/deepseek_v41/serve_engine.zig    |  1 +
+ 7 files changed, 131 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 2468eebf..209f03eb 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -610,6 +610,7 @@ pub const Emitter = struct {
+     pub const l2pfSourcesNoIx = block_prefetch.l2pfSourcesNoIx;
+     pub const skipIndexFor = block_prefetch.skipIndexFor;
+     pub const headSources = block_prefetch.headSources;
++    pub const dsHeadSources = block_prefetch.dsHeadSources;
+     pub const srcSizes = block_prefetch.srcSizes;
+     pub const take = block_prefetch.take;
+     pub const takeBudget = block_prefetch.takeBudget;
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 92127092..e74820fc 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -155,6 +155,16 @@ pub fn headSources(e: *Emitter) ![]const L2Src {
+     return out.items;
+ }
+ 
++/// 0180: DSpark draft head L2PF sources (`ds_head` sidecar if loaded, else target `head`).
++pub fn dsHeadSources(e: *Emitter) ![]const L2Src {
++    var out: std.ArrayList(L2Src) = .empty;
++    const D: i64 = e.cfg.hidden;
++    const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
++    const w: []const u8 = if (e.w.dense.contains("ds_head")) "ds_head" else "head";
++    try e.linSrcs(&out, &.{w}, &.{D}, &.{V});
++    return out.items;
++}
++
+ pub fn srcSizes(e: *Emitter, srcs: []const L2Src) ![]const u64 {
+     const out = try e.a.alloc(u64, srcs.len);
+     for (srcs, out) |x, *y| y.* = x.bytes;
+@@ -258,5 +268,10 @@ pub fn dsPrefetchX(e: *Emitter, nxt: u32) !void {
+ 
+ pub fn dsPrefetchHead(e: *Emitter) !void {
+     if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 8) == 0) return;
++    if (e.w.dense.contains("ds_head")) {
++        if (e.o.l2pf_budget_head < 16) return;
++        try e.paced("s.ds_head.pf", e.takeBudget(try e.srcSizes(try e.dsHeadSources()), e.o.l2pf_budget_head));
++        return;
++    }
+     try prefetchHead(e);
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9fb5788e..8386ecaf 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -331,6 +331,7 @@ pub const Model = struct {
+             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+         if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
++        if (o.drafts) try loadDsHeadSidecar(gpa, io, &m.cfg, &m.driver, &m.weights, &m.pack, m.tcfg.rank, world);
+         const ms = struct {
+             fn of(ns: i96) f64 {
+                 return @as(f64, @floatFromInt(ns)) / 1e6;
+@@ -594,6 +595,92 @@ pub const Model = struct {
+     }
+ };
+ 
++/// 0180: Optional low-bit full-vocabulary EXL3 mul1 DSpark draft head sidecar (TF_DSV41_DS_HEAD=<path>).
++/// Proposal-only: target verification keeps the checkpoint's untouched 6.0 bpw `head`.
++fn loadDsHeadSidecar(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    cfg: *const Config,
++    driver: *const cuda.Driver,
++    weights: *load.Weights,
++    pack: *const Pack,
++    rank: u32,
++    world: u32,
++) !void {
++    const raw = std.c.getenv("TF_DSV41_DS_HEAD") orelse return;
++    const path = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    if (path.len == 0) return;
++
++    const st = @import("core").safetensors;
++    const exl3 = @import("core").exl3_layout;
++
++    var sa = std.heap.ArenaAllocator.init(gpa);
++    defer sa.deinit();
++    const a = sa.allocator();
++
++    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
++    defer file.close(io);
++    const stat = try file.stat(io);
++    const file_size: u64 = stat.size;
++    var hdr_len_bytes: [8]u8 = undefined;
++    if (try file.readPositionalAll(io, &hdr_len_bytes, 0) != 8) return error.BadSafetensors;
++    const hdr_len = try st.headerSize(std.mem.readInt(u64, &hdr_len_bytes, .little), file_size);
++    const hdr_json = try a.alloc(u8, hdr_len);
++    if (try file.readPositionalAll(io, hdr_json, 8) != hdr_len) return error.BadSafetensors;
++    const data_base: u64 = 8 + @as(u64, hdr_len);
++    const hdr = try st.parseHeader(a, hdr_json, @intCast(file_size - data_base));
++
++    const tr_e = hdr.get("ds_head.trellis") orelse return error.MissingDsHead;
++    const suh_e = hdr.get("ds_head.suh") orelse return error.MissingDsHead;
++    const svh_e = hdr.get("ds_head.svh") orelse return error.MissingDsHead;
++    const mul1_e = hdr.get("ds_head.mul1") orelse return error.MissingDsHead;
++    if (tr_e.dtype != .i16 or tr_e.rank != 3 or suh_e.dtype != .f16 or suh_e.rank != 1 or svh_e.dtype != .f16 or svh_e.rank != 1)
++        return error.BadDsHead;
++    if (mul1_e.end - mul1_e.begin != 4) return error.BadDsHead;
++    var marker_bytes: [4]u8 = undefined;
++    if (try file.readPositionalAll(io, &marker_bytes, data_base + mul1_e.begin) != 4) return error.BadDsHead;
++    if (try exl3.fromMarker(std.mem.readInt(u32, &marker_bytes, .little)) != .mul1) return error.BadDsHead;
++
++    const g = try exl3.Group.fromShape(tr_e.shape[0..3]);
++    if (g.k() != cfg.hidden or g.n() != cfg.vocab or g.k2() < 4 or g.k2() > 16) return error.BadDsHead;
++    if (suh_e.shape[0] != g.k() or svh_e.shape[0] != g.n()) return error.BadDsHead;
++    const part = try g.part(.col, rank, world);
++
++    var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = pack };
++    defer b.deinit();
++
++    const tr_bytes = blk: {
++        const buf = try gpa.alignedAlloc(u8, .@"16", @intCast(part.trellis.bytes()));
++        errdefer gpa.free(buf);
++        var i: u64 = 0;
++        while (i < part.trellis.count) : (i += 1) {
++            const dst = buf[@intCast(i * part.trellis.len) ..][0..@intCast(part.trellis.len)];
++            if (try file.readPositionalAll(io, dst, data_base + tr_e.begin + part.trellis.at(i)) != dst.len) return error.ShortRead;
++        }
++        break :blk buf;
++    };
++    try b.addRaw("ds_head.trellis", .i16, &.{ part.group.k_tiles, part.group.n_tiles, part.group.words }, tr_bytes);
++
++    const suh_bytes = blk: {
++        const buf = try gpa.alignedAlloc(u8, .@"16", @intCast(part.suh.bytes()));
++        errdefer gpa.free(buf);
++        if (try file.readPositionalAll(io, buf, data_base + suh_e.begin + part.suh.offset) != buf.len) return error.ShortRead;
++        break :blk buf;
++    };
++    try b.addRaw("ds_head.suh", .f16, &.{part.group.k()}, suh_bytes);
++
++    const svh_bytes = blk: {
++        const buf = try gpa.alignedAlloc(u8, .@"16", @intCast(part.svh.bytes()));
++        errdefer gpa.free(buf);
++        if (try file.readPositionalAll(io, buf, data_base + svh_e.begin + part.svh.offset) != buf.len) return error.ShortRead;
++        break :blk buf;
++    };
++    try b.addRaw("ds_head.svh", .f16, &.{part.group.n()}, svh_bytes);
++
++    try weights.upload(driver, &b);
++    if (rank == 0) std.log.info("dspark draft head sidecar: {s} ({d:.1} bpw, K2={d}, {d:.1} MiB/rank; proposal-only, target keeps 6.0 bpw head)", .{ path, g.bits(), g.k2(), @as(f64, @floatFromInt(part.bytes())) / (1 << 20) });
++}
++
+ var retained_models: ?*Model = null;
+ var retained_lock: std.atomic.Mutex = .unlocked;
+ fn retain(m: *Model) void {
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 4527ebdb..15c2cb95 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -442,7 +442,8 @@ const Ds = struct {
+         const tail_n = e.n;
+         const V: i64 = (try @import("partition.zig").share(d.cfg().vocab, e.o.rank, e.o.world)).len;
+         const logits = try e.buf("w.ds.logits", .{}, .f32, &.{ tail_n, V });
+-        try e.upstream("head", try e.buf("w.out", .{}, .bf16, &.{ tail_n, D }), D, V, logits);
++        const head_w: []const u8 = if (e.w.dense.contains("ds_head")) "ds_head" else "head";
++        try e.upstream(head_w, try e.buf("w.out", .{}, .bf16, &.{ tail_n, D }), D, V, logits);
+         try e.glue("ds_out", &.{ logits, try e.buf("L.mhc.c", .{}, .bf16, &.{ tail_n, D }) });
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index 2b9a2760..e918e639 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -229,6 +229,26 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+         p.tables += 1;
+     };
++    if (f.opts.l2pf_budget_head >= 16) if (r.addressOf("s.ds_head.pf")) |table| {
++        const srcs = try e.dsHeadSources();
++        const at = try a.alloc(?Located, srcs.len);
++        for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
++        var spans: std.ArrayList(Span) = .empty;
++        try take(&spans, a, srcs, at, f.opts.l2pf_budget_head);
++        const want = rowsOf(srcs, f.opts.l2pf_budget_head);
++        if (spans.items.len != want) {
++            log.err("l2pf: s.ds_head.pf resolves {d} spans, the emitter's table holds {d}", .{ spans.items.len, want });
++            return error.L2pfTable;
++        }
++        const words = try a.alloc(i64, 2 * spans.items.len);
++        for (spans.items, 0..) |sp, i| {
++            words[2 * i] = @intCast(sp.addr);
++            words[2 * i + 1] = @intCast(sp.bytes);
++            head_bytes += sp.bytes;
++        }
++        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++        p.tables += 1;
++    };
+     r.l2pf = &p.side;
+     log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, ds_mask={d}, ds_tables={d}, f2={}, o_no_ix={}, skip_ix={} ({d} tables), engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.ds_l2pf_mask, ds_tables, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, @import("block_prefetch.zig").skipIxEnabled(), noix_tables, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index 81054853..5a637519 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -138,6 +138,11 @@ pub const Builder = struct {
+         b.out.appendAssumeCapacity(n);
+     }
+ 
++    /// 0180: Append a pre-loaded host tensor directly (used for external EXL3 sidecars such as TF_DSV41_DS_HEAD).
++    pub fn addRaw(b: *Builder, name: []const u8, kind: Kind, shape: []const usize, bytes: []align(16) u8) !void {
++        return b.put(name, kind, shape, bytes);
++    }
++
+     fn copy(b: *Builder, src: []const u8) ![]align(16) u8 {
+         const d = try b.gpa.alignedAlloc(u8, .@"16", src.len);
+         @memcpy(d, src);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 190f15e6..52f1d8a0 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -336,6 +336,7 @@ pub const Served = struct {
+             "TF_DSV41_ENGRAM_KEEPALIVE_MS",
+             "TF_DSV41_BUCKET_VERIFY",
+             "TF_DSV41_SHORT_IDX_SKIP",
++            "TF_DSV41_DS_HEAD",
+         };
+         for (keys) |k| {
+             h.update(k);
+-- 
+2.43.0
+

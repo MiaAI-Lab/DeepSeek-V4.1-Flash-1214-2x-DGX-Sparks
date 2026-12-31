@@ -1,0 +1,289 @@
+From 0b47d1818d6bb236aab68a3d96605aee42a82cd5 Mon Sep 17 00:00:00 2001
+From: opt <opt@local>
+Date: Wed, 30 Dec 2026 02:34:19 +0200
+Subject: [PATCH 170/170] dsv41: 0170 fuse prefill shared-expert w2 FP8 GEMM
+ with routed combine_add
+
+---
+ zig/kernels/cuda/exl3_block/pfdense.cuh       | 24 +++++++-
+ zig/kernels/cuda/exl3_block/pfdense_k10.cu    |  5 ++
+ zig/kernels/cuda/exl3_block/pfdense_k12.cu    |  5 ++
+ .../families/deepseek_v41/block_prefill.zig   | 32 ++++++++++
+ .../deepseek_v41/block_prefill_moe.zig        | 13 +++-
+ zig/src/families/deepseek_v41/kernels_ops.zig | 59 ++++++++++++++++++-
+ .../deepseek_v41/kernels_replay_ops.zig       | 20 +++++++
+ 7 files changed, 150 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index c4ea81b1..43c9a09c 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -659,8 +659,11 @@ __device__ __forceinline__ void pfd_rot_quant_e4m3_body(const void* __restrict__
+     }
+ }
+ 
+-template <int K2, bool LANES>
+-__device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restrict__ xsc) {
++template <int K2, bool LANES, bool COMBINE = false>
++__device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restrict__ xsc,
++                                             const float* __restrict__ routed_y = nullptr,
++                                             const float* __restrict__ routed_wts = nullptr,
++                                             int routed_slots = 0) {
+     constexpr int BM = 128, WM = 4, WN = 2, NW = 8, THREADS = 256, MT = 2, NT = 4;
+     constexpr int KS_Q = 2, NST = 2, K_STEP = 64, CPR = 4, KT16 = 4, TW = 4 * K2;
+     constexpr int A_BYTES = BM * K_STEP;
+@@ -871,7 +874,22 @@ __device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restri
+                     v[j] = has_bias ? __fmaf_rn(v[j], s, fbb[j]) : __fmul_rn(v[j], s);
+                 }
+                 const long long at = grow * a.o_stride + col_n;
+-                if (a.out_type == OUT_BF16) {
++                if constexpr (COMBINE) {
++                    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
++                    const float* wrow = routed_wts + (size_t)grow * routed_slots;
++                    for (int ks = 0; ks < routed_slots; ++ks) {
++                        const float w = __ldg(wrow + ks);
++                        const float4 ry = __ldg(reinterpret_cast<const float4*>(routed_y + ((size_t)grow * routed_slots + ks) * a.N + col_n));
++                        a0 = fmaf(w, ry.x, a0);
++                        a1 = fmaf(w, ry.y, a1);
++                        a2 = fmaf(w, ry.z, a2);
++                        a3 = fmaf(w, ry.w, a3);
++                    }
++                    __nv_bfloat162 b0 = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a0, v[0])), __float2bfloat16_rn(__fadd_rn(a1, v[1])));
++                    __nv_bfloat162 b1 = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(a2, v[2])), __float2bfloat16_rn(__fadd_rn(a3, v[3])));
++                    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&b0); u.y = *reinterpret_cast<uint32_t*>(&b1);
++                    *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(a.out) + at) = u;
++                } else if (a.out_type == OUT_BF16) {
+                     __nv_bfloat162 b0 = __floats2bfloat162_rn(v[0], v[1]);
+                     __nv_bfloat162 b1 = __floats2bfloat162_rn(v[2], v[3]);
+                     uint2 u; u.x = *reinterpret_cast<uint32_t*>(&b0); u.y = *reinterpret_cast<uint32_t*>(&b1);
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k10.cu b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+index bc348d05..71b76186 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k10.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+@@ -35,3 +35,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_lanes_k10(
+     const dsv41_pfd::Args a, const float* __restrict__ xsc) {
+     dsv41_pfd::pfd_fp8_body<10, true>(a, xsc);
+ }
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_combine_k10(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc,
++    const float* __restrict__ routed_y, const float* __restrict__ routed_wts, int routed_slots) {
++    dsv41_pfd::pfd_fp8_body<10, false, true>(a, xsc, routed_y, routed_wts, routed_slots);
++}
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k12.cu b/zig/kernels/cuda/exl3_block/pfdense_k12.cu
+index 18ff655d..4dac3f06 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k12.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k12.cu
+@@ -26,3 +26,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_lanes_k12(
+     const dsv41_pfd::Args a, const float* __restrict__ xsc) {
+     dsv41_pfd::pfd_fp8_body<12, true>(a, xsc);
+ }
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_combine_k12(
++    const dsv41_pfd::Args a, const float* __restrict__ xsc,
++    const float* __restrict__ routed_y, const float* __restrict__ routed_wts, int routed_slots) {
++    dsv41_pfd::pfd_fp8_body<12, false, true>(a, xsc, routed_y, routed_wts, routed_slots);
++}
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index bb45a407..479d05e9 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -235,6 +235,38 @@ pub const Seg = struct {
+         return s.matmul(w, form, x, k, n, .{ .role = y.t.role, .dt = y.t.dt, .stride = n, .offset = y.t.offset });
+     }
+ 
++    /// 0170: Fused shared-expert w2 FP8 GEMM + FP32 routed combine_add -> BF16 out (stored trellis only).
++    /// Returns true if emitted, false if caller should fall back to separate proj(w2) + finishMoeOutput.
++    pub fn projCombine(s: *Seg, w: []const u8, x: Arg, k: i64, n: i64, routed_y: Arg, routed_wts: Arg, out_bf16: Arg, topk: i64) !bool {
++        const e = s.e;
++        if (e.o.format == .release_fp8 or e.w.plain(w)) return false;
++        const p = e.o.pfd orelse return false;
++        const m = e.n;
++        const k2: u32 = try e.w.k2(w);
++        if ((k2 != 10 and k2 != 12) or m < 128 or @rem(k, 128) != 0 or k > 16384 or @rem(n, 128) != 0) return false;
++        if (out_bf16.t.dt != .bf16 or routed_y.t.dt != .f32) return false;
++        if (!dk.ops.PfdFp8Scratch.enabled() or !dk.ops.PfdFp8Scratch.combineEnabled()) return false;
++        if (!PfDense.eligible(k, n, k2, false)) return false;
++        const tw: i64 = 4 * @as(i64, k2);
++        const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ m, k });
++        const suh = try e.weight("{s}.suh", .{w}, .f16, &.{k});
++        const words = try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ @divExact(k, 16), @divExact(n, 16), tw }, &.{ @divExact(n, 16) * tw, tw, 1 }, 0);
++        const sk: i64 = @divExact(n, 16) * tw;
++        const snb: i64 = 8 * tw;
++        const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m));
++        try e.ext("tf_dsv41_pfdense_v1.gemm_combine", &.{
++            xh,                                                                       words,
++            .{ .i = sk },                                                             .{ .i = snb },
++            try e.weight("{s}.svh", .{w}, .f16, &.{n}),                               .none,
++            try e.view(out_bf16.t.role, .bf16, &.{ m, n }, &.{ n, 1 }, out_bf16.t.offset), .{ .i = k2 },
++            .{ .b = false },                                                          .{ .i = c[0] },
++            .{ .i = c[1] },                                                           x,
++            suh,                                                                      routed_y,
++            routed_wts,                                                               .{ .i = topk },
++        });
++        return true;
++    }
++
+     pub const coefs = block_prefill_mhc.coefs;
+     pub const site = block_prefill_mhc.site;
+     pub const sitePieces = block_prefill_mhc.sitePieces;
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 0f649cff..575a73f7 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -211,12 +211,19 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         const g = try e.buf("L.sh.g", .{}, .f32, &.{ n, I });
+         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+-        const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
+         try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
+         try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
+-        try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
+-        try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
++        const w2 = try e.fmt("{s}.w2", .{sh});
++        if (routed == null and !use_bf16_y and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2 and n >= 128 and n <= 2048 and
++            try s.projCombine(w2, act, I, D, y, w6, part, topk))
++        {
++            // 0170: fused shared-expert w2 FP8 GEMM + routed FP32 combine_add -> part (BF16); L.sh.y eliminated.
++        } else {
++            const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
++            try s.proj(w2, .stored, act, I, D, sy);
++            try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
++        }
+     } else try e.glue("moe_sum", &.{ routed.?, part });
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index bf1c9acf..f6b6a01f 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -49,6 +49,7 @@ pub const Functions = struct {
+     pfd_quant_e4m3: ?cuda.Function = null,
+     pfd_rot_quant_e4m3: ?cuda.Function = null,
+     pfd_fp8: [2][2]?cuda.Function = .{ .{ null, null }, .{ null, null } }, // [0=K2 10, 1=K2 12][lanes]
++    pfd_fp8_combine: [2]?cuda.Function = .{ null, null }, // [0=K2 10, 1=K2 12] fused shared-w2 + routed combine_add
+     gate_copy: cuda.Function,
+     paced: cuda.Function,
+     segments: [2]cuda.Function, // bulk false / true
+@@ -151,18 +152,25 @@ pub const Functions = struct {
+         };
+         f.pfd_quant_e4m3 = pf[1].function("tf_exl3_pfd_quant_e4m3") catch null;
+         f.pfd_rot_quant_e4m3 = pf[1].function("tf_exl3_pfd_rot_quant_e4m3") catch null;
+-        inline for (.{ .{ 0, 1, "tf_exl3_pfd_fp8_k10", "tf_exl3_pfd_fp8_lanes_k10", 43008 }, .{ 1, 2, "tf_exl3_pfd_fp8_k12", "tf_exl3_pfd_fp8_lanes_k12", 45056 } }) |entry| {
++        inline for (.{
++            .{ 0, 1, "tf_exl3_pfd_fp8_k10", "tf_exl3_pfd_fp8_lanes_k10", "tf_exl3_pfd_fp8_combine_k10", 43008 },
++            .{ 1, 2, "tf_exl3_pfd_fp8_k12", "tf_exl3_pfd_fp8_lanes_k12", "tf_exl3_pfd_fp8_combine_k12", 45056 },
++        }) |entry| {
+             const idx = entry[0];
+             const mod_i = entry[1];
+             const sym0 = entry[2];
+             const sym1 = entry[3];
+-            const smem_b: u32 = entry[4];
++            const symc = entry[4];
++            const smem_b: u32 = entry[5];
+             if (pf[mod_i].function(sym0) catch null) |fun| {
+                 f.pfd_fp8[idx][0] = if (try fitShared(fun, sym0, smem_b, optin)) fun else null;
+             } else f.pfd_fp8[idx][0] = null;
+             if (pf[mod_i].function(sym1) catch null) |fun| {
+                 f.pfd_fp8[idx][1] = if (try fitShared(fun, sym1, smem_b, optin)) fun else null;
+             } else f.pfd_fp8[idx][1] = null;
++            if (pf[mod_i].function(symc) catch null) |fun| {
++                f.pfd_fp8_combine[idx] = if (try fitShared(fun, symc, smem_b, optin)) fun else null;
++            } else f.pfd_fp8_combine[idx] = null;
+         }
+         f.gate_copy = try m_gate.function("_ZN17dsv41_engram_gate16gate_copy_kernelEPxiiPKhxPhxxi");
+         f.paced = try m_pace.function("_ZN12dsv41_l2pace12paced_kernelEPKlijmm");
+@@ -514,6 +522,13 @@ pub const PfdFp8Scratch = struct {
+         return !std.mem.eql(u8, std.mem.span(v), "0");
+     }
+ 
++    pub fn combineEnabled() bool {
++        const v = std.c.getenv("TF_DSV41_PF_W2_COMBINE") orelse return true;
++        const s = std.mem.span(v);
++        if (s.len == 0) return true;
++        return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++    }
++
+     pub const Lease = struct {
+         sc: *PfdFp8Scratch,
+         ptr: u64,
+@@ -778,6 +793,46 @@ pub const Ops = struct {
+         return false;
+     }
+ 
++    /// 0170: Fused rot_in + quant_e4m3 + FP8 shared-expert w2 GEMM + FP32 routed combine_add -> BF16 out.
++    pub fn pfdGemmRotFp8Combine(o: Ops, a: pfd.Args, x_ptr: u64, x_dtype: c_int, suh_ptr: u64, k2: u32, cfg: usize, words: usize, routed_y: u64, routed_wts: u64, routed_slots: usize) !bool {
++        try pfd.check(a, k2, false, cfg, words);
++        const M: usize = @intCast(a.M);
++        const K: usize = @intCast(a.K);
++        const N: usize = @intCast(a.N);
++        if (PfdFp8Scratch.enabled() and PfdFp8Scratch.combineEnabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0 and a.out_type == @backingInt(pfd.OutType.bf16) and routed_slots > 0) {
++            const fp8_idx: usize = if (k2 == 10) 0 else 1;
++            if (o.pfd_scratch) |sc| if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8_combine[fp8_idx]) |ffn| {
++                const x8_bytes = (M * K + 255) & ~@as(usize, 255);
++                const xsc_bytes = M * @sizeOf(f32);
++                const lease = try sc.acquire(o.s, x8_bytes + xsc_bytes);
++                defer lease.release();
++                const x8_ptr = lease.ptr;
++                const xsc_ptr = lease.ptr + x8_bytes;
++                var qargs: cuda.Args = .{};
++                qargs.add(x_ptr);
++                qargs.add(x_dtype);
++                qargs.add(suh_ptr);
++                qargs.add(x8_ptr);
++                qargs.add(xsc_ptr);
++                qargs.add(a.M);
++                qargs.add(a.K);
++                try o.go(rqfn, .{ M, 1, 1 }, 256, @intCast(K * 2), null, &qargs);
++                var a8 = a;
++                a8.xh = x8_ptr;
++                var fargs: cuda.Args = .{};
++                fargs.add(a8);
++                fargs.add(xsc_ptr);
++                fargs.add(routed_y);
++                fargs.add(routed_wts);
++                fargs.add(@as(c_int, @intCast(routed_slots)));
++                const smem_b: u32 = if (k2 == 10) 43008 else 45056;
++                try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++                return true;
++            };
++        }
++        return false;
++    }
++
+     /// pfdense.cpp gemm: out [M, N] = xh [M, K] (rotated, fp16) through the trellis decoded in the kernel.
+     pub fn pfdGemm(o: Ops, a: pfd.Args, k2: u32, lanes: bool, cfg: usize, words: usize) !void {
+         try pfd.check(a, k2, lanes, cfg, words);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 6dc2cdd6..f48b5e60 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -357,6 +357,26 @@ pub fn pfdenseExt(o: ops.Ops, linears: @import("cuda").qlinear.block.dense.Ops,
+         try o.pfdGemm(a, k2, lanes, cfg, words);
+         return true;
+     }
++    if (is(func, "gemm_combine")) {
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "out", "K2", "lanes", "cfg", "group", "rot_x", "rot_suh", "routed_y", "routed_wts", "routed_slots" } };
++        const xh = try c.tensor(0);
++        const T = try c.tensor(1);
++        const out = try c.tensor(6);
++        if (out.dtype != .bf16) return error.WrongArgument;
++        const a: ops.pfd.Args = .{ .xh = xh.ptr, .T = T.ptr, .stride_k = try c.int(2), .stride_nb = try c.int(3), .svh = try c.ptr(4), .bias = try c.ptrOrNull(5), .out = out.ptr, .o_stride = out.stride[0], .M = @intCast(try dim(xh, 0)), .K = @intCast(try dim(xh, 1)), .N = @intCast(try dim(out, 1)), .group = @intCast(try c.int(10)), .out_type = @backingInt(ops.pfd.OutType.bf16) };
++        const k2 = try c.u(7);
++        const cfg = try c.usz(9);
++        const words: usize = @intCast(numel(T));
++        const rx = try c.tensor(11);
++        const rsuh = try c.ptr(12);
++        const rdt = try replay.ioType(rx.dtype);
++        const ry = try c.tensor(13);
++        const rw = try c.tensor(14);
++        if (ry.dtype != .f32 or rw.dtype != .f32) return error.WrongArgument;
++        const rslots = try c.usz(15);
++        if (try o.pfdGemmRotFp8Combine(a, rx.ptr, @backingInt(rdt), rsuh, k2, cfg, words, ry.ptr, rw.ptr, rslots)) return true;
++        return error.Unsupported;
++    }
+     if (is(func, "dequant")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "T", "W", "stride_k", "stride_nb", "K2", "lanes" } };
+         const w = try c.tensor(1);
+-- 
+2.43.0
+

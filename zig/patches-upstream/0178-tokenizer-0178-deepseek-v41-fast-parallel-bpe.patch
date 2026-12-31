@@ -1,0 +1,524 @@
+From 3cf5cf17593959f2f506619dcbb145e3f228579f Mon Sep 17 00:00:00 2001
+From: Antigravity <ag@local>
+Date: Wed, 30 Dec 2026 13:25:07 +0200
+Subject: [PATCH] tokenizer: 0178 DeepSeek-V4.1 fast parallel BPE scanner and
+ noop-normalizer support
+
+---
+ zig/src/core/tokenizer/fast_bpe.zig          |  44 ++-
+ zig/src/core/tokenizer/fast_bpe_parallel.zig |   2 +-
+ zig/src/core/tokenizer/fast_split.zig        | 322 ++++++++++++++++++-
+ zig/src/core/tokenizer/steps.zig             |   5 +-
+ zig/src/core/tokenizer/tokenizer.zig         |  20 +-
+ 5 files changed, 374 insertions(+), 19 deletions(-)
+
+diff --git a/zig/src/core/tokenizer/fast_bpe.zig b/zig/src/core/tokenizer/fast_bpe.zig
+index 089ae825..7b47e678 100644
+--- a/zig/src/core/tokenizer/fast_bpe.zig
++++ b/zig/src/core/tokenizer/fast_bpe.zig
+@@ -36,6 +36,26 @@ pub const FastPath = struct {
+     byte_ids: [256]u32,
+ };
+ 
++fn isNoopNormalizer(norm: ?steps.Normalizer) bool {
++    const n = norm orelse return true;
++    return switch (n) {
++        .sequence => |items| for (items) |item| {
++            if (!isNoopNormalizer(item)) break false;
++        } else true,
++        else => false,
++    };
++}
++
++fn isIsolatedStage(pt: steps.PreTokenizer, want: fast_split.Stage) bool {
++    if (pt != .split or pt.split.behavior != .isolated or pt.split.invert) return false;
++    if (pt.split.pattern != .regex) return false;
++    return pt.split.fast_stage == want;
++}
++
++fn isPlainByteLevel(pt: steps.PreTokenizer) bool {
++    return pt == .byte_level and !pt.byte_level.add_prefix_space and pt.byte_level.regex == null;
++}
++
+ /// Detects whether `model`, `normalizer` and `pre_tokenizer` qualify for the fused ByteLevel BPE fast path.
+ pub fn detect(
+     model: *const models.Model,
+@@ -43,15 +63,23 @@ pub fn detect(
+     normalizer: ?steps.Normalizer,
+     pre_tokenizer: ?steps.PreTokenizer,
+ ) ?FastPath {
+-    if (model.kind != .bpe or model.prefix != null or model.suffix != null or normalizer != null) return null;
++    if (model.kind != .bpe or model.prefix != null or model.suffix != null or !isNoopNormalizer(normalizer)) return null;
+     const pre = pre_tokenizer orelse return null;
+-    if (pre != .sequence or pre.sequence.len != 2) return null;
+-    const first = pre.sequence[0];
+-    const second = pre.sequence[1];
+-    if (first != .split or first.split.behavior != .isolated or first.split.invert) return null;
+-    if (first.split.pattern != .regex) return null;
+-    const split_kind = first.split.fast_split orelse return null;
+-    if (second != .byte_level or second.byte_level.add_prefix_space or second.byte_level.regex != null) return null;
++    if (pre != .sequence) return null;
++    const seq = pre.sequence;
++    const split_kind: fast_split.Kind = blk: {
++        if (seq.len == 2 and seq[0] == .split and seq[0].split.behavior == .isolated and !seq[0].split.invert and
++            seq[0].split.pattern == .regex and isPlainByteLevel(seq[1]))
++        {
++            break :blk seq[0].split.fast_split orelse return null;
++        }
++        if (seq.len == 4 and isIsolatedStage(seq[0], .dsv41_num) and isIsolatedStage(seq[1], .dsv41_cjk) and
++            isIsolatedStage(seq[2], .dsv41_main) and isPlainByteLevel(seq[3]))
++        {
++            break :blk .deepseek_v41;
++        }
++        return null;
++    };
+     var byte_ids: [256]u32 = undefined;
+     for (0..256) |b| {
+         const u = byte_utf8[b];
+diff --git a/zig/src/core/tokenizer/fast_bpe_parallel.zig b/zig/src/core/tokenizer/fast_bpe_parallel.zig
+index 38f9a710..e16f4cf4 100644
+--- a/zig/src/core/tokenizer/fast_bpe_parallel.zig
++++ b/zig/src/core/tokenizer/fast_bpe_parallel.zig
+@@ -10,7 +10,7 @@ pub const Segment = fast_bpe.Segment;
+ 
+ /// Thread-dispatch thresholds for parallel ByteLevel-BPE encoding.
+ pub const Config = struct {
+-    parallel_min_bytes: usize = 64 * 1024,
++    parallel_min_bytes: usize = 16 * 1024,
+     parallel_max_threads: usize = 10,
+ };
+ 
+diff --git a/zig/src/core/tokenizer/fast_split.zig b/zig/src/core/tokenizer/fast_split.zig
+index 75c52e05..c850ea4a 100644
+--- a/zig/src/core/tokenizer/fast_split.zig
++++ b/zig/src/core/tokenizer/fast_split.zig
+@@ -4,7 +4,10 @@ const unicode = @import("unicode.zig");
+ const regex = @import("regex.zig");
+ 
+ /// Supported fast pre-tokenizer regex families.
+-pub const Kind = enum { o200k };
++pub const Kind = enum { o200k, deepseek_v41 };
++
++/// Per-Split regex tag detected at tokenizer.json parse time.
++pub const Stage = enum { o200k, dsv41_num, dsv41_cjk, dsv41_main };
+ 
+ /// The exact Split regex used by Inkling 2 Mini and o200k checkpoints.
+ pub const o200k_pattern =
+@@ -12,12 +15,31 @@ pub const o200k_pattern =
+     "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?" ++
+     "|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+ 
++/// The exact 3-Split regex sequence used by DeepSeek-V4.1 checkpoints (literal \r\n inside JSON strings).
++pub const dsv41_num_pattern = "\\p{N}{1,3}";
++pub const dsv41_cjk_pattern = "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
++pub const dsv41_main_pattern =
++    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+" ++
++    "|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+" ++
++    "| ?[\\p{P}\\p{S}]+[\r\n]*" ++
++    "|\\s*[\r\n]+" ++
++    "|\\s+(?!\\S)|\\s+";
++
+ /// Returns the matching fast scanner kind if `pattern` has an exact verified fast implementation.
+ pub fn detect(pattern: []const u8) ?Kind {
+     if (std.mem.eql(u8, pattern, o200k_pattern)) return .o200k;
+     return null;
+ }
+ 
++/// Returns the matching per-Split stage tag for `pattern`.
++pub fn detectStage(pattern: []const u8) ?Stage {
++    if (std.mem.eql(u8, pattern, o200k_pattern)) return .o200k;
++    if (std.mem.eql(u8, pattern, dsv41_num_pattern)) return .dsv41_num;
++    if (std.mem.eql(u8, pattern, dsv41_cjk_pattern)) return .dsv41_cjk;
++    if (std.mem.eql(u8, pattern, dsv41_main_pattern)) return .dsv41_main;
++    return null;
++}
++
+ const Flags = packed struct(u8) {
+     letter: bool = false,
+     number: bool = false,
+@@ -146,9 +168,192 @@ fn tryWord(s: []const u8, pos: usize, comptime tryAt: fn ([]const u8, usize) ?us
+ pub fn next(kind: Kind, s: []const u8, pos: *usize) ?[2]usize {
+     return switch (kind) {
+         .o200k => nextO200k(s, pos),
++        .deepseek_v41 => nextDeepSeekV41(s, pos),
++    };
++}
++
++const DsFlags = packed struct(u8) {
++    letter: bool = false,
++    mark: bool = false,
++    number: bool = false,
++    punct_sym: bool = false,
++    space: bool = false,
++    newline: bool = false,
++    ascii_alpha: bool = false,
++    ascii_punct: bool = false,
++};
++
++const ds_ascii_table: [128]DsFlags = blk: {
++    var tbl: [128]DsFlags = undefined;
++    for (0..128) |b| {
++        const is_alpha = (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
++        const is_num = b >= '0' and b <= '9';
++        const is_sp = (b >= 9 and b <= 13) or b == ' ';
++        const is_ap = (b >= '!' and b <= '/') or (b >= ':' and b <= '@') or (b >= '[' and b <= '`') or (b >= '{' and b <= '~');
++        tbl[b] = .{
++            .letter = is_alpha,
++            .number = is_num,
++            .punct_sym = is_ap,
++            .space = is_sp,
++            .newline = b == '\r' or b == '\n',
++            .ascii_alpha = is_alpha,
++            .ascii_punct = is_ap,
++        };
++    }
++    break :blk tbl;
++};
++
++const DsChar = struct { len: usize, cp: u21, f: DsFlags, cjk: bool };
++
++inline fn isCjk(cp: u21) bool {
++    return (cp >= 0x4E00 and cp <= 0x9FA5) or (cp >= 0x3040 and cp <= 0x309F) or (cp >= 0x30A0 and cp <= 0x30FF);
++}
++
++inline fn classifyDs(s: []const u8, i: usize) DsChar {
++    const b = s[i];
++    if (b < 0x80) return .{ .len = 1, .cp = b, .f = ds_ascii_table[b], .cjk = false };
++    const d = unicode.decodeAt(s, i);
++    const cat = unicode.category(d.cp);
++    const m = unicode.bit(cat);
++    return .{
++        .len = d.len,
++        .cp = d.cp,
++        .f = .{
++            .letter = (m & unicode.letter) != 0,
++            .mark = (m & unicode.mark) != 0,
++            .number = (m & unicode.number) != 0,
++            .punct_sym = (m & (unicode.punctuation | unicode.symbol)) != 0,
++            .space = unicode.isSpace(d.cp),
++        },
++        .cjk = isCjk(d.cp),
+     };
+ }
+ 
++inline fn dsAtPieceEnd(ch: DsChar, in_cjk: bool) bool {
++    return if (in_cjk) !ch.cjk else (ch.cjk or ch.f.number);
++}
++
++/// Exact Stage-3 regex match at `start` within the current Stage-1/2 piece (`in_cjk`), or null if unmatched.
++fn matchDsStage3At(s: []const u8, start: usize, in_cjk: bool) ?usize {
++    if (start >= s.len) return null;
++    const ch0 = classifyDs(s, start);
++    if (dsAtPieceEnd(ch0, in_cjk)) return null;
++
++    // Branch 1: `[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+` (ASCII only, never in_cjk).
++    if (ch0.f.ascii_punct) {
++        const p1 = start + 1;
++        if (p1 < s.len and s[p1] < 0x80 and ds_ascii_table[s[p1]].ascii_alpha) {
++            var end = p1 + 1;
++            while (end < s.len and s[end] < 0x80 and ds_ascii_table[s[end]].ascii_alpha) end += 1;
++            return end;
++        }
++    }
++
++    // Branch 2: `[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+`.
++    // Greedy optional prefix: try consuming ch0 as prefix if it matches `[^\r\n\p{L}\p{P}\p{S}]`.
++    if (!ch0.f.newline and !ch0.f.letter and !ch0.f.punct_sym) {
++        const p1 = start + ch0.len;
++        if (p1 < s.len) {
++            const ch1 = classifyDs(s, p1);
++            if (!dsAtPieceEnd(ch1, in_cjk) and (ch1.f.letter or ch1.f.mark)) {
++                var end = p1 + ch1.len;
++                while (end < s.len) {
++                    const ch = classifyDs(s, end);
++                    if (dsAtPieceEnd(ch, in_cjk) or !(ch.f.letter or ch.f.mark)) break;
++                    end += ch.len;
++                }
++                return end;
++            }
++        }
++    }
++    if (ch0.f.letter or ch0.f.mark) {
++        var end = start + ch0.len;
++        while (end < s.len) {
++            const ch = classifyDs(s, end);
++            if (dsAtPieceEnd(ch, in_cjk) or !(ch.f.letter or ch.f.mark)) break;
++            end += ch.len;
++        }
++        return end;
++    }
++
++    // Branch 3: ` ?[\p{P}\p{S}]+[\r\n]*`.
++    const p3_start = if (ch0.cp == ' ') start + 1 else start;
++    if (p3_start < s.len) {
++        const c3 = classifyDs(s, p3_start);
++        if (!dsAtPieceEnd(c3, in_cjk) and c3.f.punct_sym) {
++            var end = p3_start + c3.len;
++            while (end < s.len) {
++                const ch = classifyDs(s, end);
++                if (dsAtPieceEnd(ch, in_cjk) or !ch.f.punct_sym) break;
++                end += ch.len;
++            }
++            if (!in_cjk) {
++                while (end < s.len and (s[end] == '\r' or s[end] == '\n')) end += 1;
++            }
++            return end;
++        }
++    }
++
++    // Branches 4, 5, 6: `\s*[\r\n]+ | \s+(?!\S) | \s+`.
++    if (ch0.f.space) {
++        var end = start + ch0.len;
++        var last_rn_end: ?usize = if (ch0.f.newline) end else null;
++        var prev_start = start;
++        var hit_non_space = false;
++        while (end < s.len) {
++            const ch = classifyDs(s, end);
++            if (dsAtPieceEnd(ch, in_cjk)) break;
++            if (!ch.f.space) {
++                hit_non_space = true;
++                break;
++            }
++            prev_start = end;
++            end += ch.len;
++            if (ch.f.newline) last_rn_end = end;
++        }
++        if (last_rn_end) |rn| return rn;
++        return if (hit_non_space and prev_start > start) prev_start else end;
++    }
++
++    return null;
++}
++
++fn nextDeepSeekV41(s: []const u8, pos: *usize) ?[2]usize {
++    const start = pos.*;
++    if (start >= s.len) return null;
++    const ch0 = classifyDs(s, start);
++
++    // Stage 1: `\p{N}{1,3}` (never split further by Stage 2 or Stage 3).
++    if (ch0.f.number) {
++        var end = start + ch0.len;
++        var n: usize = 1;
++        while (n < 3 and end < s.len) : (n += 1) {
++            const ch = classifyDs(s, end);
++            if (!ch.f.number) break;
++            end += ch.len;
++        }
++        pos.* = end;
++        return .{ start, end };
++    }
++
++    // Stage 2 + Stage 3 fused single-pass scanner.
++    const in_cjk = ch0.cjk;
++    if (matchDsStage3At(s, start, in_cjk)) |end| {
++        pos.* = end;
++        return .{ start, end };
++    }
++    // Unmatched gap within the current Stage-2 piece (e.g. \p{C} not followed by [\p{L}\p{M}]).
++    var end = start + ch0.len;
++    while (end < s.len) {
++        const ch = classifyDs(s, end);
++        if (dsAtPieceEnd(ch, in_cjk)) break;
++        if (matchDsStage3At(s, end, in_cjk) != null) break;
++        end += ch.len;
++    }
++    pos.* = end;
++    return .{ start, end };
++}
++
+ fn nextO200k(s: []const u8, pos: *usize) ?[2]usize {
+     const start = pos.*;
+     if (start >= s.len) return null;
+@@ -224,9 +429,38 @@ fn nextO200k(s: []const u8, pos: *usize) ?[2]usize {
+ pub fn findSafeCut(kind: Kind, s: []const u8, target: usize, min_pos: usize, max_pos: usize) ?usize {
+     return switch (kind) {
+         .o200k => findSafeCutO200k(s, target, min_pos, max_pos),
++        .deepseek_v41 => findSafeCutDeepSeekV41(s, target, min_pos, max_pos),
+     };
+ }
+ 
++inline fn isAsciiAlpha(b: u8) bool {
++    return (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z');
++}
++
++inline fn isSafeCutDs(s: []const u8, p: usize) bool {
++    if (s[p - 1] == '\n' and isAsciiAlnum(s[p])) return true;
++    return p + 1 < s.len and isAsciiAlpha(s[p - 1]) and s[p] == ' ' and isAsciiAlpha(s[p + 1]);
++}
++
++fn findSafeCutDeepSeekV41(s: []const u8, target: usize, min_pos: usize, max_pos: usize) ?usize {
++    const lo = @max(min_pos, 1);
++    const hi = @min(max_pos, s.len -| 1);
++    if (lo > hi) return null;
++    const t = std.math.clamp(target, lo, hi);
++    var delta: usize = 0;
++    while (t + delta <= hi or t >= lo + delta) : (delta += 1) {
++        if (t + delta <= hi) {
++            const p = t + delta;
++            if (isSafeCutDs(s, p)) return p;
++        }
++        if (delta > 0 and t >= lo + delta) {
++            const p = t - delta;
++            if (isSafeCutDs(s, p)) return p;
++        }
++    }
++    return null;
++}
++
+ fn findSafeCutO200k(s: []const u8, target: usize, min_pos: usize, max_pos: usize) ?usize {
+     const lo = @max(min_pos, 1);
+     const hi = @min(max_pos, s.len -| 1);
+@@ -305,3 +539,89 @@ test "fast_split matches regex.zig across edge cases and 20k fuzzed strings" {
+         try checkParity(a, &compiled, &m, buf.items);
+     }
+ }
++
++fn checkParityDeepSeek(a: std.mem.Allocator, re0: *const regex.Regex, re1: *const regex.Regex, re2: *const regex.Regex, m: *regex.Matcher, s: []const u8) !void {
++    // Reference: 3 sequential Isolated Split passes over s.
++    var cur: std.ArrayList([2]usize) = .empty;
++    defer cur.deinit(a);
++    var nxt: std.ArrayList([2]usize) = .empty;
++    defer nxt.deinit(a);
++    if (s.len > 0) try cur.append(a, .{ 0, s.len });
++    const res = [_]*const regex.Regex{ re0, re1, re2 };
++    for (res) |re| {
++        nxt.clearRetainingCapacity();
++        for (cur.items) |sp| {
++            var hits: std.ArrayList([2]usize) = .empty;
++            defer hits.deinit(m.a);
++            try re.findAll(m, s[sp[0]..sp[1]], &hits);
++            var prev: usize = 0;
++            const len = sp[1] - sp[0];
++            for (hits.items) |h| {
++                if (prev != h[0]) try nxt.append(a, .{ sp[0] + prev, sp[0] + h[0] });
++                if (h[1] > h[0]) try nxt.append(a, .{ sp[0] + h[0], sp[0] + h[1] });
++                prev = h[1];
++            }
++            if (prev != len) try nxt.append(a, .{ sp[0] + prev, sp[0] + len });
++        }
++        std.mem.swap(std.ArrayList([2]usize), &cur, &nxt);
++    }
++    var got: std.ArrayList([2]usize) = .empty;
++    defer got.deinit(a);
++    var pos: usize = 0;
++    while (next(.deepseek_v41, s, &pos)) |span| try got.append(a, span);
++    try std.testing.expectEqualSlices([2]usize, cur.items, got.items);
++
++    // Also verify every safe cut splits identically to whole-string scanning.
++    if (s.len >= 4) {
++        if (findSafeCut(.deepseek_v41, s, s.len / 2, 1, s.len - 1)) |cut| {
++            var split_got: std.ArrayList([2]usize) = .empty;
++            defer split_got.deinit(a);
++            var p0: usize = 0;
++            while (next(.deepseek_v41, s[0..cut], &p0)) |sp| try split_got.append(a, sp);
++            var p1: usize = 0;
++            while (next(.deepseek_v41, s[cut..], &p1)) |sp| try split_got.append(a, .{ cut + sp[0], cut + sp[1] });
++            try std.testing.expectEqualSlices([2]usize, got.items, split_got.items);
++        }
++    }
++}
++
++test "fast_split deepseek_v41 matches 3-stage regex across edge cases and 20k fuzzed strings" {
++    const a = std.testing.allocator;
++    var arena = std.heap.ArenaAllocator.init(a);
++    defer arena.deinit();
++    var m = regex.Matcher{ .a = arena.allocator() };
++    var prog_arena = std.heap.ArenaAllocator.init(a);
++    defer prog_arena.deinit();
++    const re0 = try regex.Regex.compile(prog_arena.allocator(), dsv41_num_pattern);
++    const re1 = try regex.Regex.compile(prog_arena.allocator(), dsv41_cjk_pattern);
++    const re2 = try regex.Regex.compile(prog_arena.allocator(), dsv41_main_pattern);
++
++    const fixed = [_][]const u8{
++        "",
++        "hello world foo bar baz",
++        "   foo   bar  ",
++        "  \r\n  \n  baz",
++        "$var _foo .bar ->baz !a !A !1 ! ",
++        "1234567890 123abc abc1234 42.5",
++        "你好世界 123 あいう\u{3099}\u{309B}\u{30A0}\u{30FB}カタカナ test",
++        "\x01\x02abc \x01\x02! \x01\x02 \x01\x02123 \x00\x07",
++        "cafe\u{0301} \u{0301}b \u{00A0}hello \t\thello \t\n\n  \n ",
++    };
++    for (fixed) |s| try checkParityDeepSeek(a, &re0, &re1, &re2, &m, s);
++
++    const pool = [_][]const u8{
++        "a", "A", "z", "Z", "0", "9", " ", "\t", "\r", "\n", "/", "'", "!", ".", ",", "$", "_", "-", "\"", "(", ")",
++        "é", "e\u{0301}", "\u{0301}", "あ", "漢", "\u{3099}", "\u{309B}", "\u{30A0}", "\u{30FB}", "ア",
++        "\u{00A0}", "🚀", "\u{0661}", "\x01", "\x02",
++    };
++    var prng = std.Random.DefaultPrng.init(0x5eed4141);
++    const rng = prng.random();
++    var buf: std.ArrayList(u8) = .empty;
++    defer buf.deinit(a);
++    for (0..20_000) |_| {
++        buf.clearRetainingCapacity();
++        const pieces = rng.uintLessThan(usize, 18);
++        for (0..pieces) |_| try buf.appendSlice(a, pool[rng.uintLessThan(usize, pool.len)]);
++        try checkParityDeepSeek(a, &re0, &re1, &re2, &m, buf.items);
++    }
++}
+diff --git a/zig/src/core/tokenizer/steps.zig b/zig/src/core/tokenizer/steps.zig
+index 3e0a621c..8a3d65f7 100644
+--- a/zig/src/core/tokenizer/steps.zig
++++ b/zig/src/core/tokenizer/steps.zig
+@@ -250,7 +250,7 @@ fn scheme(v: Value) Error!Scheme {
+ 
+ pub const PreTokenizer = union(enum) {
+     sequence: []const PreTokenizer,
+-    split: struct { pattern: Pattern, behavior: Behavior, invert: bool, fast_split: ?fast_split.Kind = null },
++    split: struct { pattern: Pattern, behavior: Behavior, invert: bool, fast_split: ?fast_split.Kind = null, fast_stage: ?fast_split.Stage = null },
+     byte_level: struct { add_prefix_space: bool, regex: ?regex.Regex },
+     metaspace: struct { replacement: []const u8, scheme: Scheme, split: bool },
+     whitespace_split,
+@@ -266,7 +266,8 @@ pub const PreTokenizer = union(enum) {
+             } else return error.InvalidTokenizer;
+             const pat_val = field(v, "pattern");
+             const split_kind = if (pat_val) |pv| (if (string(pv, "Regex")) |rs| fast_split.detect(rs) else null) else null;
+-            return .{ .split = .{ .pattern = try Pattern.parse(a, pat_val), .behavior = @fromBackingInt(@intCast(index)), .invert = flag(v, "invert", false), .fast_split = split_kind } };
++            const split_stage = if (pat_val) |pv| (if (string(pv, "Regex")) |rs| fast_split.detectStage(rs) else null) else null;
++            return .{ .split = .{ .pattern = try Pattern.parse(a, pat_val), .behavior = @fromBackingInt(@intCast(index)), .invert = flag(v, "invert", false), .fast_split = split_kind, .fast_stage = split_stage } };
+         }
+         if (std.mem.eql(u8, kind, "ByteLevel"))
+             return .{ .byte_level = .{ .add_prefix_space = flag(v, "add_prefix_space", true), .regex = if (flag(v, "use_regex", true)) try regex.Regex.compile(a, gpt2_pattern) else null } };
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index d58ff91c..08c0c57d 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -124,6 +124,7 @@ pub const Tokenizer = struct {
+         const split = firstSplit(pre) orelse return error.NoSplitRegex;
+         split.pattern = .{ .regex = try regex.Regex.compile(t.arena.?.allocator(), pattern) };
+         split.fast_split = fast_split.detect(pattern);
++        split.fast_stage = fast_split.detectStage(pattern);
+         t.fast = fast_bpe.detect(&t.model, &t.vocab, t.normalizer, t.pre_tokenizer);
+         if (t.memo) |m| {
+             const gpa = m.gpa;
+@@ -304,13 +305,18 @@ pub const Tokenizer = struct {
+                 try t.refuseAdded(ids.items[start..]);
+                 continue;
+             };
+-            var pieces: std.ArrayList(steps.Piece) = .empty;
+-            try pieces.append(ctx.a, .{ .text = part, .first = kind.first });
+-            if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
+-            for (pieces.items) |piece| {
+-                const from = ids.items.len;
+-                try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
+-                if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
++            if (t.fast) |*fp| {
++                try fast_bpe_parallel.encode(fp, &t.model, &t.vocab, t.allocator, ctx.a, part, ids);
++                if (spans.len > 0) try t.refuseAdded(ids.items[start..]);
++            } else {
++                var pieces: std.ArrayList(steps.Piece) = .empty;
++                try pieces.append(ctx.a, .{ .text = part, .first = kind.first });
++                if (t.pre_tokenizer) |*p| try p.apply(ctx, &pieces);
++                for (pieces.items) |piece| {
++                    const from = ids.items.len;
++                    try t.model.tokenize(ctx, &t.vocab, piece.text, ids);
++                    if (spans.len > 0) try t.refuseAdded(ids.items[from..]);
++                }
+             }
+             if (memo) |m| m.putAs(part, kind, ids.items[start..]);
+         }
+-- 
+2.43.0
+
