@@ -132,6 +132,8 @@ GRAMMAR="${GRAMMAR:-1}"
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 # 0 (default): strip suppressed DSML post-hoc; 1: pass TENSORFOLD_TOOL_NONE_GRAMMAR=1 to block DSML during decode under tool_choice="none" (#336)
 TOOL_NONE_GRAMMAR="${TOOL_NONE_GRAMMAR:-${TENSORFOLD_TOOL_NONE_GRAMMAR:-${TF_DSV41_TOOL_NONE_GRAMMAR:-0}}}"
+# 0 (default): leave unoffered DSML tool invokes unaliased (#372); 1: pass TENSORFOLD_TOOL_NAME_ALIAS=1 to map unique <prefix>_<name> or synonym matches whose schema fits (#297)
+TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
@@ -473,6 +475,7 @@ dsv41_engine_env() {
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
     "TENSORFOLD_TOOL_NONE_GRAMMAR=$TOOL_NONE_GRAMMAR"
+    "TENSORFOLD_TOOL_NAME_ALIAS=$TOOL_NAME_ALIAS"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
@@ -612,6 +615,8 @@ dsv41_engine_env() {
   [[ -z "$L2PF_HEAD_MB" ]] || _out+=("TF_DSV41_L2PF_HEAD_MB=$L2PF_HEAD_MB")
   [[ -z "$L2PF_DELAY_US" ]] || _out+=("TF_DSV41_L2PF_DELAY_US=$L2PF_DELAY_US")
   [[ -z "$L2PF_ENGRAM_LATE" ]] || _out+=("TF_DSV41_L2PF_ENGRAM_LATE=$L2PF_ENGRAM_LATE")
+  [[ -z "${BUS_PIECES:-${TF_DSV41_BUS_PIECES:-}}" ]] || _out+=("TF_DSV41_BUS_PIECES=${BUS_PIECES:-$TF_DSV41_BUS_PIECES}")
+  [[ -z "${BUS_LEAD_US:-${TF_DSV41_BUS_LEAD_US:-}}" ]] || _out+=("TF_DSV41_BUS_LEAD_US=${BUS_LEAD_US:-$TF_DSV41_BUS_LEAD_US}")
   [[ -z "$ENGRAM_WKV_SHARD" ]] || _out+=("TF_DSV41_ENGRAM_WKV_SHARD=$ENGRAM_WKV_SHARD")
   [[ -z "${PF_TBO:-}" ]] || _out+=("TF_DSV41_PF_TBO=$PF_TBO")
   [[ -z "$ATTN_SPLIT_P2" ]] || _out+=("TF_DSV41_ATTN_SPLIT_P2=$ATTN_SPLIT_P2")
@@ -759,6 +764,12 @@ check_prompt_split_knobs() {
   [[ "${PF_SEARCH_SPLIT:-${TF_DSV41_PF_SEARCH_SPLIT:-0}}" =~ ^(0|off|1|stream|all)$ ]] || die "PF_SEARCH_SPLIT must be 0, stream or all, not ${PF_SEARCH_SPLIT:-$TF_DSV41_PF_SEARCH_SPLIT}"
   [[ "${DS_COMPACT_ADAPT:-${TF_DSV41_DS_COMPACT_ADAPT:-0}}" =~ ^[01]$ ]] || die "DS_COMPACT_ADAPT must be 0 or 1, not ${DS_COMPACT_ADAPT:-$TF_DSV41_DS_COMPACT_ADAPT}"
   [[ "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-0}}" != 1 || "$PF_ROUTER_TC" != 1 ]] || die "PF_ROUTER_SPLIT=1 does not work with PF_ROUTER_TC=1: set one of them"
+}
+
+check_bus_knobs() {
+  local pieces="${BUS_PIECES:-${TF_DSV41_BUS_PIECES:-0}}" lead="${BUS_LEAD_US:-${TF_DSV41_BUS_LEAD_US:-12}}"
+  [[ "$pieces" =~ ^(0|[1-9][0-9]?)$ ]] && (( pieces <= 64 )) || die "BUS_PIECES must be an integer from 0 to 64, not $pieces"
+  [[ "$lead" =~ ^(0|[1-9][0-9]?)$ ]] && (( lead <= 63 )) || die "BUS_LEAD_US must be an integer from 0 to 63, not $lead"
 }
 
 check_prepared_knobs() {

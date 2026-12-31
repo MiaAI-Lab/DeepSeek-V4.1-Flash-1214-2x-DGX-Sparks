@@ -1580,6 +1580,7 @@ class ToolGrammarAndSampling(StartRestart):
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
         self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=0", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out)
         for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
             self.assertNotIn(flag, out)
 
@@ -1587,10 +1588,12 @@ class ToolGrammarAndSampling(StartRestart):
         code, out = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1",
             "TEMPERATURE": "0.6", "TOP_P": "0.95", "TOP_K": "20", "MIN_P": "0.05",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=1", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=1", out)
         self.assertIn("--temperature 0.6", out)
         self.assertIn("--top-p 0.95", out)
         self.assertIn("--top-k 20", out)
@@ -1599,9 +1602,11 @@ class ToolGrammarAndSampling(StartRestart):
         code2, out2 = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1", "TOOL_GRAMMAR": "0",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1", "TOOL_NAME_ALIAS": "0",
         })
         self.assertEqual(code2, 0, out2)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out2)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out2)
 
     def test_tool_none_grammar_precedence(self):
         code, out = self.run_script(["start.sh"], {
@@ -1631,6 +1636,7 @@ class ToolGrammarAndSampling(StartRestart):
         for extra, msg in [
             ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
             ({"TOOL_NONE_GRAMMAR": "2"}, "TOOL_NONE_GRAMMAR must be 0 or 1"),
+            ({"TOOL_NAME_ALIAS": "2"}, "TOOL_NAME_ALIAS must be 0 or 1"),
             ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
             ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),
             ({"TOP_P": "0"}, "TOP_P must be"),
@@ -2037,6 +2043,37 @@ class WarmindKnobs(StartRestart):
                 c2, o2 = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
                 self.assertNotEqual(c2, 0, o2)
                 self.assertIn(expected, o2)
+
+
+class BusKnobs(StartRestart):
+    """BUS_PIECES and BUS_LEAD_US forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+
+    def test_unset_set_wrong_and_both_containers(self):
+        run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
+        for name, on, bad_values in [
+            ("BUS_PIECES", "4", ("65", "-1", "on", "4 ")),
+            ("BUS_LEAD_US", "18", ("64", "-1", "1.5")),
+        ]:
+            engine = f"TF_DSV41_{name}"
+            for extra, want in [
+                ({}, []),
+                ({name: ""}, []),
+                ({name: on}, [f"{engine}={on}"]),
+                ({engine: on}, [f"{engine}={on}"]),
+                ({engine: on, name: "0"}, [f"{engine}=0"]),
+            ]:
+                with self.subTest(extra=extra):
+                    code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual([x for x in out.splitlines() if x.startswith(engine + "=")], want)
+            code, out = self.run_script(["start.sh"], {**run, name: on})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"{engine}={on}"), 2, out)
+            for bad in bad_values:
+                with self.subTest(name=name, bad=bad):
+                    code, out = self.run_script(["start.sh"], {**run, name: bad})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn(f"{name} must be", out)
 
 
 if __name__ == "__main__":

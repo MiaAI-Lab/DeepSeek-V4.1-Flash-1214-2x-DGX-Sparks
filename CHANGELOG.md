@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-31 (v1.7.1)
+
+Bugfix, tool-calling, safety, and decode-perf follow-up (`zig/patches-upstream/0191`–`0196`, 192 total patches onto `ashhart/TensorFold @ 83b5b7f1`), live-verified on `spark7 + spark8`.
+
+- **Critical Tool-Calling & Grammar Fixes (`0191`–`0193`, `0196`):**
+  - **Patch `0191` (PR [#345](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/345), fixes [#332](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/332), `@lxman`):** Replaces `0162`'s `[^<]` regex rewrite with dropping valid top-level XML tool string `minLength`/`maxLength` bounds — fixes live-confirmed silent truncation at `<` on forced tool calls (`if a < b` preserved intact).
+  - **Patch `0192` (PR [#386](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/386), fixes [#385](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/385), `@lxman`):** Combines `tool_choice: "auto"` grammar with JSON Schema / structured output (`response_format` / `text.format` / `output_config.format`) so structured output no longer suppresses auto tool calls.
+  - **Patch `0193` (PR [#315](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/315), implements [#297](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/297), `@lxman`):** Opt-in `TOOL_NAME_ALIAS=0|1` (default `0`) to map unoffered DSML tool names (`bash → shell` / `<server>_bash`) when unambiguously offered.
+  - **Patch `0196` (PR [#353](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/353), fixes [#329](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/329), `@npushkarev`):** Triggers `tool_grammar.optional()` on native `<｜DSML｜ calls>` and `<｜DSML｜tool_calls>` openers, recovers spaced-ASCII `< | DSML | calls>` drift, unwraps mutated `invoke name="tool_call"` wrappers, and recovers valid trailing blocks after unclosed openers.
+- **Bit-Exact Decode Perf & Safety Deltas (`0150`, `0156`, `0194`–`0195`, `#364`):**
+  - **Patch `0194` (PR [#339](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/339), `@volfco`):** Bit-exact `lin2` multi-tile `lanes2_kernel` for `M=17..64` (pairs with `0188` `COPY_MAX_ROWS=64`; OpenAI `prediction` copy-drafting hits **`243.4 tok/s`**).
+  - **Patch `0195` (PR [#375](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/375), `@volfco`):** Opt-in `BUS_PIECES` / `BUS_LEAD_US` bounded L2 prefetch kernel (`dsv41_bus_fill`).
+  - **PR [#364](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/364) (`@volfco`):** Promotes `L2PF_X_MB=9` default in `scripts/config.sh`.
+  - **PR [#338](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/338) & [#343](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/343) (`@volfco`):** Clamps `prompt_offset` to `p_end` in `0150` and enforces 16-byte row alignment before `router_gemm_exact` in `0156`.
+- **Tooling & Crash-Safety Fixes (`#355`, `#377`, `#378`, `#379`, `#383`):**
+  - **PR [#355](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/355) (`@volfco`):** `flush` + `fsync` temp file & directory and pre-check missing cubins in `tools/stream_search/swap.py`.
+  - **PR [#377](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/377), [#378](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/378), [#379](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/379), [#383](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/383) (`@matias-casal`):** Adds `tools/prefix_lanes.py` cold prefix-sharing probe; fixes `bench.py` multi-stream `StatisticsError` & HTTP-200 SSE error handling; fixes `prefill_yield_check.py` finish-time comparison; enforces valid cache counters in `prefix_fanout.py` (`117/117` tool unit tests pass).
+
 ## 2026-12-31 (v1.7.0)
 
 Major GB10 / 2× DGX Spark performance, reliability, and guardrails release (`zig/patches-upstream/0136`–`0190`, 186 total patches onto `ashhart/TensorFold @ 83b5b7f1`), verified end-to-end on `spark7 + spark8` (`DERISKED=1` over NFSv4.2, dual-rail 200 GbE RoCEv2, `VISION=1`, `CONTEXT=1048576`, `PARALLEL=4`, strictly 100% unbiased sampling).

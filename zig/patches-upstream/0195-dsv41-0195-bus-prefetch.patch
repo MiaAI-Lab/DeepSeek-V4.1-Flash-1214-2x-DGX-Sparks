@@ -1,0 +1,961 @@
+From 59e4c2c829d8e4578a5cfe8ef444c1021438e3ac Mon Sep 17 00:00:00 2001
+From: zurih <zurih@spark7.local>
+Date: Thu, 31 Dec 2026 18:57:50 +0200
+Subject: [PATCH] dsv41: 0195 bounded bus-prefetch pieces (BUS_PIECES, PR #375)
+
+---
+ docs/environment-names.md                     |   2 +
+ docs/environment.md                           |   2 +
+ tools/zig/cuda_common_allowlist.json          |   2 +
+ zig/kernels/cuda/deepseek_v41/bus_fill.cuh    |  70 ++++
+ zig/kernels/cuda/deepseek_v41/glue.cu         |   2 +
+ zig/src/core/contract/dsv41_1214_records.zig  |   1 +
+ zig/src/families/deepseek_v41/block.zig       |   2 +-
+ zig/src/families/deepseek_v41/block_attn.zig  |   2 +-
+ .../families/deepseek_v41/block_prefetch.zig  |  20 ++
+ zig/src/families/deepseek_v41/bus.zig         | 132 +++++++
+ zig/src/families/deepseek_v41/bus_test.zig    | 331 ++++++++++++++++++
+ .../deepseek_v41/catalog_geometry.zig         |   1 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |  16 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  16 +
+ .../families/deepseek_v41/kernels_replay.zig  |   1 +
+ .../deepseek_v41/kernels_replay_ops.zig       |  11 +
+ .../deepseek_v41/launch_bounds_test.zig       |   2 +-
+ .../families/deepseek_v41/serve_engine.zig    |   6 +
+ .../deepseek_v41/session_protocol.zig         |  13 +
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 22 files changed, 630 insertions(+), 7 deletions(-)
+ create mode 100644 zig/kernels/cuda/deepseek_v41/bus_fill.cuh
+ create mode 100644 zig/src/families/deepseek_v41/bus.zig
+ create mode 100644 zig/src/families/deepseek_v41/bus_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index d9817dfff..233a48e7d 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -359,6 +359,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_BRANCHES` | tool, test | other |
+ | `TF_DSV41_BRANCHES_PRIO` | tool, test | other |
+ | `TF_DSV41_BRANCHES_ROWS` | tool, test | other |
++| `TF_DSV41_BUS_LEAD_US` | tool, test | other |
++| `TF_DSV41_BUS_PIECES` | tool, test | other |
+ | `TF_DSV41_C1_CONCAVE_COPY` | tool, test | other |
+ | `TF_DSV41_CALIB` | tool, test | writes |
+ | `TF_DSV41_CALIB_BUDGET_MS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 7e6c161c8..00ebc1a56 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -620,6 +620,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_L2PF_PACE_GBPS` | any finite number (default emitter value) |
+ | `TF_DSV41_L2PF_PACE_CTAS` | any finite number (default emitter value) |
+ | `TF_DSV41_L2PF_DELAY_US` | any finite number (default emitter value) |
++| `TF_DSV41_BUS_PIECES` | 0 (off, default) or 1 to 64: how many pieces of 32 KB a decode L2 prefetch may have on their way (`dsv41_bus_fill`), so that other reads do not wait behind a full queue. Needs `TF_DSV41_L2PF=1`. Same on both ranks |
++| `TF_DSV41_BUS_LEAD_US` | 0 to 63 microseconds (default 12), only with `TF_DSV41_BUS_PIECES`: how long a prefetch beside an exchange also keeps to `TF_DSV41_L2PF_PACE_GBPS`, plus 0.41 us for each further row of the window. Same on both ranks |
+ | `TF_DSV41_L2PF_SITES` | comma-separated x, o or f, three entries (case-insensitive) |
+ | `TF_DSV41_L2PF_PACE_SITES` | comma-separated x or f, two entries (case-insensitive) |
+ | `TF_DSV41_L2PF_AT` | one comma-separated before entry (any case) (case-insensitive) |
+diff --git a/tools/zig/cuda_common_allowlist.json b/tools/zig/cuda_common_allowlist.json
+index 5a181fef4..3f3c506a7 100644
+--- a/tools/zig/cuda_common_allowlist.json
++++ b/tools/zig/cuda_common_allowlist.json
+@@ -3,6 +3,8 @@
+ {"path":"zig/kernels/cuda/deepseek_v41/attn_cuda.cu","kind":"asm:cp.async.commit_group","fingerprint":"e3b9701ef8b115c6f3e44ebc6a09de91bfe579470daa7aa03ce9ab51d51659db","count":1,"reason":"This local cp.async.commit_group site carries a memory clobber fencing surrounding accesses; no shared fenced form exists. Keep the original until a replacement has identical SASS."},
+ {"path":"zig/kernels/cuda/deepseek_v41/attn_split.cuh","kind":"asm:cp.async.commit_group","fingerprint":"684cab3162b75e58a2f22c2c03e1dc78bc636a092add8064145bb08e6cc5f75a","count":1,"reason":"This local cp.async.commit_group site carries a memory clobber fencing surrounding accesses; no shared fenced form exists. Keep the original until a replacement has identical SASS."},
+ {"path":"zig/kernels/cuda/deepseek_v41/attn_split.cuh","kind":"asm:cp.async.wait_group","fingerprint":"fd8bbe2a1b47341cb1521e317b80de1acaf1fab8c7c3836fe97c4595ff707f0f","count":1,"reason":"This local cp.async.wait_group site carries a memory clobber fencing surrounding accesses; no shared fenced form exists. Keep the original until a replacement has identical SASS."},
++{"path":"zig/kernels/cuda/deepseek_v41/bus_fill.cuh","kind":"asm:cp.async.bulk.prefetch.L2.global","fingerprint":"8af59202c14b61816dbca9fa7171be73b1be501296457743edceb875a1d30764","count":1,"reason":"This bulk L2 prefetch carries a memory clobber; no shared prefetch primitive exists, so the original instruction stays."},
++{"path":"zig/kernels/cuda/deepseek_v41/bus_fill.cuh","kind":"asm:ld.global.nc.L1","fingerprint":"bd5109699e973611fd90d4ee4a4270d2e71a663a1d963a511f36023eb7918ceb","count":1,"reason":"This uncached word read is the bound on pieces in flight: it returns once its piece is in L2; no shared form exists."},
+ {"path":"zig/kernels/cuda/deepseek_v41/l2pace.cu","kind":"asm:cp.async.bulk.prefetch.L2.global","fingerprint":"8af59202c14b61816dbca9fa7171be73b1be501296457743edceb875a1d30764","count":1,"reason":"This bulk L2 prefetch carries a memory clobber; no shared prefetch primitive exists, so the original instruction stays."},
+ {"path":"zig/kernels/cuda/deepseek_v41/l2pf.cu","kind":"asm:cp.async.bulk.prefetch.L2.global","fingerprint":"8af59202c14b61816dbca9fa7171be73b1be501296457743edceb875a1d30764","count":1,"reason":"This bulk L2 prefetch carries a memory clobber; no shared prefetch primitive exists, so the original instruction stays."},
+ {"path":"zig/kernels/cuda/deepseek_v41/mhc_cuda.cu","kind":"asm:cp.async.cg.shared.global","fingerprint":"6ded30237a1d14c4addc219fd0a7130e33a862830d6ac1cce8f345a6a9548802","count":1,"reason":"This local cp.async.cg.shared.global site carries a memory clobber fencing surrounding accesses; no shared fenced form exists. Keep the original until a replacement has identical SASS."},
+diff --git a/zig/kernels/cuda/deepseek_v41/bus_fill.cuh b/zig/kernels/cuda/deepseek_v41/bus_fill.cuh
+new file mode 100644
+index 000000000..9e64d4a9f
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/bus_fill.cuh
+@@ -0,0 +1,70 @@
++// TF_DSV41_BUS_PIECES: weight spans read into L2 with few pieces on their way; writes nothing.
++
++#pragma once
++#include <cstdint>
++
++namespace dsv41_bus {
++
++__device__ __forceinline__ uint64_t now_ns() {
++    uint64_t t;
++    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
++    return t;
++}
++
++__device__ __forceinline__ void wait_until(uint64_t due) {
++    while (true) {
++        const uint64_t t = now_ns();
++        if (t >= due) return;
++        const uint64_t left = due - t;
++        __nanosleep(static_cast<unsigned>(left > 2000u ? 1000u : (left > 64u ? left / 2u : 32u)));
++    }
++}
++
++__device__ __forceinline__ void ask(const uint8_t* p, uint32_t bytes) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
++    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p), "r"(bytes) : "memory");
++#else
++    for (uint32_t o = 0; o < bytes; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
++#endif
++}
++
++__device__ __forceinline__ uint32_t word(const uint8_t* p) {
++    uint32_t r;
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
++#else
++    r = *reinterpret_cast<const volatile uint32_t*>(p);
++#endif
++    return r;
++}
++
++}  // namespace dsv41_bus
++
++// table: n rows of int64 (address, bytes): 16-byte aligned addresses, byte counts multiples of 16, in the order of use
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_bus_fill(const int64_t* __restrict__ table, int n, uint32_t chunk, uint64_t lead_ns, uint64_t ns_per_piece) {
++    if (threadIdx.x != 0) return;
++    const uint32_t c = blockIdx.x, g = gridDim.x;
++    const uint64_t t0 = dsv41_bus::now_ns();
++    const uint8_t* last = nullptr;                        // the last word of this block's piece before
++    uint32_t k0 = 0;                                      // the row's first piece, counted over the table
++    for (int s = 0; s < n; ++s) {
++        const uint8_t* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(table[2 * s]));
++        const uint32_t bytes = static_cast<uint32_t>(table[2 * s + 1]), pieces = (bytes + chunk - 1) / chunk;
++        if (!p || bytes < 4) {
++            k0 += pieces;
++            continue;
++        }
++        for (uint32_t i = (c + g - k0 % g) % g; i < pieces; i += g) {
++            const uint64_t due = (uint64_t)(k0 + i) * ns_per_piece;
++            // one nanosecond of the word read: the request cannot leave before that word is in
++            const uint64_t got = last ? dsv41_bus::word(last) & 1u : 0u;
++            dsv41_bus::wait_until(t0 + (due < lead_ns ? due : lead_ns) + got);
++            const uint32_t off = i * chunk, len = bytes - off < chunk ? bytes - off : chunk;
++            if (len < 4) continue;
++            dsv41_bus::ask(p + off, len);
++            last = p + off + len - 4;
++        }
++        k0 += pieces;
++    }
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 9ea20aa6e..c84c90887 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1597,3 +1597,5 @@ dsv41_ds_cands_remap_perm(float* __restrict__ packed,
+     }
+ }
+ }  // namespace dsv41_glue
++
++#include "bus_fill.cuh"
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 2ca0894d0..e2f69ca10 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -43,6 +43,7 @@ const entries = [_]Entry{
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 0, 256),
++    entry("dsv41_glue", "dsv41_bus_fill", 32, 0, 1, false, 12, 0, 32),
+     entry("dsv41_glue", "dsv41_ds_cands_part", 256, 0, 1, false, 36, 1052, 256),
+     entry("dsv41_glue", "dsv41_ds_cands_part_anchor", 256, 0, 1, false, 38, 1052, 256),
+     entry("dsv41_glue", "dsv41_ds_markov_anchor_scores", 256, 0, 1, false, 42, 16448, 256),
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 9801feb3f..148bb6279 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -761,7 +761,7 @@ pub const Emitter = struct {
+                 try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .site2);
+             } else try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .boundary);
+             try e.attention(L);
+-            try e.prefetchF(L);
++            try block_prefetch.prefetchFDecode(e, L);
+             const D: i64 = e.cfg.hidden;
+             try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 586bc0320..277d614e2 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -322,7 +322,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     // q group: wq_b
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
+-    try e.prefetchO(L);
++    try @import("block_prefetch.zig").prefetchODecode(e, L);
+     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
+     if (indexer) try e.swaStore(L, kv, kvn);
+     e.join(); // the attention core reads both streams' values
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 7f08c1ced..15451b999 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -3,6 +3,7 @@
+ const std = @import("std");
+ const block = @import("block.zig");
+ const buffers = @import("buffers.zig");
++const bus = @import("bus.zig");
+ const config = @import("config.zig");
+ const Emitter = block.Emitter;
+ const L2Src = block.Emitter.L2Src;
+@@ -229,6 +230,20 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
+ }
+ 
++/// Sites "o" and "f" for decode, as bus.zig launches them with TF_DSV41_BUS_PIECES; prompts keep the two above.
++pub fn prefetchODecode(e: *Emitter, L: u32) !void {
++    if (!bus.set.any()) return prefetchO(e, L);
++    if (e.o.format == .release_fp8 or (e.o.l2pf_site_mask & 1) == 0) return;
++    if (e.o.l2pf_o_no_ix and (e.cfg.mode(L) == .full or e.cfg.mode(L) == .reindex)) return;
++    try bus.o(e, L);
++}
++
++pub fn prefetchFDecode(e: *Emitter, L: u32) !void {
++    if (!bus.set.any()) return prefetchF(e, L);
++    if (e.o.format == .release_fp8 or (e.o.l2pf_site_mask & 2) == 0) return;
++    try bus.f(e, L);
++}
++
+ /// Site "x" for prefill: always includes ix_wq_b because prefill attention still executes the indexer projection.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+@@ -240,6 +255,7 @@ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+ pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     if ((e.o.l2pf_site_mask & 4) == 0) return;
++    if (bus.set.any()) return bus.x(e, nxt, skipIxEnabled() and skipIndexFor(e, nxt));
+     if (skipIxEnabled() and skipIndexFor(e, nxt)) {
+         try e.paced(try e.fmt("s.L{d}.pf.x.noix", .{nxt}), e.takeBudget(try e.srcSizes(try l2pfSourcesNoIx(e, nxt)), e.o.siteBudget(.x)));
+         return;
+@@ -251,22 +267,26 @@ pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
+ pub fn prefetchHead(e: *Emitter) !void {
+     if (e.o.format == .release_fp8) return;
+     if (e.o.l2pf_budget_head < 16) return;
++    if (bus.set.any()) return bus.head(e);
+     try e.paced("s.head.pf", e.takeBudget(try e.srcSizes(try e.headSources()), e.o.l2pf_budget_head));
+ }
+ 
+ /// DSpark-specific paced L2PF sites gated independently by `e.o.ds_l2pf_mask` (1=O, 2=F, 4=X, 8=HEAD).
+ pub fn dsPrefetchO(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 1) == 0) return;
++    if (bus.set.any()) return bus.o(e, L);
+     try e.paced(try e.fmt("s.L{d}.pf.o", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .o)), e.o.siteBudget(.o)));
+ }
+ 
+ pub fn dsPrefetchF(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 2) == 0) return;
++    if (bus.set.any()) return bus.f(e, L);
+     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
+ }
+ 
+ pub fn dsPrefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 4) == 0) return;
++    if (bus.set.any()) return bus.x(e, nxt, false);
+     try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.takeBudget(try e.srcSizes(try e.l2pfSources(nxt, .x)), e.o.siteBudget(.x)));
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/bus.zig b/zig/src/families/deepseek_v41/bus.zig
+new file mode 100644
+index 000000000..174d356cc
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/bus.zig
+@@ -0,0 +1,132 @@
++//! TF_DSV41_BUS_PIECES, TF_DSV41_BUS_LEAD_US: how a decode window's L2 prefetches (l2pf.zig) share the memory bus.
++
++const std = @import("std");
++const block = @import("block.zig");
++const environment = @import("sys").environment;
++const Emitter = block.Emitter;
++const L2Src = Emitter.L2Src;
++
++const log = std.log.scoped(.dsv41);
++
++pub const Settings = struct {
++    /// TF_DSV41_BUS_PIECES: 32 KB pieces a prefetch may have on their way; 0: TF_DSV41_L2PF's launches as they are
++    pieces: u7 = 0,
++    /// TF_DSV41_BUS_LEAD_US: how long a prefetch beside a one-row exchange keeps to TF_DSV41_L2PF_PACE_GBPS
++    lead_us: u6 = lead_default,
++
++    pub const lead_default = 12;
++
++    /// Both settings in 13 bits; 0 when off. The lead counts only with BUS_PIECES.
++    pub fn packedBits(s: Settings) u13 {
++        return if (s.any()) @as(u13, s.pieces) | (@as(u13, s.lead_us) << 7) else 0;
++    }
++
++    pub fn any(s: Settings) bool {
++        return s.pieces > 0;
++    }
++};
++
++/// Set once at startup (cuda_model.zig), after both ranks agreed; outside block.Options, which names sessions.
++pub var set: Settings = .{};
++
++pub fn read() !Settings {
++    return .{
++        .pieces = @intCast(try environment.read(u32, "TF_DSV41_BUS_PIECES", 0)),
++        .lead_us = @intCast(try environment.read(u32, "TF_DSV41_BUS_LEAD_US", Settings.lead_default)),
++    };
++}
++
++/// Before the forward's plan: without TF_DSV41_L2PF there is nothing to steer.
++pub fn configure(l2pf_on: bool) void {
++    if (!set.any()) return;
++    if (!l2pf_on) {
++        log.warn("bus: TF_DSV41_BUS_PIECES does nothing here: it needs TF_DSV41_L2PF=1", .{});
++        set = .{};
++        return;
++    }
++    log.info("bus: {d} pieces on their way, lead {d} us", .{ set.pieces, set.lead_us });
++}
++
++/// After l2pf.install: its tables could not be filled, so no launch may name them.
++pub fn afterL2pf(running: bool) void {
++    if (running or !set.any()) return;
++    log.warn("bus: TF_DSV41_BUS_PIECES disabled after l2pf.install fell back to off", .{});
++    set = .{};
++}
++
++/// A table of spans: a layer's X (with or without the search's query matrix), O or F list, or the head's.
++pub const List = enum { x, x_noix, o, f, head };
++
++/// The list's table (l2pf.zig fills it).
++pub fn role(e: *Emitter, L: u32, list: List) ![]const u8 {
++    return switch (list) {
++        .x => e.fmt("s.L{d}.pf.x", .{L}),
++        .x_noix => e.fmt("s.L{d}.pf.x.noix", .{L}),
++        .o => e.fmt("s.L{d}.pf.o", .{L}),
++        .f => e.fmt("s.L{d}.pf.f", .{L}),
++        .head => "s.head.pf",
++    };
++}
++
++/// l2pf's sources of a list, in l2pf's order.
++pub fn sources(e: *Emitter, L: u32, list: List) ![]const L2Src {
++    return switch (list) {
++        .x => e.l2pfSources(L, .x),
++        .x_noix => e.l2pfSourcesNoIx(L),
++        .o => e.l2pfSources(L, .o),
++        .f => e.l2pfSources(L, .f),
++        .head => e.headSources(),
++    };
++}
++
++pub fn budget(e: *const Emitter, list: List) u64 {
++    return switch (list) {
++        .x, .x_noix => e.o.siteBudget(.x),
++        .o => e.o.siteBudget(.o),
++        .f => e.o.siteBudget(.f),
++        .head => e.o.l2pf_budget_head,
++    };
++}
++
++pub fn rowsOf(e: *Emitter, L: u32, list: List) !i64 {
++    return e.takeBudget(try e.srcSizes(try sources(e, L, list)), budget(e, list));
++}
++
++/// What a launch starts beside: an exchange, whose few accesses would each wait behind a full queue, or other work.
++const Beside = enum { exchange, work };
++
++/// A list, at most `set.pieces` pieces on their way.
++fn launch(e: *Emitter, L: u32, list: List, beside: Beside) !void {
++    const rows = try rowsOf(e, L, list);
++    if (rows <= 0) return;
++    const name = try role(e, L, list);
++    // a further row makes the exchange's message 10,240 bytes longer: 410 ns on a 200 Gb/s cable
++    const lead: i64 = if (beside == .exchange) @as(i64, set.lead_us) * 1000 + 410 * (e.n - 1) else 0;
++    try e.ext("tf_dsv41_l2pf_v1.fill", &.{
++        .{ .opaque_table = (try e.buf("{s}", .{name}, .i64, &.{ rows, 2 })).t },
++        .{ .i = set.pieces },
++        .{ .i = e.o.l2pf_chunk },
++        .{ .i = lead },
++        .{ .i = @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / e.o.l2pf_pace_gbps)))) },
++    });
++}
++
++/// Behind a layer's expert launches (an Engram layer: behind its projection): what the next attention reads first.
++pub fn x(e: *Emitter, nxt: u32, short: bool) !void {
++    try launch(e, nxt, if (short) .x_noix else .x, .exchange);
++}
++
++/// Behind wq_b's launch: wo_a, then wo_b.
++pub fn o(e: *Emitter, L: u32) !void {
++    try launch(e, L, .o, .work);
++}
++
++/// Behind wo_b's launch: the router's matrix, then the shared expert.
++pub fn f(e: *Emitter, L: u32) !void {
++    try launch(e, L, .f, .exchange);
++}
++
++/// Behind the last expert launch of a network: the head's first rows.
++pub fn head(e: *Emitter) !void {
++    try launch(e, 0, .head, .exchange);
++}
+diff --git a/zig/src/families/deepseek_v41/bus_test.zig b/zig/src/families/deepseek_v41/bus_test.zig
+new file mode 100644
+index 000000000..c7bc418f7
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/bus_test.zig
+@@ -0,0 +1,331 @@
++//! TF_DSV41_BUS_PIECES, TF_DSV41_BUS_LEAD_US: off is main's program; on, only prefetch launches change, no row is lost.
++
++const std = @import("std");
++const t = std.testing;
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const tp = @import("tp");
++const env = @import("sys").environment;
++const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const bus = @import("bus.zig");
++const calls = @import("block_calls.zig");
++const check = @import("calls_check.zig");
++const ds = @import("dspark_emit.zig");
++const protocol = @import("session_protocol.zig");
++const rowmode = @import("rowmode.zig");
++const Config = @import("config.zig").Config;
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++const long: i64 = 98_000;
++
++/// A served rank's options with this patch's prefetch budgets and pace.
++fn served(rank: u32) block.Options {
++    const limit: i64 = 1 << 17;
++    const pages = @divExact(limit, block.Pool.page);
++    return .{
++        .rank = rank,
++        .limit = limit,
++        .rope_rows = limit + 2048,
++        .r1 = true,
++        .taps = true,
++        .expert_topp = 0.85,
++        .branches = true,
++        .mhc_defer = true,
++        .mhc_proj_defer = 14,
++        .mhc_proj_min_rows = 6,
++        .kv_norm_store = true,
++        .router_group_rot = true,
++        .x3ld_epi = true,
++        .index_bound = true,
++        .index_budget = 64 << 20,
++        .engram_wkv_shard = true,
++        .cuda_fuse_dec = true,
++        .short_idx_skip = true,
++        .l2pf_pace_gbps = 200,
++        .l2pf_budget_o = 6 << 20,
++        .l2pf_budget_f = 43 << 18,
++        .l2pf_budget_x = 12 << 20,
++        .l2pf_budget_head = 16 << 20,
++        .l2pf_f2 = true,
++        .ds_l2pf_mask = 15,
++        .rows = true,
++        .pool = .{ .comp_pages = pages + 2, .ik_pages = pages + 1, .pts = pages, .split = false, .early = true },
++    };
++}
++
++/// TF_DSV41_BUS_PIECES=4, _BUS_LEAD_US=18.
++const measured: bus.Settings = .{ .pieces = 4, .lead_us = 18 };
++
++fn widths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    var it = w.dense.iterator();
++    while (it.next()) |x| x.value_ptr.* = if (std.mem.indexOf(u8, x.key_ptr.*, "comp_w") != null) 0 else 10;
++    try w.dense.put(a, "dspark.main_proj", 8);
++    return w;
++}
++
++/// A backbone window of `n` rows, or with n = 0 the drafter's pass.
++fn emitRank(a: std.mem.Allocator, s: bus.Settings, rank: u32, n: i64, start: i64) ![]calls.Call {
++    bus.set = s;
++    defer bus.set = .{};
++    const cfg: Config = .{};
++    const w = try widths(a);
++    if (n == 0) return ds.emitPass(a, &cfg, &w, served(rank), cfg.dspark_block);
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    return block.emit(a, &cfg, &w, served(rank), &backbone, n, start, true);
++}
++
++fn emit(a: std.mem.Allocator, s: bus.Settings, n: i64, start: i64) ![]calls.Call {
++    return emitRank(a, s, 0, n, start);
++}
++
++fn text(a: std.mem.Allocator, x: anytype) ![]const u8 {
++    var out: std.Io.Writer.Allocating = .init(a);
++    try std.json.Stringify.value(x, .{}, &out.writer);
++    return out.written();
++}
++
++fn prefetches(c: calls.Call) bool {
++    return std.mem.startsWith(u8, c.name, "tf_dsv41_l2p");
++}
++
++fn table(c: calls.Call) calls.Tensor {
++    return c.args[0].arg.opaque_table;
++}
++
++/// Rows and start; no rows: the drafter's pass.
++const windows = [_][2]i64{
++    .{ 0, 0 },    .{ 1, 0 },    .{ 1, long }, .{ 2, long },  .{ 3, long },
++    .{ 4, long }, .{ 5, long }, .{ 6, long }, .{ 16, long }, .{ 24, long },
++};
++const choices = [_]bus.Settings{
++    .{ .pieces = 8 },
++    .{ .pieces = 64, .lead_us = 63 },
++    measured,
++};
++
++test "bus: with every setting off each program is main's, launch for launch and argument for argument" {
++    var h = Sha256.init(.{});
++    for (windows) |w| for ([_]u32{ 0, 1 }) |rank| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        h.update(try text(arena.allocator(), try emitRank(arena.allocator(), .{ .lead_us = 40 }, rank, w[0], w[1])));
++    };
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    // taken from the tree without this change, with this file's `served` and `windows`
++    const want = "87b8ce9cf6fade11ebcf3150908344033edb7354b056294cd6929bf7c039751c";
++    try t.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
++}
++
++test "bus: every setting leaves all launches but the prefetches as they are, in the same order" {
++    for (choices) |s| for (windows) |w| for ([_]u32{ 0, 1 }) |rank| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const off = try emitRank(a, .{}, rank, w[0], w[1]);
++        const on = try emitRank(a, s, rank, w[0], w[1]);
++        // the prefetches keep their places too: launch by launch the two programs differ in nothing else
++        try t.expectEqual(off.len, on.len);
++        var own: usize = 0;
++        for (off, on) |b, c| {
++            try t.expectEqual(prefetches(b), prefetches(c));
++            if (!prefetches(c)) {
++                try t.expectEqualStrings(try text(a, b), try text(a, c));
++                continue;
++            }
++            own += 1;
++            // no mark of its own: a fork, join or wait it swallowed would be missing from the launch behind it
++            try t.expect(!c.side and !c.fork and !c.join and !c.defer_side and !c.defer_join);
++            try t.expect(c.wait == 0 and c.mark == 0 and c.begin == .none);
++        }
++        try t.expect(own > 0);
++    };
++}
++
++test "bus: every list goes through the queue, beside an exchange with its lead" {
++    for (windows) |w| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const rows: i64 = if (w[0] == 0) (Config{}).dspark_block else w[0];
++        for (try emit(arena.allocator(), measured, w[0], w[1])) |c| if (prefetches(c)) {
++            const o = std.mem.endsWith(u8, table(c).role.buf, ".pf.o");
++            const got = [4]i64{ c.args[1].arg.i, c.args[2].arg.i, c.args[3].arg.i, c.args[4].arg.i };
++            try t.expectEqualStrings("tf_dsv41_l2pf_v1.fill", c.name);
++            try t.expectEqual([4]i64{ 4, 32768, if (o) 0 else 18_000 + 410 * (rows - 1), 164 }, got);
++        };
++    }
++}
++
++test "bus: the launches ask for main's tables, row for row" {
++    for (choices) |s| for (windows) |w| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        for (try emit(a, .{}, w[0], w[1]), try emit(a, s, w[0], w[1])) |b, c| if (prefetches(b))
++            try t.expectEqualStrings(try text(a, table(b)), try text(a, table(c)));
++    };
++}
++
++test "bus: row mode hands the launches on as they are, including at 16 and 64 rows" {
++    const row_mode: rowmode.Spec = .{ .slots = 6, .rmax = 64, .pts = served(0).pool.?.pts };
++    for ([_]i64{ 4, 16, 64 }) |nrows| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const cs = try emit(a, measured, nrows, long);
++        const rows = try rowmode.transform(a, cs, @intCast(nrows), row_mode);
++        var n: usize = 0;
++        var i: usize = 0;
++        for (cs) |c| if (prefetches(c)) {
++            while (!prefetches(rows[i])) i += 1;
++            try t.expectEqualStrings(try text(a, c), try text(a, rows[i]));
++            i += 1;
++            n += 1;
++        };
++        // X of layers 1 to 39, O and F of all 40, the head
++        try t.expectEqual(@as(usize, 39 + 40 + 40 + 1), n);
++    }
++}
++
++test "bus: prompts keep main's tables and launches with the settings on" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    var seen: [2][]const u8 = undefined;
++    for (&seen, [_]bus.Settings{ .{}, measured }) |*got, s| {
++        bus.set = s;
++        defer bus.set = .{};
++        var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = served(0), .n = 16, .start = long };
++        try e.prefetchO(3);
++        try e.prefetchF(3);
++        try e.prefetchX(4);
++        got.* = try text(a, e.out.items);
++    }
++    try t.expectEqualStrings(seen[0], seen[1]);
++}
++
++test "bus: the settings' accepted values; any other text is refused" {
++    try t.expectEqual(@as(u32, 64), try env.value(u32, "TF_DSV41_BUS_PIECES", "64", 0));
++    try t.expectEqual(@as(u32, 0), try env.value(u32, "TF_DSV41_BUS_LEAD_US", "0", 12));
++    for ([_][2][:0]const u8{
++        .{ "TF_DSV41_BUS_PIECES", "65" },  .{ "TF_DSV41_BUS_PIECES", "-1" },
++        .{ "TF_DSV41_BUS_LEAD_US", "64" }, .{ "TF_DSV41_BUS_LEAD_US", "1.5" },
++    }) |bad| try t.expectError(error.InvalidEnvironment, env.check(bad[0], bad[1]));
++}
++
++test "bus: off sends main's exact start frame; on marks only the last bit, and each setting has a frame of its own" {
++    const base = protocol.imageWire(true, false);
++    try t.expectEqual(base, protocol.withBusPresent(base, (bus.Settings{}).any()));
++    try t.expectEqual(base, protocol.withBusPresent(base, (bus.Settings{ .lead_us = 40 }).any()));
++    const on = protocol.withBusPresent(base, true);
++    try t.expect(!std.mem.eql(i64, &base, &on));
++    try t.expectEqual(base[1], on[1] & ~(@as(i64, 1) << protocol.bus_present_bit));
++    const samples = [_]bus.Settings{
++        .{ .pieces = 8 }, .{ .pieces = 8, .lead_us = 20 }, .{ .pieces = 4, .lead_us = 20 }, measured,
++    };
++    for (samples, 0..) |s, i| {
++        try t.expect(s.any());
++        const mine = protocol.busWire(s.packedBits());
++        for (samples[0..i]) |o| try t.expect(!std.mem.eql(i64, &mine, &protocol.busWire(o.packedBits())));
++    }
++}
++
++/// The two boot frames as cuda_model.zig sends them.
++fn agreeBoth(plan: *tp.planlink.PlanLink, s: bus.Settings, out: *?anyerror) void {
++    protocol.agree(plan, protocol.withBusPresent(protocol.imageWire(true, false), s.any())) catch |err| {
++        out.* = err;
++        return;
++    };
++    if (s.any()) protocol.agree(plan, protocol.busWire(s.packedBits())) catch |err| {
++        out.* = err;
++    };
++}
++
++test "bus: ranks with the same settings agree over real sockets; any difference refuses the start on both" {
++    const cases = [_]struct { r0: bus.Settings, r1: bus.Settings, ok: bool }{
++        .{ .r0 = .{}, .r1 = .{}, .ok = true },
++        .{ .r0 = measured, .r1 = measured, .ok = true },
++        .{ .r0 = measured, .r1 = .{}, .ok = false },
++        .{ .r0 = .{}, .r1 = .{ .pieces = 4 }, .ok = false },
++        .{ .r0 = .{ .pieces = 4 }, .r1 = .{ .pieces = 8 }, .ok = false },
++        .{ .r0 = .{ .pieces = 4, .lead_us = 18 }, .r1 = .{ .pieces = 4 }, .ok = false },
++    };
++    for (cases) |c| {
++        const listener = try tp.bootstrap.testListener();
++        defer tp.sock.close(listener.fd);
++        const deadline = tp.sock.nowNs() + 5 * std.time.ns_per_s;
++        const f_fd = try tp.sock.connect("localhost", listener.port, deadline);
++        const r_fd = try tp.sock.accept(listener.fd, deadline);
++        var rfds: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
++        var ffds = rfds;
++        rfds[1] = r_fd;
++        ffds[0] = f_fd;
++        var root = tp.planlink.PlanLink.init(0, 2, rfds);
++        defer root.close();
++        var follower = tp.planlink.PlanLink.init(1, 2, ffds);
++        defer follower.close();
++        var res: [2]?anyerror = .{ null, null };
++        const th = try std.Thread.spawn(.{}, agreeBoth, .{ &follower, c.r1, &res[1] });
++        agreeBoth(&root, c.r0, &res[0]);
++        th.join();
++        const want: ?anyerror = if (c.ok) null else error.SessionProtocolMismatch;
++        for (res) |err| try t.expectEqual(want, err);
++    }
++}
++
++test "bus: without the prefetch the settings turn off, and the program is main's again" {
++    defer bus.set = .{};
++    bus.set = measured;
++    bus.configure(true);
++    try t.expect(bus.set.any());
++    bus.afterL2pf(true);
++    try t.expect(bus.set.any());
++    bus.afterL2pf(false);
++    try t.expect(!bus.set.any());
++    bus.set = measured;
++    bus.configure(false);
++    try t.expect(!bus.set.any());
++}
++
++/// A driver that keeps what one launch was given: `sizes` bytes of each argument.
++const Fake = struct {
++    var grid: u32 = 0;
++    var threads: u32 = 0;
++    const sizes = [_]usize{ 8, 4, 4, 8, 8 };
++    var words: [5]u64 = undefined;
++    const P = ?[*]?*anyopaque;
++    const S = cuda.abi.Stream;
++    fn launch(_: cuda.abi.Function, x: u32, _: u32, _: u32, bx: u32, _: u32, _: u32, _: u32, _: S, p: P, _: P) callconv(.c) cuda.abi.Result {
++        grid = x;
++        threads = bx;
++        for (sizes, 0..) |size, i| {
++            const at: [*]const u8 = @ptrCast(p.?[i].?);
++            words[i] = 0;
++            @memcpy(std.mem.asBytes(&words[i])[0..size], at[0..size]);
++        }
++        return cuda.abi.success;
++    }
++};
++
++test "bus: the fill launch is one block a piece, its arguments in the kernel's order" {
++    var driver: cuda.Driver = undefined;
++    driver.api.cuLaunchKernel = Fake.launch;
++    var f: dk.ops.Functions = undefined;
++    f.bus_fill = .{ .d = &driver, .handle = @ptrFromInt(1) };
++    const o: dk.ops.Ops = .{ .f = &f, .s = .{ .d = &driver, .handle = null } };
++    try o.busFill(0x1000, 34, 8, 32768, 12_000, 218);
++    try t.expectEqual([2]u32{ 8, 32 }, [2]u32{ Fake.grid, Fake.threads });
++    try t.expectEqualSlices(u64, &.{ 0x1000, 34, 32768, 12_000, 218 }, &Fake.words);
++    try t.expectError(error.Unsupported, o.busFill(0x1000, 34, 0, 32768, 0, 218));
++    try t.expectError(error.Unsupported, o.busFill(0x1000, 34, 65, 32768, 0, 218));
++    try t.expectError(error.Unsupported, o.busFill(0x1000, 34, 8, 100, 0, 218));
++    f.bus_fill = null;
++    try t.expectError(error.Unsupported, o.busFill(0x1000, 34, 8, 32768, 0, 218));
++}
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index edb6715ae..3802a74c9 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -39,6 +39,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     note(f.gate_copy, 256, 0, 1);
+     note(f.paced, 32, 0, 1);
+     for (f.segments) |fun| note(fun, 256, 0, 1);
++    if (f.bus_fill) |fun| note(fun, 32, 0, 1);
+     note(f.topk_keys, 1024, 0, 1);
+     note(f.topk_keys_wide, 1024, 0, 1);
+     inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index b1ab0e389..07f8cbb18 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -235,8 +235,15 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        const bus = @import("bus.zig");
++        bus.set = try bus.read();
++        const wire = protocol.withBusPresent(protocol.imageWire(vision.images, vision.bias), bus.set.any());
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_BUS_PIECES must be the same on both ranks", .{@errorName(err)});
++            return err;
++        };
++        if (bus.set.any()) protocol.agree(&m.session.plan, protocol.busWire(bus.set.packedBits())) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_BUS_PIECES and TF_DSV41_BUS_LEAD_US must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -365,7 +372,9 @@ pub const Model = struct {
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
+-        try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
++        const l2pf_on = (try l2pf_mod.settings(m.f.opts)).mode != .off;
++        try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, l2pf_on, try ex_stacks.enabled(), try forms_inplace.enabled());
++        bus.configure(l2pf_on);
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+         // TF_CUDA_CARVEOUT=1: the pool's family tensors in the display carveout first; refused without a pool
+@@ -426,6 +435,7 @@ pub const Model = struct {
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
++        bus.afterL2pf(m.l2pf != null);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+         const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+         try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index 912fd24d5..819dbf987 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -18,5 +18,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("bus_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 39072515d..3cb74d464 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 147, 77, 48, 58 }, counts);
++    try t.expectEqual([4]usize{ 147, 79, 48, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index dab346af8..d9186a5d9 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -54,6 +54,8 @@ pub const Functions = struct {
+     pfd_fp8_combine: [2]?cuda.Function = .{ null, null }, // [0=K2 10, 1=K2 12] fused shared-w2 + routed combine_add
+     gate_copy: cuda.Function,
+     paced: cuda.Function,
++    /// bus_fill.cuh (TF_DSV41_BUS_PIECES); null: an image without it
++    bus_fill: ?cuda.Function = null,
+     segments: [2]cuda.Function, // bulk false / true
+     topk_keys: cuda.Function,
+     /// the release's fp32 logits: 48-bit keys (topk_keys.cu's topk_kernel_wide)
+@@ -220,6 +222,7 @@ pub const Functions = struct {
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
++        f.bus_fill = m_glue.function("dsv41_bus_fill") catch null;
+         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+@@ -937,6 +940,19 @@ pub const Ops = struct {
+         try o.go(o.f.paced, .{ ctas, 1, 1 }, 32, 0, null, &args);
+     }
+ 
++    /// bus_fill.cuh: an (address, bytes) table into L2, at most `pieces` chunks on their way, paced until `lead_ns`.
++    pub fn busFill(o: Ops, table: u64, n: usize, pieces: usize, chunk: u32, lead_ns: u64, ns_per_piece: u64) !void {
++        const f = o.f.bus_fill orelse return error.Unsupported;
++        if (pieces < 1 or pieces > 64 or chunk < 16 or chunk % 16 != 0) return error.Unsupported;
++        var args: cuda.Args = .{};
++        args.add(table);
++        args.add(@as(c_int, @intCast(n)));
++        args.add(chunk);
++        args.add(lead_ns);
++        args.add(ns_per_piece);
++        try o.go(f, .{ pieces, 1, 1 }, 32, 0, null, &args);
++    }
++
+     /// pick.top (topk_keys.cu): each row's best k, value desc then column asc; `wide`: fp32 bits, else bf16-valued.
+     pub fn topKeys(o: Ops, lg: u64, ld: usize, rows: usize, C: usize, k: usize, vals: u64, cols: u64, wide: bool) !void {
+         if (rows < 1 or C < 1 or C > topk_keys.max_cols or k < 1 or k > @min(C, topk_keys.max_k)) return error.Shape;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index aa2440f5f..30a5687cb 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -232,6 +232,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "fill")) return replay_ops.fill(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_glue_v1") and is(func, "engram_fuse_dec")) return engramFuseDec(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_plain_bf16") and (is(func, "gemm") or is(func, "gemm_f32") or is(func, "engram_fp8"))) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "out", "m", "n", "k", "x_rs", "y_rs" } };
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 0dcc44001..ef54ff25c 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -447,6 +447,17 @@ pub fn paced(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     return true;
+ }
+ 
++// tf_dsv41_l2pf_v1.fill (TF_DSV41_BUS_PIECES)
++pub fn fill(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
++    const names = [_][]const u8{ "table", "pieces", "chunk", "lead_ns", "ns_per_piece" };
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &names };
++    const t = try c.tensor(0);
++    const n = try dim(t, 0);
++    if (n == 0) return true;
++    try o.busFill(t.ptr, n, try c.usz(1), try c.u(2), @intCast(try c.int(3)), @intCast(try c.int(4)));
++    return true;
++}
++
+ pub fn segments(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+     const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "table", "grid", "threads", "chunk", "bulk" } };
+     const t = try c.tensor(0);
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 79706039c..db2d5fd6e 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 77), checked);
++    try t.expectEqual(@as(usize, 78), checked);
+ }
+ 
+ test "DeepSeek bounds: a dense selection past 45 entries a thread launches topk_wide, its candidate blocks topk_b" {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index c46c1eb3f..8fe1ecc7c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -346,6 +346,12 @@ pub const Served = struct {
+             if (get_env(k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
+             h.update("\x00");
+         }
++        const bus = @import("bus.zig").read() catch @import("bus.zig").set;
++        if (bus.any()) {
++            h.update("BUS");
++            h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, bus.packedBits())));
++            h.update("\x00");
++        }
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1e..7e2728765 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,19 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// The image frame's last bit says that a busWire frame follows; unset: the frame as it was.
++pub const bus_present_bit: u6 = 63;
++
++pub fn withBusPresent(wire: [2]i64, active: bool) [2]i64 {
++    if (!active) return wire;
++    return .{ wire[0], wire[1] | (@as(i64, 1) << bus_present_bit) };
++}
++
++/// The bus settings (bus.zig) as a second boot frame ("DSV4", then their bits).
++pub fn busWire(packed_bits: u13) [2]i64 {
++    return .{ (@as(i64, 0x44535634) << 32) | @as(i64, packed_bits), 0 };
++}
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8eece5065..54dfc021d 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -36,6 +36,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_SKIP_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (omit ix_wq_b from site .x L2PF when short-context indexer skip is active; default 1)" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_BUS_PIECES", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0 (off) or 1 to 64" },
++    .{ .name = "TF_DSV41_BUS_LEAD_US", .scope = .dsv41, .kind = .u32, .max = 63, .forms = "0 to 63 (default 12)" },
+     .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .o (0 = TF_DSV41_L2PF_MB)" },
+     .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .f (0 = TF_DSV41_L2PF_MB)" },
+     .{ .name = "TF_DSV41_L2PF_X_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .x (0 = TF_DSV41_L2PF_MB)" },
+-- 
+2.43.0
+
