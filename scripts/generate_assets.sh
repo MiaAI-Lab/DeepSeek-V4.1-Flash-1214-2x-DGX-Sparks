@@ -111,7 +111,7 @@ done
 
 # 6. Context search of long prompts: our CUDA source instead of the Triton kernel, only if both give identical lists on this GPU
 stream_search() {
-  docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  ctr run --rm --network none --gpus all $(rt_user_args) -e HOME=/tmp \
     -v "$ASSETS_DIR:/assets" -v "$STREAM_SEARCH_DIR:/src:ro" --entrypoint python3 "$IMAGE" /src/swap.py "$1" /assets
 }
 if [[ "$STREAM_SEARCH" == 1 ]]; then
