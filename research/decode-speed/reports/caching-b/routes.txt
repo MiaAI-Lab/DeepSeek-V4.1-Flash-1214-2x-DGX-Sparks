@@ -1,0 +1,33 @@
+M CPU numerical proxy: 4 real target gate matrices. 256 windows/layer. NO measured routes.
+G i.i.d. N(0,1) features with common-component correlation rho, rounded BF16, zero router bias.
+G T top6, .85 pruning min 3, score sqrt(softplus), no shared included. Mean over gates.
+  rho | M k and U(R=1..4) | C marginal U2..4 and MB/rd if all unused rows cost like the last R3 row
+  0.00 |  5.84  5.83 11.49 17.02 22.38 |  5.66  5.53  5.36 -> 983.19 MB
+  0.50 |  5.83  5.85 10.57 14.64 18.23 |  4.72  4.06  3.59 -> 722.07 MB
+  0.90 |  5.82  5.83  8.27  9.92 11.22 |  2.45  1.65  1.29 -> 293.41 MB
+  0.99 |  5.83  5.83  6.72  7.21  7.55 |  0.89  0.48  0.35 -> 86.11 MB
+  1.00 |  5.83  5.83  5.83  5.83  5.83 |  0.00  0.00  0.00 -> 0.00 MB
+G D W3, independent anchor + two correlated noise rows; first 128 T outputs stand in for D.
+Only last DS layer: keep top 2, switch unique 3rd to a paid ID if close in score.
+  rho tol | M U before, switches/slot | C MB/ms | G RMS change on changed rows (iid expert outputs)
+  0.00 0.00 | 8.685 0.000 |  0.000 0.0000 | n/a
+  0.00 0.01 | 8.685 0.024 |  0.216 0.0009 | 0.761
+  0.00 0.05 | 8.685 0.150 |  1.331 0.0058 | 0.752
+  0.00 0.15 | 8.685 0.476 |  4.208 0.0182 | 0.742
+  0.50 0.00 | 8.198 0.000 |  0.000 0.0000 | n/a
+  0.50 0.01 | 8.198 0.037 |  0.328 0.0014 | 0.752
+  0.50 0.05 | 8.198 0.229 |  2.030 0.0088 | 0.756
+  0.50 0.15 | 8.198 0.721 |  6.376 0.0276 | 0.744
+  0.90 0.00 | 7.158 0.000 |  0.000 0.0000 | n/a
+  0.90 0.01 | 7.158 0.083 |  0.734 0.0032 | 0.764
+  0.90 0.05 | 7.158 0.367 |  3.249 0.0141 | 0.760
+  0.90 0.15 | 7.158 0.732 |  6.480 0.0281 | 0.752
+  0.99 0.00 | 6.348 0.000 |  0.000 0.0000 | n/a
+  0.99 0.01 | 6.348 0.062 |  0.544 0.0024 | 0.768
+  0.99 0.05 | 6.348 0.154 |  1.365 0.0059 | 0.770
+  0.99 0.15 | 6.348 0.243 |  2.151 0.0093 | 0.758
+  1.00 0.00 | 5.900 0.000 |  0.000 0.0000 | n/a
+  1.00 0.01 | 5.900 0.000 |  0.000 0.0000 | n/a
+  1.00 0.05 | 5.900 0.000 |  0.000 0.0000 | n/a
+  1.00 0.15 | 5.900 0.000 |  0.000 0.0000 | n/a
+C W1/1 one accepted token lost per start costs 0.0614 ms/rd. Last-layer max 2 switches 0.0766 ms/rd.

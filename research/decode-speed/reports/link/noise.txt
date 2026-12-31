@@ -1,0 +1,2 @@
+{'A1': 35.2, 'B1': 35.31, 'S1': 35.23, 'H1': 35.08, 'H2': 35.21, 'S2': 35.16, 'B2': 35.12, 'A2': 35.23}
+mean 35.19 ms a round, sd between starts 0.072; 2 starts an arm show 0.14 ms at two standard errors, 4 starts 0.10

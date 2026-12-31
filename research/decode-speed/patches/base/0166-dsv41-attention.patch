@@ -1,0 +1,1321 @@
+Subject: [PATCH] dsv41 0166 Share compressed attention keys across writing heads
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0221-dsv41-0221-tf-dsv41-attn-pf-cuda-and-tf-dsv41-attn-r.patch
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0243-dsv41-0243-tf-dsv41-attn-write-a-writing-round-s-att.patch
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0252-dsv41-0252-tf-dsv41-attn-write-few-a-writing-round-s.patch
+
+Controls
+  TF_DSV41_ATTN_WRITE
+  TF_DSV41_ATTN_WRITE_FEW
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 2e92f071..68c14ec5 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -453,6 +453,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_IMAGES` | tool, test | other |
+ | `TF_DSV41_ENGRAM_X8` | tool, test | other |
+ | `TF_DSV41_IX_WP_KERNEL` | tool, test | other |
++| `TF_DSV41_ATTN_WRITE` | tool, test | other |
++| `TF_DSV41_ATTN_WRITE_FEW` | tool, test | other |
+ | `TF_DSV41_INDEX_BOUND` | tool, test | other |
+ | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+ | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index a79953b5..0b58cbe3 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -651,6 +651,8 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_GM_AHEAD` | 0 or 1 (default 0). 1: the expert kernels that read a prompt ask for their weights 4 (gate/up) and 8 (down) stages ahead, into the GPU's L2 (`cp.async.bulk.prefetch.L2`, sm_90 and later); on a Spark's GB10 a layer's experts take 20 % less time. The same bits. Needs `TF_DSV41_GM_V3=1`; the 128-member gate/up of `TF_DSV41_GM_GU2` has no such kernel |
+ | `TF_DSV41_PF_OVERLAP_SITE` | 0 or 1 |
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
++| `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
++| `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI_PD_GU` | 1 or 2 (default 1): tiles the gate/up half of the fused expert kernel reads ahead; the same bits |
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index e9f0d2e1..a61cc7ef 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -426,6 +426,9 @@ cudaError_t launch_one(const Args& a, cudaStream_t stream) {
+ }
+ 
+ #include "attn_split.cuh"
++#include "attn_write_tiles.cuh"
++#include "attn_wr.cuh"
++#include "attn_wh.cuh"
+ 
+ template <int KW, bool ROWS, bool HAS_HI, int P>
+ cudaError_t launch_split(const Args& a, cudaStream_t stream) {
+@@ -602,3 +605,22 @@ template __global__ void dsv41_attn::split_kernel<4, false, false, 20>(dsv41_att
+ template __global__ void dsv41_attn::split_kernel<4, false, true, 20>(dsv41_attn::Args);
+ template __global__ void dsv41_attn::split_kernel<4, true, false, 20>(dsv41_attn::Args);
+ template __global__ void dsv41_attn::split_kernel<4, true, true, 20>(dsv41_attn::Args);
++
++// TF_DSV41_ATTN_WRITE: a written round's attention with chosen keys (kernels_attn_wr.zig), one chat / several (_rows).
++// _cl: a row's five blocks one cluster, the partials stay in shared memory; else through global memory, the last block merges
++#define TF_ATTN_WR(NAME, ROWS, CL) \
++    extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) NAME(dsv41_attn::Args a) { dsv41_attn::wr_body<ROWS, CL>(a); }
++TF_ATTN_WR(tf_dsv41_attn_wr_cl, false, true)
++TF_ATTN_WR(tf_dsv41_attn_wr_cl_rows, true, true)
++TF_ATTN_WR(tf_dsv41_attn_wr, false, false)
++TF_ATTN_WR(tf_dsv41_attn_wr_rows, true, false)
++#undef TF_ATTN_WR
++
++// TF_DSV41_ATTN_WRITE_FEW: the same for 1 to 4 rows, 16 heads a block; _4: a row is four clusters of five (half the columns each), _2: two
++#define TF_ATTN_WH(NAME, ROWS, CS) \
++    extern "C" __global__ void __launch_bounds__(dsv41_attn::PF_NT, 1) NAME(dsv41_attn::Args a) { dsv41_attn::wh_body<ROWS, CS>(a); }
++TF_ATTN_WH(tf_dsv41_attn_wh_4, false, 2)
++TF_ATTN_WH(tf_dsv41_attn_wh_4_rows, true, 2)
++TF_ATTN_WH(tf_dsv41_attn_wh_2, false, 1)
++TF_ATTN_WH(tf_dsv41_attn_wh_2_rows, true, 1)
++#undef TF_ATTN_WH
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_wh.cuh b/zig/kernels/cuda/deepseek_v41/attn_wh.cuh
+new file mode 100644
+index 00000000..0fe5f9c7
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_wh.cuh
+@@ -0,0 +1,322 @@
++// SPDX-License-Identifier: Apache-2.0
++// Attention when replies are written, few rows (up to 4): split_kernel's bytes with 16 heads a block and two tiles of 32 keys at a time.
++// A row's 5 pieces x 2 head halves (CS = 2: x 2 column halves) are clusters of five blocks, one a piece. Each warp scores the 16 heads
++// against 8 keys of its tile, the two tiles' running maxima follow in split_kernel's order, then each warp adds both tiles, one after the
++// other, to its own 64 (CS = 2: 32) columns. The merge is attn_wr.cuh's, a fifth of the segments a block.
++// Shared memory: the keys go from registers straight into bf16; the next pair is on its way behind the products.
++#pragma once
++
++constexpr int WH_SM_Q = 0;                              // [16][512] bf16 by place
++constexpr int WH_SM_KV = 16384;                         // [2][32][512] bf16 by place
++constexpr int WH_SM_P = WH_SM_KV + 65536;               // [2][16][32] bf16
++constexpr int WH_SM_TMAX = WH_SM_P + 2048;              // [2][4][16] fp32
++constexpr int WH_SM_WSUM = WH_SM_TMAX + 512;            // [2][4][16] fp32
++constexpr int WH_SM_PHYS = WH_SM_WSUM + 512;            // [128] int32
++constexpr int WH_SM_HAS = WH_SM_PHYS + 512;             // [4] int32
++constexpr int WH_SM_CS = WH_SM_HAS + 64;                // [64] fp32
++constexpr int WH_SM_ML = WH_SM_CS + 256;                // [32] m, [32] l (16 used)
++constexpr int WH_SM_ABF = WH_SM_ML + 256;               // wr_chain's table
++constexpr int WH_SMEM = WH_SM_ABF + 12 * 128 + 64;      // 87,680 B
++constexpr int WH_SM_PO = 0;                             // after the products: [16][512] fp32
++static_assert(WH_SMEM == 87680 && WH_SMEM % 128 == 0 && 16 * D * 4 <= WH_SM_P, "shared memory");
++
++struct WhRaw { uint2 v[10]; uint2 sc; };                // a thread's 72 or 80 bytes of a stored key and the key's scales
++
++__device__ __forceinline__ void wh_load(WhRaw& w, const uint8_t* V, const uint8_t* S, long long vs, long long ss, int row, int lane8) {
++    const uint2* v = reinterpret_cast<const uint2*>(V + (row >= 0 ? row : 0) * vs);
++    const uint2 z = make_uint2(0u, 0u);
++#pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        const int u = 8 * i + lane8;
++        w.v[2 * i] = row >= 0 ? v[2 * u] : z;
++        w.v[2 * i + 1] = row >= 0 ? v[2 * u + 1] : z;
++    }
++    const int u = 24 + lane8, at = u < NOPE / 16 ? 2 * u : NOPE / 8 + 4 * (u - NOPE / 16);
++#pragma unroll
++    for (int e = 0; e < 4; ++e) w.v[6 + e] = row >= 0 && (e < 2 || lane8 >= 4) ? v[at + e] : z;
++    w.sc = row >= 0 ? *reinterpret_cast<const uint2*>(S + row * ss) : z;
++}
++
++// pf_dequant_tile from registers, into tile t of the pair
++__device__ __forceinline__ void wh_unpack(uint8_t* kv, const WhRaw& w, int key, int lane8) {
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int u = 8 * i + lane8;
++        uint4 o0, o1;
++        if (u < NOPE / 16) {
++            const uint2 r0 = w.v[2 * i], r1 = w.v[2 * i + 1];
++            const int j = u >> 2;
++            const float s = pow2b(((j < 4 ? w.sc.x : w.sc.y) >> ((j & 3) * 8)) & 0xffu);
++            o0 = make_uint4(deq2(r0.x & 0xffffu, s, s), deq2(r0.y & 0xffffu, s, s), deq2(r1.x & 0xffffu, s, s), deq2(r1.y & 0xffffu, s, s));
++            o1 = make_uint4(deq2(r0.x >> 16, s, s), deq2(r0.y >> 16, s, s), deq2(r1.x >> 16, s, s), deq2(r1.y >> 16, s, s));
++        } else {
++            o0 = make_uint4(w.v[6].x, w.v[7].x, w.v[8].x, w.v[9].x);
++            o1 = make_uint4(w.v[6].y, w.v[7].y, w.v[8].y, w.v[9].y);
++        }
++        const bool up = lane8 < 4;
++        const int b = up ? 0 : 1;
++        *reinterpret_cast<uint4*>(kv + pf_kswz(key, pf_chunk(u, b))) = pf_sel(up, o0, o1);
++        *reinterpret_cast<uint4*>(kv + pf_kswz(key, pf_chunk(u, b ^ 1))) = pf_sel(up, o1, o0);
++    }
++}
++
++template <bool ROWS, int CS>
++__device__ __forceinline__ void wh_body(const Args& a) {
++    extern __shared__ __align__(16) uint8_t sm[];
++    constexpr int JN = 4 / CS;                                           // 16-column units a warp
++    const int r = blockIdx.z, band = blockIdx.y / CS, side = blockIdx.y % CS, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const int wt = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3, key = tid >> 3, lane8 = tid & 7;
++    const int c = static_cast<int>(cl_rank());
++    const uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++    float* sm_cs = reinterpret_cast<float*>(sm + WH_SM_CS);
++    float* ml = reinterpret_cast<float*>(sm + WH_SM_ML);
++    float* abf = reinterpret_cast<float*>(sm + WH_SM_ABF);
++    float* tmax = reinterpret_cast<float*>(sm + WH_SM_TMAX);
++    float* wsum = reinterpret_cast<float*>(sm + WH_SM_WSUM);
++    int* phys = reinterpret_cast<int*>(sm + WH_SM_PHYS);
++    int* has = reinterpret_cast<int*>(sm + WH_SM_HAS);
++    const float NINF = -INFINITY;
++    // what the first steps and the merge need, all asked for at once
++    int tk = -1;
++    if (tid < CH && c < NCOMP && c * CH + tid < a.ts && a.has_comp) tk = a.tok[static_cast<long long>(r) * a.ts + c * CH + tid];
++    const int cnt = a.has_comp ? a.cnt[r] : 0;
++    const float sink = tid < 16 ? a.sink[16 * band + tid] : 0.f;
++    constexpr int NSEG = 64 / CS, SEGS = CS == 1 ? 2 : 1;                 // this cluster's pieces of 128 columns; a warp's of them
++    auto seg_h = [&](int s) { return CS == 1 ? s >> 2 : s >> 1; };
++    auto seg_d = [&](int s) { return CS == 1 ? (s & 3) * 128 : (2 * side + (s & 1)) * 128; };
++    uint2 su[SEGS];
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        su[k] = s < NSEG ? wr_signs(a, 16 * band + seg_h(s), seg_d(s) + 4 * lane) : make_uint2(0u, 0u);
++    }
++    const uint4* q4 = reinterpret_cast<const uint4*>(a.q + (static_cast<long long>(r) * 32 + 16 * band + (tid >> 4)) * D);
++    uint4 qv[4];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) qv[i] = q4[16 * i + (tid & 15)];
++    auto works = [&](int cc) { return cc == NCOMP || cc * CH < cnt; };
++    const bool mine = works(c);
++    const int at = row_pos<ROWS>(a, r);
++    const float* csr = a.cs + static_cast<long long>(at) * a.csst;
++    if (tid < 64) sm_cs[tid] = csr[tid];
++    float acc[2 * JN][4];
++#pragma unroll
++    for (int j = 0; j < 2 * JN; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
++    float om0 = NINF, om1 = NINF, l0 = 0.f, l1 = 0.f;
++    if (mine) {
++        if (tid < CH) {
++            const long long sl = ROWS ? a.sl[r] : 0;
++            int row = -1;
++            if (c < NCOMP) {
++                if (c * CH + tid < cnt && tk >= 0)
++                    row = a.psh > 0 ? ((a.pt + (ROWS ? sl * a.pts : 0))[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1)) : tk;
++            } else {
++                const int lo = max(a.lo[r], at - (WINDOW - 1)), p = at - (WINDOW - 1) + tid;
++                if (p >= lo && p >= 0) row = (p & (a.ring - 1)) + (ROWS ? static_cast<int>(sl) * a.ring : 0);
++            }
++            phys[tid] = row;
++            const int any = __any_sync(FULL, row >= 0) ? 1 : 0;
++            if (lane == 0) has[warp] = any;
++        }
++        __syncthreads();                                                 // rows, the rotation
++        {                                                                // q by place: a head's words come in as 16 threads x 4, go out as chunks
++            // unit u (32 bytes, 16 columns) holds columns 16 u ..; a thread has half a unit: x (even tid) or y (odd); its neighbour has the rest
++            const int hl = tid >> 4, w16 = tid & 15;
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int x16 = 16 * i + w16, u = x16 >> 1, half = x16 & 1;
++                uint4 v = qv[i];
++                if (i == 3 && w16 >= 8) {                                // columns 448 to 511: rope_word's rotation
++                    const int j = 4 * (w16 - 8);
++                    v = make_uint4(rope_word(v.x, sm_cs, j), rope_word(v.y, sm_cs, j + 1), rope_word(v.z, sm_cs, j + 2), rope_word(v.w, sm_cs, j + 3));
++                }
++                // chunk (u, 0) = x.x x.z y.x y.z, chunk (u, 1) = x.y x.w y.y y.w
++                *reinterpret_cast<uint2*>(sm + WH_SM_Q + pf_swz(hl, pf_chunk(u, 0)) + 8 * half) = make_uint2(v.x, v.z);
++                *reinterpret_cast<uint2*>(sm + WH_SM_Q + pf_swz(hl, pf_chunk(u, 1)) + 8 * half) = make_uint2(v.y, v.w);
++            }
++        }
++        const bool comp = c < NCOMP;
++        const uint8_t* V = comp ? a.cv : a.sv;
++        const uint8_t* S = comp ? a.csc : a.ssc;
++        const long long vs = comp ? a.cvs : a.svs, ss = comp ? a.css : a.sss;
++        WhRaw raw[2];
++        wh_load(raw[0], V, S, vs, ss, phys[key], lane8);
++        wh_load(raw[1], V, S, vs, ss, phys[32 + key], lane8);
++        const int qr = lane & 15, kr = 8 * wn + (lane & 7), half = (lane >> 3) & 1, q_sub = lane >> 4;
++        const int vkey = 16 * half + 4 * ((lane & 7) >> 1) + (lane & 1);
++        const uint32_t kv_mine = sb + WH_SM_KV + wt * 32768;
++#pragma unroll
++        for (int pr = 0; pr < 2; ++pr) {
++            wh_unpack(sm + WH_SM_KV, raw[0], key, lane8);
++            wh_unpack(sm + WH_SM_KV + 32768, raw[1], key, lane8);
++            if (pr == 0) {                                               // the next pair is on its way behind the products
++                wh_load(raw[0], V, S, vs, ss, phys[64 + key], lane8);
++                wh_load(raw[1], V, S, vs, ss, phys[96 + key], lane8);
++            }
++            const int tile = 2 * pr + wt;
++            const bool ha = has[2 * pr] != 0, hb = has[2 * pr + 1] != 0;
++            __syncthreads();
++            float sv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            uint32_t qa[4], kb[2];
++#pragma unroll 4
++            for (int s = 0; s < 32; ++s) {
++                qmm_frag::ldmatrix4(qa, sb + WH_SM_Q + pf_swz(qr, 2 * s + q_sub));
++                qmm_frag::ldmatrix2(kb, kv_mine + pf_kswz(kr, 2 * s + half));
++                qmm_frag::mma(sv, qa, kb[0], kb[1]);
++            }
++            const int kc = 8 * wn + 2 * tq;
++            const bool v0 = phys[tile * PF_KT + kc] >= 0, v1 = phys[tile * PF_KT + kc + 1] >= 0;
++            const float sc = __int_as_float(0x3D3504F3);
++            sv[0] = v0 ? __fmul_rn(sv[0], sc) : NINF;
++            sv[1] = v1 ? __fmul_rn(sv[1], sc) : NINF;
++            sv[2] = v0 ? __fmul_rn(sv[2], sc) : NINF;
++            sv[3] = v1 ? __fmul_rn(sv[3], sc) : NINF;
++            float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++            if (tq == 0) {
++                tmax[warp * 16 + g] = m0;
++                tmax[warp * 16 + g + 8] = m1;
++            }
++            __syncthreads();
++            // the running maximum over the first tile, then the second: every warp needs both factors
++            float al0[2], al1[2], nm0[2], nm1[2];
++            bool act0[2], act1[2];
++#pragma unroll
++            for (int t = 0; t < 2; ++t) {
++                const float* tm = tmax + t * 64 + g;
++                const float t0 = fmaxf(fmaxf(tm[0], tm[16]), fmaxf(tm[32], tm[48])), t1 = fmaxf(fmaxf(tm[8], tm[24]), fmaxf(tm[40], tm[56]));
++                act0[t] = t0 != NINF;
++                act1[t] = t1 != NINF;
++                nm0[t] = act0[t] ? fmaxf(om0, t0) : om0;
++                nm1[t] = act1[t] ? fmaxf(om1, t1) : om1;
++                al0[t] = act0[t] ? (om0 == NINF ? 0.0f : texp(__fsub_rn(om0, nm0[t]))) : 1.0f;
++                al1[t] = act1[t] ? (om1 == NINF ? 0.0f : texp(__fsub_rn(om1, nm1[t]))) : 1.0f;
++                om0 = nm0[t];
++                om1 = nm1[t];
++            }
++            const float n0 = wt ? nm0[1] : nm0[0], n1 = wt ? nm1[1] : nm1[0];
++            const bool c0 = wt ? act0[1] : act0[0], c1 = wt ? act1[1] : act1[0];
++            const float p0 = (v0 && c0) ? texp(__fsub_rn(sv[0], n0)) : 0.0f, p1 = (v1 && c0) ? texp(__fsub_rn(sv[1], n0)) : 0.0f;
++            const float p2 = (v0 && c1) ? texp(__fsub_rn(sv[2], n1)) : 0.0f, p3 = (v1 && c1) ? texp(__fsub_rn(sv[3], n1)) : 0.0f;
++            float a0 = __fadd_rn(p0, p1), a1 = __fadd_rn(p2, p3);
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++            if (tq == 0) {
++                wsum[warp * 16 + g] = a0;
++                wsum[warp * 16 + g + 8] = a1;
++            }
++            const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p0, p1), hi2 = __floats2bfloat162_rn(p2, p3);
++            const int pp = pf_place_pair(kc >> 1);
++            reinterpret_cast<uint32_t*>(sm + WH_SM_P + wt * 1024 + pf_swz32(g, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&lo2);
++            reinterpret_cast<uint32_t*>(sm + WH_SM_P + wt * 1024 + pf_swz32(g + 8, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&hi2);
++            __syncthreads();
++#pragma unroll
++            for (int t = 0; t < 2; ++t) {
++                if (t ? hb : ha) {
++                    const float* w = wsum + t * 64 + g;
++                    l0 = __fmaf_rn(l0, al0[t], __fadd_rn(__fadd_rn(w[0], w[32]), __fadd_rn(w[16], w[48])));
++                    l1 = __fmaf_rn(l1, al1[t], __fadd_rn(__fadd_rn(w[8], w[40]), __fadd_rn(w[24], w[56])));
++#pragma unroll
++                    for (int j = 0; j < 2 * JN; ++j) {
++                        acc[j][0] = __fmul_rn(acc[j][0], al0[t]);
++                        acc[j][1] = __fmul_rn(acc[j][1], al0[t]);
++                        acc[j][2] = __fmul_rn(acc[j][2], al1[t]);
++                        acc[j][3] = __fmul_rn(acc[j][3], al1[t]);
++                    }
++                    uint32_t pa[4], vb[4];
++#pragma unroll
++                    for (int b = 0; b < 2; ++b) {
++                        qmm_frag::ldmatrix4(pa, sb + WH_SM_P + t * 1024 + pf_swz32(qr, 2 * b + q_sub));
++#pragma unroll
++                        for (int jj = 0; jj < JN; ++jj) {
++                            const int unit = 16 * side + JN * warp + jj;
++                            qmm_frag::ldmatrix4t(vb, sb + WH_SM_KV + t * 32768 + pf_kswz(vkey + 2 * b, 2 * unit + q_sub));
++                            qmm_frag::mma(acc[2 * jj], pa, vb[0], vb[1]);
++                            qmm_frag::mma(acc[2 * jj + 1], pa, vb[2], vb[3]);
++                        }
++                    }
++                } else {
++#pragma unroll
++                    for (int j = 0; j < 2 * JN; ++j)                     // split_kernel adds the tile's zeros: only -0 becomes +0
++                        for (int e = 0; e < 4; ++e) acc[j][e] = __fadd_rn(acc[j][e], 0.0f);
++                }
++            }
++            __syncthreads();
++        }
++    }
++    const bool direct = (a.flags & 2) && !(a.has_comp && cnt > 0);
++    if (mine) {
++        float* po = reinterpret_cast<float*>(sm + WH_SM_PO);
++#pragma unroll
++        for (int j = 0; j < 2 * JN; ++j) {
++            const int p = 4 * (2 * (16 * side + JN * warp) + j) + tq, col = 2 * ((p & ~15) + pf_col_pair(p & 15));
++            *reinterpret_cast<float2*>(po + g * D + col) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(po + (g + 8) * D + col) = make_float2(acc[j][2], acc[j][3]);
++        }
++        if (tq == 0 && warp == 0) { ml[g] = om0; ml[g + 8] = om1; ml[32 + g] = l0; ml[40 + g] = l1; }
++    }
++    __syncthreads();
++    cl_arrive();
++    cl_wait();
++    auto peer_ml = [&](int cc, int i) {
++        return __uint_as_float(ld_peer(ml + i, cc));
++    };
++    if (tid < 16) {
++        if (direct) {
++            const float cm = peer_ml(NCOMP, tid), cw = peer_ml(NCOMP, 32 + tid);
++            const bool act = cw > 0.f;                                   // merge_direct_swa
++            const float nm = act ? fmaxf(NINF, cm) : NINF, bb = act ? texp(__fsub_rn(cm, nm)) : 0.f, l = __fmul_rn(bb, cw);
++            const float top = fmaxf(nm, sink), af = nm == NINF ? 0.f : texp(__fsub_rn(nm, top));
++            abf[tid] = bb;
++            abf[2 * NCH * 32 + tid] = af;
++            abf[(2 * NCH + 1) * 32 + tid] = __fmaf_rn(l, af, sink == NINF ? 0.f : texp(__fsub_rn(sink, top)));
++        } else {
++            float pm[NCH], pl[NCH];
++#pragma unroll
++            for (int cc = 0; cc < NCH; ++cc) { pm[cc] = works(cc) ? peer_ml(cc, tid) : NINF; pl[cc] = works(cc) ? peer_ml(cc, 32 + tid) : 0.f; }
++            wr_chain(pm, pl, sink, abf, tid);
++        }
++    }
++    float4 v[SEGS][NCH];
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        if (s < NSEG) {
++            const int at4 = seg_h(s) * D + seg_d(s) + 4 * lane;
++#pragma unroll
++            for (int cc = 0; cc < NCH; ++cc) {
++                if (direct ? cc != NCOMP : !works(cc)) { v[k][cc] = make_float4(0.f, 0.f, 0.f, 0.f); continue; }
++                v[k][cc] = wr_peer4(sb + WH_SM_PO + at4 * 4, cc);
++            }
++        }
++    }
++    __syncthreads();
++#pragma unroll
++    for (int k = 0; k < SEGS; ++k) {
++        const int s = c + NCH * (warp + 8 * k);
++        if (s < NSEG) {
++            const int h = seg_h(s);
++            float x[4];
++            if (direct) {
++                const float bb = abf[h], af = abf[2 * NCH * 32 + h], den = abf[(2 * NCH + 1) * 32 + h];
++                const float4 w = v[k][NCOMP];
++                x[0] = div_full(__fmul_rn(__fmul_rn(w.x, bb), af), den);
++                x[1] = div_full(__fmul_rn(__fmul_rn(w.y, bb), af), den);
++                x[2] = div_full(__fmul_rn(__fmul_rn(w.z, bb), af), den);
++                x[3] = div_full(__fmul_rn(__fmul_rn(w.w, bb), af), den);
++            } else {
++                wr_sum(abf, h, v[k], x);
++            }
++            wr_emit(a, sm_cs, r, 16 * band + h, seg_d(s) + 4 * lane, x, su[k], lane);
++        }
++    }
++    __syncthreads();                                                     // a peer may still read this block's sums
++    cl_arrive();
++    cl_wait();
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_wr.cuh b/zig/kernels/cuda/deepseek_v41/attn_wr.cuh
+new file mode 100644
+index 00000000..7be72971
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_wr.cuh
+@@ -0,0 +1,403 @@
++// SPDX-License-Identifier: Apache-2.0
++// Attention when replies are written, one block a (row, piece of 128 keys) for all 32 heads: split_kernel's bytes.
++// split_kernel's P = 1 form (attn_split.cuh) runs a block a (row, piece, 16 heads) and unpacks each key from its bytes at every use.
++// Here a tile of 32 keys is unpacked once into bf16 (attn_pf.cuh's way: operands by place), and the keys are loaded once for the 32 heads.
++// The arithmetic is split_kernel's: a piece's running maximum, factor, sum and products over its four tiles from zero, then the merge
++// of the five pieces in float32, the sink, the division, the inverse rotation.
++#pragma once
++
++constexpr int WR_SM_CS = PF_SM_CS;                // [64] fp32: the row's rotation
++constexpr int WR_SM_ML = PF_SM_TMAX;              // after the products: [32] m, [32] l of this piece
++constexpr int WR_SM_ABF = WR_SM_ML + 256;         // [5][32] a, [5][32] b, [32] af, [32] den
++constexpr int WR_SM_PO = 0;                       // after the products: [32][512] fp32 partial sums (over q and the keys)
++constexpr int WR_KP = 32 * D * 4;                 // 65,536
++static_assert(WR_SM_ABF + 12 * 128 <= PF_SMEM && PF_SM_KVBF == 32768 && WR_KP <= PF_SM_KVRAW, "the merge's room");
++
++__device__ __forceinline__ float4 wr_peer4(uint32_t at, uint32_t q) {
++    uint32_t b; float4 v;
++    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(b) : "r"(at), "r"(q));
++    asm volatile("ld.shared::cluster.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "r"(b) : "memory");
++    return v;
++}
++
++// The five pieces' (m, l) of head h -> their factors, af and the denominator (merge_cols' chain).
++__device__ __forceinline__ void wr_chain(const float (&pm)[NCH], const float (&pl)[NCH], float sink, float* abf, int h) {
++    float m = -INFINITY, l = 0.f;
++#pragma unroll
++    for (int c = 0; c < NCH; ++c) {
++        const float cm = pm[c], cl = pl[c];
++        const bool act = cl > 0.f;
++        float aa, bb;
++        if (c == 0) {
++            const float nm = act ? fmaxf(cm, -INFINITY) : -INFINITY;
++            bb = act ? texp(__fsub_rn(cm, nm)) : 0.f;
++            aa = 0.f;
++            l = __fmaf_rn(bb, cl, 0.f);
++            m = nm;
++        } else {
++            const float nm = act ? fmaxf(m, cm) : m;
++            aa = act ? (m == -INFINITY ? 0.f : texp(__fsub_rn(m, nm))) : 1.f;
++            bb = act ? texp(__fsub_rn(cm, nm)) : 0.f;
++            l = __fmaf_rn(l, aa, __fmul_rn(bb, cl));
++            m = nm;
++        }
++        abf[c * 32 + h] = aa;
++        abf[(NCH + c) * 32 + h] = bb;
++    }
++    const float top = fmaxf(m, sink);
++    const float af = m == -INFINITY ? 0.f : texp(__fsub_rn(m, top));
++    const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
++    abf[2 * NCH * 32 + h] = af;
++    abf[(2 * NCH + 1) * 32 + h] = __fmaf_rn(l, af, e);
++}
++
++// One warp's 128 columns of a head, four a thread: x -> the inverse rotation, then bf16 out, or wo_a's signs, FWHT and fp16
++// (emit_merged_4; the signs `su` come in with the partial sums, so no store waits for a load).
++__device__ __forceinline__ void wr_emit(const Args& a, const float* csr, int r, int h, int d, const float (&x)[4], uint2 su, int lane) {
++    __nv_bfloat16 bv[4];
++#pragma unroll
++    for (int i = 0; i < 4; i += 2) {
++        const int p = (d + i) >> 1;
++        const float c = p >= 224 ? csr[p - 224] : 1.f, s = p >= 224 ? csr[32 + p - 224] : 0.f;
++        bv[i] = __float2bfloat16_rn(__fmaf_rn(x[i], c, __fmul_rn(x[i + 1], s)));
++        bv[i + 1] = __float2bfloat16_rn(__fmaf_rn(x[i + 1], c, -__fmul_rn(x[i], s)));
++    }
++    if (a.woa_xh != nullptr) {
++        const half2 s01 = *reinterpret_cast<const half2*>(&su.x), s23 = *reinterpret_cast<const half2*>(&su.y);
++        float v[4] = {__fmul_rn(__bfloat162float(bv[0]), __low2float(s01)), __fmul_rn(__bfloat162float(bv[1]), __high2float(s01)),
++                      __fmul_rn(__bfloat162float(bv[2]), __low2float(s23)), __fmul_rn(__bfloat162float(bv[3]), __high2float(s23))};
++        attn_fwht128(v, lane);
++        constexpr float HAD = 0.08838834764831845f;
++        const half2 h01 = __halves2half2(__float2half_rn(__fmul_rn(v[0], HAD)), __float2half_rn(__fmul_rn(v[1], HAD)));
++        const half2 h23 = __halves2half2(__float2half_rn(__fmul_rn(v[2], HAD)), __float2half_rn(__fmul_rn(v[3], HAD)));
++        const uint2 w = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
++        const int hpg = a.woa_hpg, gi = h / hpg;
++        *reinterpret_cast<uint2*>(a.woa_xh + ((static_cast<long long>(gi) * a.R + r) * hpg + (h - gi * hpg)) * D + d) = w;
++    } else {
++        const __nv_bfloat162 b0 = __halves2bfloat162(bv[0], bv[1]), b1 = __halves2bfloat162(bv[2], bv[3]);
++        *reinterpret_cast<uint2*>(a.out + (static_cast<long long>(r) * 32 + h) * D + d) =
++            make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
++    }
++}
++__device__ __forceinline__ uint2 wr_signs(const Args& a, int h, int d) {
++    if (a.woa_xh == nullptr) return make_uint2(0u, 0u);
++    const int gi = h / a.woa_hpg;
++    return *reinterpret_cast<const uint2*>(a.woa_suh[gi] + static_cast<long long>(h - gi * a.woa_hpg) * D + d);
++}
++
++// The five partials of a value (a piece without keys: zero) -> its quotient (merge_cols' body).
++__device__ __forceinline__ void wr_sum(const float* abf, int h, const float4 (&v)[NCH], float (&x)[4]) {
++    float o[4];
++#pragma unroll
++    for (int c = 0; c < NCH; ++c) {
++        const float co[4] = {v[c].x, v[c].y, v[c].z, v[c].w};
++        const float aa = abf[c * 32 + h], bb = abf[(NCH + c) * 32 + h];
++#pragma unroll
++        for (int i = 0; i < 4; ++i) o[i] = c == 0 ? __fmaf_rn(bb, co[i], 0.f) : __fmaf_rn(o[i], aa, __fmul_rn(co[i], bb));
++    }
++    const float af = abf[2 * NCH * 32 + h], den = abf[(2 * NCH + 1) * 32 + h];
++#pragma unroll
++    for (int i = 0; i < 4; ++i) x[i] = div_full(__fmul_rn(o[i], af), den);
++}
++
++// The four tiles of one piece: (m, l) of this thread's two heads and its share of the sums, attn_pf.cuh's loop.
++__device__ __forceinline__ void wr_tiles(uint8_t* sm, const uint8_t* V, const uint8_t* S, long long vs, long long ss, int tid, float (&om)[2],
++                                         float (&lo)[2], float (&acc)[16][4]) {
++    const int lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3;
++    const uint32_t sm_base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++    float* sm_tmax = reinterpret_cast<float*>(sm + PF_SM_TMAX);
++    float* sm_wsum = reinterpret_cast<float*>(sm + PF_SM_WSUM);
++    const int* sm_phys = reinterpret_cast<const int*>(sm + PF_SM_PHYS);
++    const int* sm_has = reinterpret_cast<const int*>(sm + PF_SM_HAS);
++    const float NINF = -INFINITY;
++    auto fetch = [&](int tile) {
++        const int key = tid >> 3, lane8 = tid & 7, row = sm_phys[tile * PF_KT + key];
++        const bool ok = row >= 0;
++        const long long rr = ok ? row : 0;
++#pragma unroll
++        for (int blk = 0; blk < 9; ++blk) cp8(sm_base + PF_SM_KVRAW + key * VB + blk * 64 + lane8 * 8, V + rr * vs + blk * 64 + lane8 * 8, ok);
++        if (lane8 == 0) cp8(sm_base + PF_SM_SC + key * SB, S + rr * ss, ok);
++        tf_common::cp_commit();
++    };
++    if (sm_has[0]) {
++        fetch(0);
++        tf_common::cp_wait<0>();
++        __syncthreads();
++        pf_dequant_tile(sm, tid);
++    }
++    __syncthreads();
++    const int qr = 16 * wm + (lane & 15), kr = 8 * wn + (lane & 7), half = (lane >> 3) & 1, q_sub = lane >> 4;
++    const int vkey = 16 * half + 4 * ((lane & 7) >> 1) + (lane & 1);
++    const int h0 = 16 * wm + g, h1 = h0 + 8;
++    float om0 = NINF, om1 = NINF, l0 = 0.0f, l1 = 0.0f;
++    for (int tile = 0; tile < CH / PF_KT; ++tile) {
++        const bool nxt = tile + 1 < CH / PF_KT && sm_has[tile + 1] != 0;
++        if (nxt) fetch(tile + 1);
++        if (sm_has[tile]) {
++            float sv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++            uint32_t qa[4], kb[2];
++#pragma unroll 4
++            for (int s = 0; s < 32; ++s) {
++                qmm_frag::ldmatrix4(qa, sm_base + PF_SM_Q + pf_swz(qr, 2 * s + q_sub));
++                qmm_frag::ldmatrix2(kb, sm_base + PF_SM_KVBF + pf_kswz(kr, 2 * s + half));
++                qmm_frag::mma(sv, qa, kb[0], kb[1]);
++            }
++            const int kc = 8 * wn + 2 * tq;
++            const bool v0 = sm_phys[tile * PF_KT + kc] >= 0, v1 = sm_phys[tile * PF_KT + kc + 1] >= 0;
++            const float sc = __int_as_float(0x3D3504F3);
++            sv[0] = v0 ? __fmul_rn(sv[0], sc) : NINF;
++            sv[1] = v1 ? __fmul_rn(sv[1], sc) : NINF;
++            sv[2] = v0 ? __fmul_rn(sv[2], sc) : NINF;
++            sv[3] = v1 ? __fmul_rn(sv[3], sc) : NINF;
++            float m0 = fmaxf(sv[0], sv[1]), m1 = fmaxf(sv[2], sv[3]);
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 2));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 2));
++            m0 = fmaxf(m0, __shfl_xor_sync(FULL, m0, 1));
++            m1 = fmaxf(m1, __shfl_xor_sync(FULL, m1, 1));
++            if (tq == 0) {
++                sm_tmax[warp * 16 + g] = m0;
++                sm_tmax[warp * 16 + g + 8] = m1;
++            }
++            __syncthreads();
++            const float* tm4 = sm_tmax + wm * 64 + g;
++            const float t0 = fmaxf(fmaxf(tm4[0], tm4[16]), fmaxf(tm4[32], tm4[48]));
++            const float t1 = fmaxf(fmaxf(tm4[8], tm4[24]), fmaxf(tm4[40], tm4[56]));
++            const bool act0 = t0 != NINF, act1 = t1 != NINF;
++            const float nm0 = act0 ? fmaxf(om0, t0) : om0, nm1 = act1 ? fmaxf(om1, t1) : om1;
++            const float al0 = act0 ? (om0 == NINF ? 0.0f : texp(__fsub_rn(om0, nm0))) : 1.0f;
++            const float al1 = act1 ? (om1 == NINF ? 0.0f : texp(__fsub_rn(om1, nm1))) : 1.0f;
++            om0 = nm0;
++            om1 = nm1;
++            const float p0 = (v0 && act0) ? texp(__fsub_rn(sv[0], nm0)) : 0.0f;
++            const float p1 = (v1 && act0) ? texp(__fsub_rn(sv[1], nm0)) : 0.0f;
++            const float p2 = (v0 && act1) ? texp(__fsub_rn(sv[2], nm1)) : 0.0f;
++            const float p3 = (v1 && act1) ? texp(__fsub_rn(sv[3], nm1)) : 0.0f;
++            float a0 = __fadd_rn(p0, p1), a1 = __fadd_rn(p2, p3);
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 2));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 2));
++            a0 = __fadd_rn(a0, __shfl_xor_sync(FULL, a0, 1));
++            a1 = __fadd_rn(a1, __shfl_xor_sync(FULL, a1, 1));
++            if (tq == 0) {
++                sm_wsum[warp * 16 + g] = a0;
++                sm_wsum[warp * 16 + g + 8] = a1;
++            }
++            const __nv_bfloat162 lo2 = __floats2bfloat162_rn(p0, p1), hi2 = __floats2bfloat162_rn(p2, p3);
++            const int pp = pf_place_pair(kc >> 1);
++            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h0, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&lo2);
++            reinterpret_cast<uint32_t*>(sm + PF_SM_P + pf_swz32(h1, pp >> 2))[pp & 3] = *reinterpret_cast<const uint32_t*>(&hi2);
++            __syncthreads();
++            const float* w4 = sm_wsum + wm * 64 + g;
++            l0 = __fmaf_rn(l0, al0, __fadd_rn(__fadd_rn(w4[0], w4[32]), __fadd_rn(w4[16], w4[48])));
++            l1 = __fmaf_rn(l1, al1, __fadd_rn(__fadd_rn(w4[8], w4[40]), __fadd_rn(w4[24], w4[56])));
++#pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                acc[j][0] = __fmul_rn(acc[j][0], al0);
++                acc[j][1] = __fmul_rn(acc[j][1], al0);
++                acc[j][2] = __fmul_rn(acc[j][2], al1);
++                acc[j][3] = __fmul_rn(acc[j][3], al1);
++            }
++            uint32_t pa[4], vb[4];
++#pragma unroll
++            for (int b = 0; b < 2; ++b) {
++                qmm_frag::ldmatrix4(pa, sm_base + PF_SM_P + pf_swz32(qr, 2 * b + q_sub));
++#pragma unroll
++                for (int jj = 0; jj < 8; ++jj) {
++                    qmm_frag::ldmatrix4t(vb, sm_base + PF_SM_KVBF + pf_kswz(vkey + 2 * b, wn * 16 + jj * 2 + q_sub));
++                    qmm_frag::mma(acc[2 * jj], pa, vb[0], vb[1]);
++                    qmm_frag::mma(acc[2 * jj + 1], pa, vb[2], vb[3]);
++                }
++            }
++        } else {
++#pragma unroll
++            for (int j = 0; j < 16; ++j)                                  // split_kernel adds the tile's zeros: only -0 becomes +0
++                for (int e = 0; e < 4; ++e) acc[j][e] = __fadd_rn(acc[j][e], 0.0f);
++        }
++        if (nxt) tf_common::cp_wait<0>();
++        __syncthreads();
++        if (nxt) {
++            pf_dequant_tile(sm, tid);
++            __syncthreads();
++        }
++    }
++    om[0] = om0; om[1] = om1; lo[0] = l0; lo[1] = l1;
++}
++
++template <bool ROWS, bool CL>
++__device__ __forceinline__ void wr_body(const Args& a) {
++    extern __shared__ __align__(16) uint8_t sm[];
++    const int r = blockIdx.z, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 2, wn = warp & 3, g = lane >> 2, tq = lane & 3;
++    const int c = CL ? static_cast<int>(cl_rank()) : blockIdx.x;
++    const int cnt = a.has_comp ? a.cnt[r] : 0;
++    auto works = [&](int cc) { return cc == NCOMP || cc * CH < cnt; };   // chunk_works
++    const bool mine = works(c);
++    if (!CL && !mine) return;
++    const int need = min(max((cnt + CH - 1) / CH, 0), NCOMP) + 1;
++    const int at = row_pos<ROWS>(a, r);
++    const float* csr = a.cs + static_cast<long long>(at) * a.csst;
++    float* sm_cs = reinterpret_cast<float*>(sm + WR_SM_CS);
++    float* ml = reinterpret_cast<float*>(sm + WR_SM_ML);
++    float* abf = reinterpret_cast<float*>(sm + WR_SM_ABF);
++    const float NINF = -INFINITY;
++    if (tid < 64) sm_cs[tid] = csr[tid];
++    float acc[16][4];
++#pragma unroll
++    for (int j = 0; j < 16; ++j)
++        for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
++    float om[2] = {NINF, NINF}, ol[2] = {0.f, 0.f};
++    if (mine) {
++        {                                                                // q by place, its last 64 columns rotated (rope_word)
++            const int hl = tid >> 3, lane8 = tid & 7;
++            const uint4* q4 = reinterpret_cast<const uint4*>(a.q + (static_cast<long long>(r) * 32 + hl) * D);
++            uint4 x[4], y[4];
++#pragma unroll
++            for (int i = 0; i < 4; ++i) { x[i] = q4[2 * (8 * i + lane8)]; y[i] = q4[2 * (8 * i + lane8) + 1]; }
++            if (lane8 >= 4) {
++                const int j = 8 * (lane8 - 4);
++                x[3] = make_uint4(rope_word(x[3].x, csr, j), rope_word(x[3].y, csr, j + 1), rope_word(x[3].z, csr, j + 2), rope_word(x[3].w, csr, j + 3));
++                y[3] = make_uint4(rope_word(y[3].x, csr, j + 4), rope_word(y[3].y, csr, j + 5), rope_word(y[3].z, csr, j + 6), rope_word(y[3].w, csr, j + 7));
++            }
++#pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int u = 8 * i + lane8, b = lane8 >> 2;
++                const uint4 o0 = make_uint4(x[i].x, x[i].z, y[i].x, y[i].z), o1 = make_uint4(x[i].y, x[i].w, y[i].y, y[i].w);
++                *reinterpret_cast<uint4*>(sm + PF_SM_Q + pf_swz(hl, pf_chunk(u, b))) = pf_sel(b == 0, o0, o1);
++                *reinterpret_cast<uint4*>(sm + PF_SM_Q + pf_swz(hl, pf_chunk(u, b ^ 1))) = pf_sel(b == 0, o1, o0);
++            }
++        }
++        if (tid < CH) {                                                  // the piece's 128 rows (-1: masked), and whether a tile has one
++            const long long sl = ROWS ? a.sl[r] : 0;
++            int row = -1;
++            if (c < NCOMP) {
++                const int idx = c * CH + tid;
++                if (idx < cnt) {
++                    const int tk = a.tok[static_cast<long long>(r) * a.ts + idx];
++                    if (tk >= 0) row = a.psh > 0 ? ((a.pt + (ROWS ? sl * a.pts : 0))[tk >> a.psh] << a.psh) + (tk & ((1 << a.psh) - 1)) : tk;
++                }
++            } else {
++                const int lo = max(a.lo[r], at - (WINDOW - 1)), p = at - (WINDOW - 1) + tid;
++                if (p >= lo && p >= 0) row = (p & (a.ring - 1)) + (ROWS ? static_cast<int>(sl) * a.ring : 0);
++            }
++            reinterpret_cast<int*>(sm + PF_SM_PHYS)[tid] = row;
++            const int any = __any_sync(FULL, row >= 0) ? 1 : 0;
++            if (lane == 0) reinterpret_cast<int*>(sm + PF_SM_HAS)[warp] = any;
++        }
++        __syncthreads();
++        const bool comp = c < NCOMP;
++        wr_tiles(sm, comp ? a.cv : a.sv, comp ? a.csc : a.ssc, comp ? a.cvs : a.svs, comp ? a.css : a.sss, tid, om, ol, acc);
++    }
++    const bool direct = (a.flags & 2) && !(a.has_comp && cnt > 0);       // the window alone: no partial leaves the block (row)
++    const long long pb = (static_cast<long long>(c) * a.R + r) * 32;
++    __syncthreads();
++    if (mine) {
++        const int h0 = 16 * wm + g, h1 = h0 + 8;
++        float* po = (CL || direct) ? reinterpret_cast<float*>(sm + WR_SM_PO) : a.po + pb * D;
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int p = 4 * j + tq, col = 2 * (64 * wn + (p & ~15) + pf_col_pair(p & 15));
++            *reinterpret_cast<float2*>(po + h0 * D + col) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(po + h1 * D + col) = make_float2(acc[j][2], acc[j][3]);
++        }
++        if (tq == 0 && wn == 0) {
++            ml[h0] = om[0]; ml[h1] = om[1]; ml[32 + h0] = ol[0]; ml[32 + h1] = ol[1];
++            if (!CL && !direct) { a.pm[pb + h0] = om[0]; a.pm[pb + h1] = om[1]; a.pl[pb + h0] = ol[0]; a.pl[pb + h1] = ol[1]; }
++        }
++    }
++    const uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
++    if (CL) {
++        __syncthreads();
++        cl_arrive();
++        cl_wait();
++    } else if (!direct) {                                                // the last piece of the row merges (split_kernel's ticket)
++        int* flag = reinterpret_cast<int*>(sm + PF_SM_HAS);                 // outside the scalars below
++        __threadfence();
++        __syncthreads();
++        if (tid == 0) *flag = atomicAdd(a.ticket + r, 1) == need - 1;
++        __syncthreads();
++        if (!*flag) return;
++        __threadfence();
++        if (tid == 0) atomicExch(a.ticket + r, 0);
++    } else {
++        __syncthreads();
++    }
++    // the scalars of all 32 heads
++    if (tid < 32) {
++        const float sink = a.sink[tid];
++        if (direct) {
++            float cm, cl;
++            if (CL) {
++                cm = __uint_as_float(ld_peer(ml + tid, NCOMP)); cl = __uint_as_float(ld_peer(ml + 32 + tid, NCOMP));
++            } else { cm = ml[tid]; cl = ml[32 + tid]; }
++            const bool act = cl > 0.f;                                   // merge_direct_swa
++            const float nm = act ? fmaxf(NINF, cm) : NINF, bb = act ? texp(__fsub_rn(cm, nm)) : 0.f, l = __fmul_rn(bb, cl);
++            const float top = fmaxf(nm, sink), af = nm == NINF ? 0.f : texp(__fsub_rn(nm, top));
++            abf[tid] = bb;
++            abf[2 * NCH * 32 + tid] = af;
++            abf[(2 * NCH + 1) * 32 + tid] = __fmaf_rn(l, af, sink == NINF ? 0.f : texp(__fsub_rn(sink, top)));
++        } else {
++            float pm[NCH], pl[NCH];
++#pragma unroll
++            for (int cc = 0; cc < NCH; ++cc) {
++                const bool w = works(cc);
++                if (CL) {
++                    pm[cc] = w ? __uint_as_float(ld_peer(ml + tid, cc)) : NINF; pl[cc] = w ? __uint_as_float(ld_peer(ml + 32 + tid, cc)) : 0.f;
++                } else {
++                    const long long b = (static_cast<long long>(cc) * a.R + r) * 32 + tid;
++                    pm[cc] = w ? __ldcg(a.pm + b) : NINF; pl[cc] = w ? __ldcg(a.pl + b) : 0.f;
++                }
++            }
++            wr_chain(pm, pl, sink, abf, tid);
++        }
++    }
++    // a warp takes 128 columns of a head at a time: all of them (W1, the window alone), or this block's fifth
++    const int first = CL ? c : 0, step = CL ? NCH : 1;
++    constexpr int UB = CL ? 2 : 4;
++    auto load = [&](int seg, float4 (&v)[NCH]) {
++        const int h = seg >> 2, d = (seg & 3) * 128 + 4 * lane;
++#pragma unroll
++        for (int cc = 0; cc < NCH; ++cc) {
++            if (direct ? cc != NCOMP : !works(cc)) { v[cc] = make_float4(0.f, 0.f, 0.f, 0.f); continue; }
++            if (CL) {
++                v[cc] = wr_peer4(sb + WR_SM_PO + (h * D + d) * 4, cc);
++            } else if (direct) {
++                v[cc] = *reinterpret_cast<const float4*>(sm + WR_SM_PO + (h * D + d) * 4);
++            } else {
++                v[cc] = __ldcg(reinterpret_cast<const float4*>(a.po + ((static_cast<long long>(cc) * a.R + r) * 32 + h) * D + d));
++            }
++        }
++    };
++    bool synced = false;
++#pragma unroll 1
++    for (int i = warp; first + step * i < 128; i += 8 * UB) {
++        float4 v[UB][NCH];
++        uint2 su[UB];
++#pragma unroll
++        for (int u = 0; u < UB; ++u) {
++            const int seg = first + step * (i + 8 * u);
++            if (seg < 128) { load(seg, v[u]); su[u] = wr_signs(a, seg >> 2, (seg & 3) * 128 + 4 * lane); }
++        }
++        if (!synced) { __syncthreads(); synced = true; }                 // the scalars are written; the first loads are on their way
++#pragma unroll
++        for (int u = 0; u < UB; ++u) {
++            const int seg = first + step * (i + 8 * u);
++            if (seg >= 128) break;
++            const int h = seg >> 2, d = (seg & 3) * 128 + 4 * lane;
++            float x[4];
++            if (direct) {
++                const float bb = abf[h], af = abf[2 * NCH * 32 + h], den = abf[(2 * NCH + 1) * 32 + h];
++                const float4 w = v[u][NCOMP];
++                x[0] = div_full(__fmul_rn(__fmul_rn(w.x, bb), af), den);
++                x[1] = div_full(__fmul_rn(__fmul_rn(w.y, bb), af), den);
++                x[2] = div_full(__fmul_rn(__fmul_rn(w.z, bb), af), den);
++                x[3] = div_full(__fmul_rn(__fmul_rn(w.w, bb), af), den);
++            } else {
++                wr_sum(abf, h, v[u], x);
++            }
++            wr_emit(a, sm_cs, r, h, d, x, su[u], lane);
++        }
++    }
++    if (CL) {                                                            // a peer may still read this block's sums
++        __syncthreads();
++        cl_arrive();
++        cl_wait();
++    }
++}
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_write_tiles.cuh b/zig/kernels/cuda/deepseek_v41/attn_write_tiles.cuh
+new file mode 100644
+index 00000000..7df783da
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/attn_write_tiles.cuh
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: Apache-2.0
++// Tile primitives extracted from PLI Labs 0221 for decode only.
++// After jayleaton/deepseek-v41-tensorfold-spark patch 0082 (Copyright 2026 Jay Leaton, Apache-2.0): the block's shape, the
++// asynchronous loads behind the products, the skipped empty tiles. Changed here: the operands lie in shared memory in the
++// order in which Triton feeds them to the tensor cores, so the sums round as _fused's do. That order (attn_cuda.cu's klo / khi,
++// four quad threads wide): of each 32 columns, step b (0, 1) of 16 takes 4 t + 2 b, + 1 and + 16 of quad thread t. "Place" below
++// is a column's position in that order: place = 32 B + 16 b + 8 h + 2 t + e  <->  column 32 B + 16 h + 4 t + 2 b + e.
++#pragma once
++
++constexpr int PF_BMQ = 32;                        // heads a block
++constexpr int PF_KT = 32;                         // keys a tile
++constexpr int PF_NT = 256;
++constexpr int PF_MAXSEL = 512;                    // chosen keys a row, at most
++
++constexpr int PF_SM_Q = 0;                        // [32, 512] bf16 by place, swizzled 16 B chunks (then the output, by column)
++constexpr int PF_SM_KVBF = PF_SM_Q + 32768;       // [32, 512] bf16 keys = values of the tile, by place, swizzled 16 B chunks
++constexpr int PF_SM_KVRAW = PF_SM_KVBF + 32768;   // [32, 576] u8 the next tile's stored rows
++constexpr int PF_SM_SC = PF_SM_KVRAW + 18432;     // [32, 8] u8 their scales
++constexpr int PF_SM_P = PF_SM_SC + 256;           // [32, 32] bf16 softmax weights, keys by place
++constexpr int PF_SM_TMAX = PF_SM_P + 2048;        // [2 wm][4 wn][16] fp32 tile maxima
++constexpr int PF_SM_WSUM = PF_SM_TMAX + 512;      // [2 wm][4 wn][16] fp32 row sums
++constexpr int PF_SM_PHYS = PF_SM_WSUM + 512;      // [20][32] int32 physical rows of all tiles (-1: masked)
++constexpr int PF_SM_HAS = PF_SM_PHYS + 2560;      // [32] int32: the tile holds a key
++constexpr int PF_SM_CS = PF_SM_HAS + 128;         // [64] fp32 cos, sin at the row's position
++constexpr int PF_SMEM = PF_SM_CS + 256;           // 90,240 B (sm_121: at most 101,376 a block)
++static_assert(PF_SMEM == 90240 && PF_SMEM <= 101376, "shared memory");
++
++// 16 B chunk c of a 512-wide bf16 row r. pf_swz: 8 rows in a row (0..7 of an 8-group) apart; pf_kswz: those of a key 8-group
++// by number AND by place (bits 0, 2, 3 vary) apart.
++__device__ __forceinline__ int pf_swz(int r, int c) { return (r * 64 + (c ^ (r & 7))) << 4; }
++__device__ __forceinline__ int pf_kswz(int r, int c) {
++    return (r * 64 + (c ^ ((r & 5) | ((((r >> 1) ^ (r >> 3)) & 1) << 1)))) << 4;
++}
++__device__ __forceinline__ int pf_swz32(int r, int c) { return (r * 4 + (c ^ ((r >> 1) & 3))) << 4; }
++// pair numbers (two columns or keys each) of a 32-block: column pair of place pair p, and back
++__device__ __forceinline__ int pf_col_pair(int p) { return ((p & 3) << 1) | ((p >> 3) & 1) | ((p & 4) << 1); }
++__device__ __forceinline__ int pf_place_pair(int j) { return ((j & 1) << 3) | ((j >> 1) & 4) | ((j >> 1) & 3); }
++
++__device__ __forceinline__ int pf_chunk(int u, int b) { return ((u & ~1) << 1) + (u & 1) + 2 * b; }
++
++__device__ __forceinline__ uint4 pf_sel(bool c, const uint4& a, const uint4& b) {
++    return make_uint4(c ? a.x : b.x, c ? a.y : b.y, c ? a.z : b.z, c ? a.w : b.w);
++}
++
++__device__ __forceinline__ void pf_dequant_tile(uint8_t* sm, int tid) {
++    const int key = tid >> 3, lane8 = tid & 7;
++    const uint2 sc = *reinterpret_cast<const uint2*>(sm + PF_SM_SC + key * SB);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int u = 8 * i + lane8;
++        uint4 o0, o1;
++        if (u < NOPE / 16) {
++            const uint4 raw = *reinterpret_cast<const uint4*>(sm + PF_SM_KVRAW + key * VB + 16 * u);
++            const int j = u >> 2;                                    // the 64-column scale block
++            const float s = pow2b(((j < 4 ? sc.x : sc.y) >> ((j & 3) * 8)) & 0xffu);
++            o0 = make_uint4(deq2(raw.x & 0xffffu, s, s), deq2(raw.y & 0xffffu, s, s), deq2(raw.z & 0xffffu, s, s),
++                              deq2(raw.w & 0xffffu, s, s));
++            o1 = make_uint4(deq2(raw.x >> 16, s, s), deq2(raw.y >> 16, s, s), deq2(raw.z >> 16, s, s),
++                              deq2(raw.w >> 16, s, s));
++        } else {
++            const uint4* p = reinterpret_cast<const uint4*>(sm + PF_SM_KVRAW + key * VB + NOPE + 32 * (u - NOPE / 16));
++            const uint4 x = p[0], y = p[1];
++            o0 = make_uint4(x.x, x.z, y.x, y.z);
++            o1 = make_uint4(x.y, x.w, y.y, y.w);
++        }
++        const bool up = lane8 < 4;
++        const int b = up ? 0 : 1;
++        *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_kswz(key, pf_chunk(u, b))) = pf_sel(up, o0, o1);
++        *reinterpret_cast<uint4*>(sm + PF_SM_KVBF + pf_kswz(key, pf_chunk(u, b ^ 1))) = pf_sel(up, o1, o0);
++    }
++}
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 2bdb6726..39b50c7d 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -29,6 +29,14 @@ const entries = [_]Entry{
+     entry("dsv41_router_gemv", "tf_dsv41_engram_x8", 128, 0, 1, false, 63, 0, 128),
+     entry("dsv41_router_gemv", "tf_dsv41_ix_wp", 64, 0, 1, false, 140, 33792, 64),
+     entry("dsv41_pfglue", "tf_dsv41_top_cached", 1024, 0, 1, false, 50, 42016, 1024),
++    entry("dsv41_attn", "tf_dsv41_attn_wh_2", 256, 87680, 5, true, 217, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wh_2_rows", 256, 87680, 5, true, 217, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wh_4", 256, 87680, 5, true, 198, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wh_4_rows", 256, 87680, 5, true, 198, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wr", 256, 90240, 1, true, 180, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wr_rows", 256, 90240, 1, true, 180, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wr_cl", 256, 90240, 5, true, 168, 0, 256),
++    entry("dsv41_attn", "tf_dsv41_attn_wr_cl_rows", 256, 90240, 5, true, 168, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig b/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig
+new file mode 100644
+index 00000000..43771489
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/attn_wr_wiring_test.zig
+@@ -0,0 +1,142 @@
++//! TF_DSV41_ATTN_WRITE and _FEW: with a switch on, a written round's attention with chosen keys goes to attn_wr.cuh with the very argument
++//! block split_kernel gets, five blocks a row, up to 8 rows in one cluster; every other attention launch is the one before.
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const Config = @import("config.zig").Config;
++const rp = dk.replay;
++const Args = dk.ops.attn.Args;
++const t = std.testing;
++
++/// An address for a tensor: its own terabyte by name, the offset inside kept.
++fn addr(x: calls.Tensor) u64 {
++    const name = switch (x.role) {
++        .weight, .buf => |r| r,
++        .empty => return 0,
++    };
++    return (1 << 60) + ((std.hash.Wyhash.hash(3, name) & 0xffff) << 40) + ((std.hash.Wyhash.hash(4, name) & 0xff) << 8) + @as(u64, @intCast(x.offset));
++}
++
++fn arg(a: std.mem.Allocator, x: calls.Arg) !rp.Arg {
++    return switch (x) {
++        .i => |v| .{ .int = v },
++        .f => |v| .{ .float = v },
++        .b => |v| .{ .boolean = v },
++        .none => .none,
++        .t, .opaque_table => |v| .{ .tensor = .{ .ptr = addr(v), .dtype = std.meta.stringToEnum(rp.DType, @tagName(v.dt)).?, .shape = v.shape, .stride = v.stride } },
++        .list => |l| blk: {
++            const out = try a.alloc(rp.Arg, l.len);
++            for (l, out) |v, *q| q.* = try arg(a, v);
++            break :blk .{ .list = out };
++        },
++    };
++}
++
++const Launch = struct { f: usize, grid: [3]c_uint, threads: c_uint, shared: c_uint, cluster: c_uint, args: Args };
++
++/// The driver's two launch calls: keeps the last launch.
++const Fake = struct {
++    var last: Launch = undefined;
++    var n: usize = 0;
++    fn keep(f: cuda.abi.Function, grid: [3]c_uint, threads: c_uint, shared: c_uint, cluster: c_uint, args: ?[*]?*anyopaque) cuda.abi.Result {
++        last = .{ .f = @intFromPtr(f.?), .grid = grid, .threads = threads, .shared = shared, .cluster = cluster, .args = @as(*const Args, @ptrCast(@alignCast(args.?[0].?))).* };
++        n += 1;
++        return cuda.abi.success;
++    }
++    fn plain(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, smem: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++        return keep(f, .{ gx, gy, gz }, bx * by * bz, smem, 1, args);
++    }
++    fn ex(c: *const cuda.abi.LaunchConfig, f: cuda.abi.Function, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) cuda.abi.Result {
++        if (c.num_attrs != 1) return 1;
++        return keep(f, .{ c.grid_x, c.grid_y, c.grid_z }, c.block_x * c.block_y * c.block_z, c.shared_bytes, c.attrs.?[0].value.cluster_dim.x, args);
++    }
++};
++
++test "a written round's attention: the new kernel is given split_kernel's arguments, every other launch stays" {
++    var driver: cuda.Driver = undefined;
++    driver.func_name = null;
++    driver.api.cuLaunchKernel = Fake.plain;
++    driver.api.cuLaunchKernelEx = Fake.ex;
++    const ctx: cuda.abi.Context = @ptrFromInt(0x70b2);
++    const was = cuda.launch.currentContext();
++    try cuda.launch.retainSharedOptin(ctx, 101_376);
++    cuda.launch.setCurrentContext(ctx);
++    defer {
++        cuda.launch.setCurrentContext(was);
++        _ = cuda.launch.releaseSharedOptin(ctx);
++    }
++    var k: dk.Kernels = undefined;
++    k.pfd_fp8_scratch = null;
++    k.plain_blas = null;
++    k.ops.attn_part = null;
++    for (&k.ops.attn, 0..) |*f, i| f.* = .{ .d = &driver, .handle = @ptrFromInt(10 + i) };
++    for (&k.ops.attn_split, 0..) |*row, p| for (row, 0..) |*f, i| {
++        f.* = .{ .d = &driver, .handle = @ptrFromInt(100 * (p + 1) + i) };
++    };
++    const stream: cuda.Stream = .{ .d = &driver, .handle = null };
++    const cfg: Config = .{};
++    const pages = @divExact(1 << 20, block.Pool.page);
++    const live: block.Options = .{ .world = 2, .rank = 1, .limit = 1 << 20, .rope_rows = (1 << 20) + 2048, .branches = true, .r1 = true, .taps = true, .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages } };
++    var alone = live;
++    alone.world = 1; // 64 heads: the new kernel is built for 32
++    alone.rank = 0;
++    var plain = live;
++    plain.r1 = false; // q arrives rotated: attn_kernel
++    var moved: usize = 0;
++    var few: usize = 0;
++    var stayed: usize = 0;
++    for ([_]block.Options{ live, alone, plain }) |o| for ([_]i64{ 1, 2, 3, 4, 5, 8, 9, 16, 32, 33, 64 }) |n| for ([_]bool{ false, true }) |chats| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const w = try @import("prefill_heads_test.zig").widths(a);
++        for (try block.emit(a, &cfg, &w, o, &.{ 0, 2, 5, 20 }, n, 2048, true)) |*c| {
++            if (!std.mem.eql(u8, c.name, "tf_dsv41_attn_cuda_v1.attn")) continue;
++            const args = try a.alloc(rp.Arg, c.args.len);
++            for (c.args, args) |v, *q| q.* = try arg(a, v.arg);
++            if (chats) { // rowmode.zig: each row's position and slot, the page tables a slot apart
++                args[9] = .{ .tensor = .{ .ptr = 0x4000, .dtype = .i64, .shape = &.{n}, .stride = &.{1} } };
++                args[10] = .{ .tensor = .{ .ptr = 0x5000, .dtype = .i64, .shape = &.{n}, .stride = &.{1} } };
++                args[21] = .{ .int = pages };
++            }
++            var scratch: rp.Scratch = .{ .ptr = 0, .len = 0 };
++            const before = Fake.n;
++            k.ops.attn_wr = null;
++            k.ops.attn_few = null;
++            try t.expect(try rp.call(&k, stream, "tf_dsv41_attn_cuda_v1", "attn", args, &.{}, &scratch));
++            const old = Fake.last;
++            const f = struct {
++                fn f(d: *cuda.Driver, h: usize) cuda.Function {
++                    return .{ .d = d, .handle = @ptrFromInt(h) };
++                }
++            }.f;
++            for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |on| {
++                k.ops.attn_wr = if (on[0]) .{ .cl = .{ f(&driver, 1), f(&driver, 2) }, .one = .{ f(&driver, 3), f(&driver, 4) } } else null;
++                k.ops.attn_few = if (on[1]) .{ .four = .{ f(&driver, 5), f(&driver, 6) }, .two = .{ f(&driver, 7), f(&driver, 8) } } else null;
++                try t.expect(try rp.call(&k, stream, "tf_dsv41_attn_cuda_v1", "attn", args, &.{}, &scratch));
++                var want = old;
++                const ours = o.world == 2 and o.r1 and old.args.has_comp != 0;
++                if (ours and on[1] and n <= 4) {
++                    want.f = @as(usize, if (n <= 2) 5 else 7) + @intFromBool(chats);
++                    want.grid = .{ 5, if (n <= 2) 4 else 2, @intCast(n) };
++                    want.shared = 87680;
++                    want.cluster = 5;
++                    few += 1;
++                } else if (ours and on[0] and n >= 3 and n <= 32) {
++                    want.f = @as(usize, if (n <= 8) 1 else 3) + @intFromBool(chats);
++                    want.grid = .{ 5, 1, @intCast(n) };
++                    want.shared = 90240;
++                    want.cluster = if (n <= 8) 5 else 1;
++                    moved += 1;
++                } else stayed += 1;
++                if (ours) try t.expect(old.args.q != 0 and old.args.cv != 0 and old.args.tok != 0 and old.args.pt != 0 and (old.args.pts != 0) == chats and old.args.qrope == 1 and old.args.H == 32);
++                want.threads = 256;
++                try t.expectEqualDeep(want, Fake.last);
++            }
++            try t.expectEqual(before + 4, Fake.n);
++        }
++    };
++    try t.expect(moved > 0 and few > 0 and stayed > 0);
++}
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index ba8a4378..b71d10bf 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -105,6 +105,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true }));
+     @import("catalog_geometry.zig").lin2(try dk.dense.Lin2.resolve(m[30], .{ .lanes = true, .linear = true, .cluster = true, .pf = false }));
+     @import("catalog_geometry.zig").operators(try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], 262144));
++    @import("catalog_geometry.zig").attnWr(try dk.attn_wr.Set.resolve(m[7], 262144), try dk.attn_wr.few.Set.resolve(m[7], 262144));
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_engram_x8_pack"), 256, 0, 1);
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_engram_x8"), 128, 0, 1);
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_ix_wp"), 64, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 6512f211..2cf581e0 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -224,3 +224,9 @@ pub fn base(image: []const u8, symbol: []const u8) void {
+         }
+     }
+ }
++
++pub fn attnWr(f: dk.attn_wr.Set, few: dk.attn_wr.few.Set) void {
++    for (few.four ++ few.two) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.few.smem, dk.attn_wr.cluster);
++    for (f.cl) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.smem, dk.attn_wr.cluster);
++    for (f.one) |fun| note(fun, dk.attn_wr.NT, dk.attn_wr.smem, 1);
++}
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 1e55e09f..9268338c 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 145, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 147, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index a9f3fdc8..21524a4e 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -8,6 +8,7 @@ pub const exl3 = @import("cuda").qlinear.block.experts;
+ pub const dense = @import("cuda").qlinear.block.dense;
+ pub const kv_glue = @import("kernels_kv_glue.zig");
+ pub const replay = @import("kernels_replay.zig");
++pub const attn_wr = @import("kernels_attn_wr.zig");
+ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
+ pub const plain_blas = @import("plain_blas.zig");
+@@ -130,6 +131,8 @@ pub const Kernels = struct {
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        if (try attn_wr.knob(env(attn_wr.name))) k.ops.attn_wr = try attn_wr.Set.resolve(m[7], optin);
++        if (try attn_wr.few.knob(env(attn_wr.few.name))) k.ops.attn_few = try attn_wr.few.Set.resolve(m[7], optin);
+         const settings = @import("sys").environment;
+         k.ops.stream_direct = try settings.read(bool, "TF_DSV41_STREAM_DIRECT", false);
+         if (try settings.read(bool, "TF_DSV41_TOP_CACHE", false)) {
+@@ -274,6 +277,7 @@ pub const Kernels = struct {
+ };
+ 
+ test {
++    _ = attn_wr;
+     std.testing.refAllDecls(kv_glue);
+     std.testing.refAllDecls(kv_glue.Ops);
+     std.testing.refAllDecls(exl3);
+diff --git a/zig/src/families/deepseek_v41/kernels_attn_wr.zig b/zig/src/families/deepseek_v41/kernels_attn_wr.zig
+new file mode 100644
+index 00000000..1fa9fd6a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kernels_attn_wr.zig
+@@ -0,0 +1,107 @@
++//! TF_DSV41_ATTN_WRITE: a written round's attention with chosen keys on attn_wr.cuh (image dsv41_attn), split_kernel's bytes: a block
++//! for each (row, piece of 128 keys) with all 32 heads. 3 to 8 rows: a row's five blocks are one cluster (8 of them fit a GB10 at
++//! once); 9 to 32: single blocks, the partials through global memory. Every other launch stays on split_kernel.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const ops = @import("kernels_ops.zig");
++const attn = @import("kernels_shapes.zig").attn;
++const fitShared = cuda.qlinear.block.experts.fitShared;
++
++pub const name: [:0]const u8 = "TF_DSV41_ATTN_WRITE";
++/// one chat, several chats (slots given)
++pub const cl_symbols = [2][:0]const u8{ "tf_dsv41_attn_wr_cl", "tf_dsv41_attn_wr_cl_rows" };
++pub const one_symbols = [2][:0]const u8{ "tf_dsv41_attn_wr", "tf_dsv41_attn_wr_rows" };
++pub const NT: u32 = 256;
++pub const smem: u32 = 90240; // PF_SMEM of attn_pf.cuh (sm_121 allows 101,376 a block)
++pub const cluster: u32 = attn.NCH;
++
++pub fn knob(raw: ?[]const u8) !bool {
++    return @import("sys").environment.value(bool, name, raw, false);
++}
++
++pub const Form = enum { split, cluster, single };
++
++/// The faster form at each row count, MEASURED on a GB10 (attn/write/kit): split_kernel up to 2 rows; past 32 not measured.
++pub fn form(rows: c_int) Form {
++    return switch (rows) {
++        3...8 => .cluster,
++        9...32 => .single,
++        else => .split,
++    };
++}
++
++/// The launches the kernel is built for: 32 heads, 4 bits of k, chosen keys, no window ends, q un-rotated.
++fn fits(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
++    return (split == 1 or split == 2 or split == 4) and kw == 4 and !has_hi and a.H == 32 and a.has_comp != 0 and a.qrope != 0 and a.ts <= 512;
++}
++
++pub fn takes(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
++    return fits(a, kw, has_hi, split) and form(a.R) != .split;
++}
++
++pub const Set = struct {
++    cl: [2]cuda.Function,
++    one: [2]cuda.Function,
++
++    pub fn resolve(m_attn: cuda.Module, optin: u32) !Set {
++        var s: Set = undefined;
++        inline for (.{ &s.cl, &s.one }, .{ cl_symbols, one_symbols }) |fs, names| for (fs, names) |*f, n| {
++            f.* = try m_attn.function(n);
++            if (!try fitShared(f.*, n, smem, optin)) return error.SharedMemoryTooSmall;
++        };
++        return s;
++    }
++
++    pub fn launch(s: Set, o: ops.Ops, a: attn.Args, rows: bool) !void {
++        var args: cuda.Args = .{};
++        args.add(a);
++        const grid: [3]usize = .{ attn.NCH, 1, @intCast(a.R) };
++        const i = @intFromBool(rows);
++        return switch (form(a.R)) {
++            .cluster => o.go(s.cl[i], grid, NT, smem, .{ .x = cluster }, &args),
++            .single => o.go(s.one[i], grid, NT, smem, null, &args),
++            .split => error.Unsupported,
++        };
++    }
++};
++
++/// TF_DSV41_ATTN_WRITE_FEW: 1 to 4 rows on attn_wh.cuh, 16 heads a block, a row's blocks in clusters of five, the same bytes.
++/// MEASURED on a GB10 (attn/write/kit2): four clusters a row win at 1 and 2 rows, two at 3 and 4 (eight clusters fit at once).
++pub const few = struct {
++    pub const name: [:0]const u8 = "TF_DSV41_ATTN_WRITE_FEW";
++    pub const four_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_4", "tf_dsv41_attn_wh_4_rows" };
++    pub const two_symbols = [2][:0]const u8{ "tf_dsv41_attn_wh_2", "tf_dsv41_attn_wh_2_rows" };
++    pub const smem: u32 = 87680; // WH_SMEM of attn_wh.cuh
++    pub const max_rows = 4;
++
++    pub fn knob(raw: ?[]const u8) !bool {
++        return @import("sys").environment.value(bool, few.name, raw, false);
++    }
++
++    pub fn takes(a: attn.Args, kw: u32, has_hi: bool, split: u32) bool {
++        return fits(a, kw, has_hi, split) and a.R <= max_rows;
++    }
++
++    pub const Set = struct {
++        four: [2]cuda.Function,
++        two: [2]cuda.Function,
++
++        pub fn resolve(m_attn: cuda.Module, optin: u32) !few.Set {
++            var s: few.Set = undefined;
++            inline for (.{ &s.four, &s.two }, .{ four_symbols, two_symbols }) |fs, names| for (fs, names) |*f, n| {
++                f.* = try m_attn.function(n);
++                if (!try fitShared(f.*, n, few.smem, optin)) return error.SharedMemoryTooSmall;
++            };
++            return s;
++        }
++
++        pub fn launch(s: few.Set, o: ops.Ops, a: attn.Args, rows: bool) !void {
++            var args: cuda.Args = .{};
++            args.add(a);
++            const i = @intFromBool(rows);
++            const clusters: usize = if (a.R <= 2) 4 else 2;
++            try o.go(if (clusters == 4) s.four[i] else s.two[i], .{ attn.NCH, clusters, @intCast(a.R) }, NT, few.smem, .{ .x = cluster }, &args);
++        }
++    };
++};
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 02af9c54..2b0e0efc 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,8 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    attn_wr: ?@import("kernels_attn_wr.zig").Set = null,
++    attn_few: ?@import("kernels_attn_wr.zig").few.Set = null,
+     top_cached: ?cuda.Function = null,
+     stream_direct: bool = false,
+     mhc_bound_waiters: bool = false,
+@@ -104,6 +106,8 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.attn_wr = null;
++        f.attn_few = null;
+         f.top_cached = null;
+         f.stream_direct = false;
+         f.mhc_bound_waiters = false;
+@@ -613,6 +617,8 @@ pub const Ops = struct {
+     /// dsv41_attn_run_cuda: `rows` slots table given, `has_hi` window ends given, `kw` Triton k width, `split` R1 CTAs.
+     pub fn attention(o: Ops, a: attn.Args, kw: u32, rows: bool, has_hi: bool, split: u32) !void {
+         const i = try attn.instance(a, kw, rows, has_hi);
++        if (o.f.attn_few) |s| if (@import("kernels_attn_wr.zig").few.takes(a, kw, has_hi, split)) return s.launch(o, a, rows);
++        if (o.f.attn_wr) |s| if (@import("kernels_attn_wr.zig").takes(a, kw, has_hi, split)) return s.launch(o, a, rows);
+         if (a.qrope != 0 and split == 0) return error.Unsupported; // "q's RoPE folds into the split kernel only"
+         var args: cuda.Args = .{};
+         args.add(a);
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index da2c888c..47e15749 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 87), checked);
++    try t.expectEqual(@as(usize, 95), checked);
+ }
+ 
+ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form gets the down launch's tables and a plane of blocks more" {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 8ccbd564..f5ea897f 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -347,6 +347,8 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_MHC_BOUND_WAITERS")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MHC_BOUND_WAITERS\x00");
+         if (env.Process.get(.{}, "TF_DSV41_TOP_CACHE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("TOP_CACHE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_STREAM_DIRECT")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("STREAM_DIRECT\x00");
++        if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE\x00");
++        if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE_FEW")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE_FEW\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 825f18d9..e3506965 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -57,3 +57,7 @@ test {
+ test {
+     _ = @import("session_budget.zig");
+ }
++
++test {
++    _ = @import("attn_wr_wiring_test.zig");
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9111e13f..8a1df4c5 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -105,6 +105,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MHC_BOUND_WAITERS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOP_CACHE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_STREAM_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_WRITE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_WRITE_FEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

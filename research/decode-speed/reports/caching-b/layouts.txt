@@ -1,0 +1,19 @@
+M head.trellis.bin: 21845 complete 192-B tiles, 5592320 identical 16-bit windows; planted wrap error detected.
+C ideal aligned 32-B sectors/warp, each u32 load counted separately: [6, 6, 6] -> [4, 2].
+C per head, 1..4 rows, 1292800 tiles: scalar lane request 496.4352 -> 248.2176 MB
+C sector request 744.6528 -> 248.2176 MB, two heads delta 992.8704 MB. No DRAM savings assumed.
+M/C mHC, 6 weight slices + generated BF16 inputs; r=1..4. Projection only.
+  split by mixer kind, differences 0/1440; split by stream halves then add 1199/1440
+  C 80 sites -> mean per-rank 39.32160 MB; per-site heavier rank 26.21440 MB, 0.1135 ms @231
+  C 86 sites -> mean per-rank 42.27072 MB; per-site heavier rank 28.18048 MB, 0.1220 ms @231
+  C 80 sites, R=4: 64 B trailer per row per rank (pad small side), 0.0205 MB/rank over the wire.
+  C maximum new uncovered time per site before losing slower-rank saving: 1.419 us
+  C R=4 message size 40960 -> 41216 B per rank. G extra us/site -> C slower rank saving ms/80 sites:
+  [(0, 0.1135), (0.5, 0.0735), (1, 0.0335), (1.5, -0.0065), (2, -0.0465)]
+  C half MTP main_proj saves 19.6608 MB (0.0851 ms), payload 20480 B per rank at R4.
+C non-index X: 10 QA + 4 KV strips -> 10 + 2. (SK, WK, K-steps/warp) (2, 8, 20) -> (4, 8, 10)
+  M random FP32 pre-Hadamard partials R=1..4: unchanged split 0/5120; replan changes 3891/5120.
+  M random post-transform BF16 wire round-trip 0/5120; misreading rank-major as row-major 3069/5120.
+  C R=4: 2048 B/rank on the wire. Q-B stream 56.74 us. Saved bytes/site 819200, budget 3.546 us.
+  C avoid L0 + 8 indexers: 31 sites, 25.3952 MB. G uncovered us/site -> C net ms after transfer:
+  [(0, 0.1099), (1, 0.0789), (2, 0.0479), (4, -0.0141), (8, -0.1381)]

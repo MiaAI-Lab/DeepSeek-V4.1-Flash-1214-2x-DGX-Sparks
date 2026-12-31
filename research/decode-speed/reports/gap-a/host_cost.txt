@@ -1,0 +1,8 @@
+4353 windows: prep 0.0526, stage 0.0290, launch 0.0744, keep 0.0226 ms a window
+draft.pass: 3.5089 ms over 3914
+draft.wait: 3.5073 ms over 3914
+spec: 0.0428 ms over 3817
+commit: 0.0125 ms over 6784
+in the pass call but not waiting: 0.0016 ms
+all timed host work of a round, an upper bound for what moving it can give: 0.236 ms
+whole windows kept early: 0.0226 x 0.457 of the rounds = 0.0103 ms

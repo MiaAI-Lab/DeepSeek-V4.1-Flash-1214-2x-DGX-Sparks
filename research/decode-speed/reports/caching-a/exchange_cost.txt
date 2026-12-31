@@ -1,0 +1,16 @@
+ms a round over 40 layers, lowest / middle / highest of 24 settings; negative = faster
+
+## an exchange costs 12 us
+  wkv and mHC, no new exchange (less the router split)   -1.93 / -0.21 / -0.04   settings where it loses: 0 of 24
+  wq_a and its new exchange, on top                      -1.93 / -0.21 / -0.09   settings where it loses: 0 of 24
+  both                                                   -2.14 / -0.42 / -0.29   settings where it loses: 0 of 24
+
+## an exchange costs 20 us
+  wkv and mHC, no new exchange (less the router split)   -2.65 / -0.27 / -0.09   settings where it loses: 0 of 24
+  wq_a and its new exchange, on top                      -0.31 / -0.13 / +2.24   settings where it loses: 8 of 24
+  both                                                   -1.60 / -0.38 / -0.28   settings where it loses: 0 of 24
+
+## an exchange costs 30 us
+  wkv and mHC, no new exchange (less the router split)   -1.17 / -0.34 / -0.01   settings where it loses: 0 of 24
+  wq_a and its new exchange, on top                      -0.16 / +0.14 / +1.36   settings where it loses: 16 of 24
+  both                                                   -0.39 / +0.01 / +0.28   settings where it loses: 12 of 24

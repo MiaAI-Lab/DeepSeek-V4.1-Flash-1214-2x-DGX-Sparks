@@ -1,0 +1,12 @@
+Monte Carlo against the closed forms (400,000 draws a pair):
+  sigma 0.6 miss 0.0: a 0.8867 (drawn 0.8860), A 0.9243 (M 0.9236, keep 0.9239); emitted chi-square p: M 0.295, keep 0.024; agree with T: M 0.8752, keep 0.9258 (exact 0.9261), bound 0.9625
+  sigma 1.5 miss 0.1: a 0.2525 (drawn 0.2520), A 0.3530 (M 0.3521, keep 0.3523); emitted chi-square p: M 0.599, keep 0.324; agree with T: M 0.7659, keep 0.8111 (exact 0.8105), bound 0.8995
+  sigma 3.0 miss 0.1: a 0.2219 (drawn 0.2220), A 0.2995 (M 0.2999, keep 0.2998); emitted chi-square p: M 0.634, keep 0.619; agree with T: M 0.7864, keep 0.8502 (exact 0.8504), bound 0.9224
+  worst z of any (D, T) cell: 3.38
+
+per draft row, weighted to the measured first-draft bands (computed on made-up p and q):
+  band a=0.317: today a 0.3162, EMC A 0.3698, agree keep 0.9019, agree M 0.8065, agree indep 0.2605, bound 1+a-A 0.9464, LP best 0.8960, keep on LP set 0.8921
+  band a=0.439: today a 0.4384, EMC A 0.5048, agree keep 0.8804, agree M 0.7819, agree indep 0.2591, bound 1+a-A 0.9336, LP best 0.8809, keep on LP set 0.8768
+  band a=0.742: today a 0.7427, EMC A 0.7881, agree keep 0.9189, agree M 0.8096, agree indep 0.3825, bound 1+a-A 0.9545, LP best 0.9136, keep on LP set 0.9108
+  band a=0.978: today a 0.9719, EMC A 0.9770, agree keep 0.9901, agree M 0.9634, agree indep 0.7519, bound 1+a-A 0.9948, LP best 0.9891, keep on LP set 0.9888
+  all bands:      today a 0.6865, EMC A 0.7254, agree keep 0.9298, agree M 0.8479, agree indep 0.4461, bound 1+a-A 0.9611, LP best 0.9265, keep on LP set 0.9241

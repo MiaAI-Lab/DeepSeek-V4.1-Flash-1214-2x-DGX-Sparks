@@ -1,0 +1,9 @@
+> **Archive note, not reviewed.** May be wrong or outdated, see [the archive's page](../../README.md). Host names, addresses and local paths were replaced.
+
+The lowest sampled memory available on head / worker was 6.50 / 7.10 GiB during timing and 6.66 / 7.33 GiB immediately afterward. Post-needle availability was 7.03 / 5.99 GiB for A1 and 6.17 / 6.28 GiB for B1. During the longer correctness workloads the worker briefly reached 4.64 GiB in A1 and 5.03 GiB in B1. This campaign used six slots. The installer changes neither the serving kernel source nor its device allocation sizes relative to #318. There was no new four-slot serving run for this follow-up.
+
+Both GPUs had zero non-idle clock flags in the timing windows. There were no outstanding NVMe requests at timing start, new kernel refusals, failed launches, dropped graphs or mismatches among 128 reported draft graph checks summed across ranks. The same seven oversized, unused expert kernels were refused throughout. Shutdown counters cover all workloads on a start. They included 1,624 evictions summed across both ranks. The two time-only starts had no evictions.
+
+**Counter coverage.** Before S1 timing the collector switched from fixed connector numbers to active port discovery. The initial list selected the correct interfaces on the head and inactive ones on the worker. A0, B0, A1 and B1 therefore have missing active worker measurements, flagged in the data. The first corrected snapshot found zero cumulative worker errors and retries. Both active interfaces had received three pause frames matching the head's pre-existing transmit totals. That cannot recover earlier worker deltas. Neither monitored side showed an increase on the six later timed starts. All head timing samples covered the active interfaces.
+
+Requests · Overlapping writer batches · Exact cases · Concurrent replays · Gate outcomes · Hardware · Shutdown counters · Offline reproducer

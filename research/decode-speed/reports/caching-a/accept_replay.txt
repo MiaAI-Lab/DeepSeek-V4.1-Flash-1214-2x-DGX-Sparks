@@ -1,0 +1,39 @@
+1854 long solo drafted rounds; tokens a round 2.19, rows 2.94, dead rows 0.75
+median ms choose -> commit by rows (measured, older build): {2: 28.43, 3: 31.81, 4: 35.4} -> 3.48 ms a row more
+W1/1 (requests.csv, measured): 35.2 ms a round, 0.69 rejected drafts a round -> 2.22 ms a round spent on them at 3.2 ms a row (computed)
+
+## 1. dropping dead rows at layer m: ms a round saved on W1/1 (computed)
+   a false drop throws away accepted tokens at 15.6 ms a token; a dropped live row costs it and the accepted ones behind it
+   layer 16: detected/false drops 100%/0.0%: +1.33, 70%/0.2%: +0.87, 50%/0.2%: +0.60, 50%/1.0%: +0.36, 30%/0.2%: +0.34
+   layer 20: detected/false drops 100%/0.0%: +1.11, 70%/0.2%: +0.72, 50%/0.2%: +0.49, 50%/1.0%: +0.25, 30%/0.2%: +0.27
+   layer 24: detected/false drops 100%/0.0%: +0.89, 70%/0.2%: +0.56, 50%/0.2%: +0.38, 50%/1.0%: +0.14, 30%/0.2%: +0.21
+   layer 28: detected/false drops 100%/0.0%: +0.67, 70%/0.2%: +0.40, 50%/0.2%: +0.27, 50%/1.0%: +0.03, 30%/0.2%: +0.14
+   layer 32: detected/false drops 100%/0.0%: +0.44, 70%/0.2%: +0.25, 50%/0.2%: +0.16, 50%/1.0%: -0.08, 30%/0.2%: +0.07
+   layer 36: detected/false drops 100%/0.0%: +0.22, 70%/0.2%: +0.09, 50%/0.2%: +0.05, 50%/1.0%: -0.19, 30%/0.2%: +0.01
+   (false drops: share of accepted drafts dropped; mean tokens lost by one 1.55)
+
+## 2. with early drops the policy can also draft deeper (expected values from the log's own calibrated q)
+   detect 0% at layer 40: 0.00 ms a round-equivalent (rate 61.9 tokens/s in this model)
+   detect 50% at layer 28: 0.41 ms a round-equivalent (rate 62.6 tokens/s in this model)
+   detect 50% at layer 20: 0.70 ms a round-equivalent (rate 63.1 tokens/s in this model)
+   detect 70% at layer 24: 0.79 ms a round-equivalent (rate 63.3 tokens/s in this model)
+   detect 100% at layer 20: 1.50 ms a round-equivalent (rate 64.6 tokens/s in this model)
+
+## 3. skipping the draft pass when the next first draft will fail: can the log see it coming?
+   1691 consecutive pairs; the next first draft is accepted 70%
+   after a round with all accepted            :  747 rounds, next first draft accepted 70%
+   after a round with first miss at draft 1   :  533 rounds, next first draft accepted 67%
+   after a round with first miss at draft 2   :  321 rounds, next first draft accepted 69%
+   after a round with first miss at draft 3   :   89 rounds, next first draft accepted 83%
+   after a round with first miss at draft 4   :    1 rounds, next first draft accepted 100%
+   confidence of the last round's first unproven draft 0.0-0.2:   57 rounds, accepted 61%
+   confidence of the last round's first unproven draft 0.2-0.4:  409 rounds, accepted 66%
+   confidence of the last round's first unproven draft 0.4-0.6:  587 rounds, accepted 68%
+   confidence of the last round's first unproven draft 0.6-0.8:  422 rounds, accepted 72%
+   confidence of the last round's first unproven draft 0.8-1.0:  216 rounds, accepted 80%
+   break-even: a skipped pass pays only below 0.43 first-draft acceptance (computed)
+
+## 4. drafts left over after a fully accepted window (no new draft pass)
+   windows with 3 drafts, all accepted: 14% of rounds (expected joint q there 0.53); a leftover draft needs the pass to run rows 4 and 5
+   every round (+0.33 ms, fixed-p6.json 3.611 against 3.279) and the sampled token to equal draft 4: at 0.64 a draft, 9% of rounds
+   could skip a pass worth 3.28 ms, i.e. 0.30 ms, before the poorer drafts are paid for: no gain

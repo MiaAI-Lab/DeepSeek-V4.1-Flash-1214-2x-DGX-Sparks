@@ -1,0 +1,17 @@
+weights a rank reads in a window that the other rank reads too: 537 MB; in the draft pass 67 MB
+
+pipeline, 3 rows: a stage reads 5.73 GB (whole matrices of half the layers) = 26.7 ms; a window is two stages = 53.3 ms against 31.2 (C)
+  one writer: 57.6 ms a round = 39.1 tokens/s
+  with the next window started on guesses while this one is in stage two, right half the time (G): 44.3 ms = 50.8 tokens/s
+  2 writers: two groups of 1 in turn, 3 rows each: 2 x 28.6 = 57.1 ms for everyone's round against 42.3 in one window (C from M, verify_multi)
+  4 writers: two groups of 2 in turn, 6 rows each: 2 x 40.2 = 80.3 ms for everyone's round against 62.0 in one window (C from M, verify_multi)
+
+whole experts, 1 rows, 4.94 distinct: the busier rank reads 3.40 whole = 6.79 halves against 4.94 -> +475 MB = +2.01 ms; placed perfectly still +0.54 (odd counts)
+whole experts, 3 rows, 11.3 distinct: the busier rank reads 7.00 whole = 14.01 halves against 11.3 -> +695 MB = +2.94 ms; placed perfectly still +0.54 (odd counts)
+whole experts, 10 rows, 26.8 distinct: the busier rank reads 15.48 whole = 30.95 halves against 26.8 -> +1066 MB = +4.52 ms; placed perfectly still +0.54 (odd counts)
+
+attention computed whole on both ranks: +36.7 MB a layer = +156 us, saves one exchange: pays only above 156 us an exchange
+embedding table on both ranks: +0.66 GB a rank, saves 2 exchanges a round = 0.02 ms
+
+1 MB over the link: 41 us on the wire, and written + read again at the receiver: 8.5 us of its bus; reading its own copy: 4.2 us
+the link in decode: 94 exchanges, 2.68 MB a direction a round = 0.31% of what it could carry

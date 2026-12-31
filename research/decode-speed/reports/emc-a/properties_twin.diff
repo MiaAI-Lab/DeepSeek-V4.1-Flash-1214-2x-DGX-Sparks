@@ -1,0 +1,129 @@
+diff --git a/zig/build/dsv41_draft.zig b/zig/build/dsv41_draft.zig
+index 426c8d11..21c14952 100644
+--- a/zig/build/dsv41_draft.zig
++++ b/zig/build/dsv41_draft.zig
+@@ -17,6 +17,15 @@ pub fn addImportsAt(b: *std.Build, m: *std.Build.Module, target: std.Build.Resol
+     m.addImport("engine_api", b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} }));
+ }
+ pub fn steps(b: *std.Build) void {
++    const tmp_m = @import("dsv41_cuda.zig").module(b, b.graph.host, "draft_host_test.zig", false);
++    emcHost(b, tmp_m);
++    b.step("emc-properties", "What a seed's reply depends on, today and coupled, on the CPU twin").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tmp_m, .filters = &.{"emc properties"} })).step);
++    const speed = b.step("emc-speed", "The twin's acceptance logs under EMC_LOG=1, EMC_LOG=2 and EMC_TOPK=1, for out/twin_clock.py");
++    for ([_][]const u8{ "1", "2", "topk" }) |mode| {
++        const go = b.addRunArtifact(b.addTest(.{ .root_module = tmp_m, .filters = &.{b.fmt("emc speed {s}", .{mode})} }));
++        go.setEnvironmentVariable("TF_DSV41_ACCEPT_LOG", b.fmt("/tmp/emc-speed-{s}.jsonl", .{mode}));
++        speed.dependOn(&go.step);
++    }
+     const diagnostics = @import("dsv41_cuda.zig").module(b, b.graph.host, "layer_hash_test.zig", false);
+     b.step("test-dsv41-layer-hash-host", "DeepSeek per-layer hash receipts and off-path checks without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = diagnostics })).step);
+     const source = @import("dsv41_cuda.zig").module(b, b.graph.host, "serve_engine.zig", false);
+diff --git a/zig/src/families/deepseek_v41/draft/emc_lanes_test.zig b/zig/src/families/deepseek_v41/draft/emc_lanes_test.zig
+index f0096762..2269c7cd 100644
+--- a/zig/src/families/deepseek_v41/draft/emc_lanes_test.zig
++++ b/zig/src/families/deepseek_v41/draft/emc_lanes_test.zig
+@@ -18,7 +18,7 @@ const drawn: lanes.Sampling = .{ .seed = 0, .temperature = 1.0, .top_k = 4, .top
+ const prompt = [_]u32{ 3, 1, 4, 1 };
+ const again = [_]u32{ 3, 1, 4, 1, 5, 3, 1, 4, 1, 5, 3, 1, 4, 1 };
+ 
+-const Setup = struct { emc: emc.Settings = .{}, streams: u32 = 1, spec: bool = false, copies: bool = false, peeks: bool = false };
++const Setup = struct { emc: emc.Settings = .{}, streams: u32 = 1, spec: bool = false, copies: bool = false, peeks: bool = false, drafts: bool = true, slope: f64 = 13.8, twice: bool = false, alike: bool = false, long: u32 = L + 2 };
+ 
+ /// One engine that decodes group after group, so its depth rule keeps what it learns from one reply for the next.
+ const Rig = struct {
+@@ -37,7 +37,7 @@ const Rig = struct {
+         r.t.emc = if (s.emc.reads()) s.emc else .{ .log = 1 }; // with no switch the pass still gives its margins
+         r.d = try twin.Drafter.init(gpa, r.t, s.streams + 1);
+         r.costs = .{ .verify = try gpa.alloc(f64, 64), .draft = 3.6, .slot = 0.8 };
+-        for (r.costs.verify, 0..) |*v, i| v.* = 22 + 13.8 * @as(f64, @floatFromInt(i));
++        for (r.costs.verify, 0..) |*v, i| v.* = 22 + s.slope * @as(f64, @floatFromInt(i));
+         r.x = try ln.Lanes.init(gpa, r.t.target(), r.d.pass(), r.costs, .{ .shape = r.d.shape, .slots = s.streams, .depth = .{ .joint = 2, .host_ms = 0.5, .fair = 0.0, .sampled_cal = true }, .spec = .{ .on = s.spec }, .emc = s.emc });
+         // the control: the target couples, but the lanes keep today's depth rule, which reads each draw's own margin
+         if (s.peeks) r.x.opts.emc = .{ .log = 1 };
+@@ -65,9 +65,9 @@ const Rig = struct {
+         var props: [4]lookup.Proposer = undefined;
+         for (streams[0..out.len], props[0..out.len], 0..) |*st, *p, i| {
+             var own = drawn;
+-            own.seed = first_seed + i;
++            own.seed = first_seed + if (s.alike) 0 else i;
+             p.* = try .init(&r.planner, gpa, text, &.{});
+-            st.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = text, .max_new = L + 2, .sampling = own, .drafts = true, .proposer = if (s.copies) p.proposer() else null });
++            st.* = try lanes.Stream.init(gpa, .{ .id = "s", .prompt = text, .max_new = s.long, .sampling = own, .drafts = s.drafts, .proposer = if (s.copies) p.proposer() else null });
+         }
+         defer for (streams[0..out.len], props[0..out.len]) |*st, *p| {
+             st.deinit(gpa);
+@@ -98,7 +98,10 @@ fn run(s: Setup, n: usize) !Run {
+     defer r.deinit();
+     const out = try gpa.alloc(Reply, n);
+     var i: usize = 0;
+-    while (i < n) : (i += s.streams) try r.decode(s, 1000 + i, out[i..][0..@min(s.streams, n - i)]);
++    while (i < n) : (i += s.streams) {
++        if (s.twice) try r.decode(s, 1000 + i, out[i..][0..@min(s.streams, n - i)]); // the reply looked at is the second one
++        try r.decode(s, 1000 + i, out[i..][0..@min(s.streams, n - i)]);
++    }
+     return .{ .out = out, .drafted = r.e.drafted, .accepted = r.e.accepted, .window_hash = r.t.window_hash, .facts = r.t.facts };
+ }
+ 
+@@ -193,6 +196,62 @@ test "emc lanes: replies follow the target's law alone, shared and with early pa
+     try t.expect(try moved(today.out, biased.out, 2) > 6);
+ }
+ 
++test "emc properties" {
++    const n = 30000;
++    var kept: [2]Run = undefined;
++    for ([_]bool{ false, true }, &kept) |on, *base| {
++        const e: emc.Settings = .{ .topk = on };
++        base.* = try run(.{ .emc = e }, n);
++        std.debug.print("{s}: {d:.3} drafts a kept token\n", .{ if (on) "EMC_TOPK=1" else "today", @as(f64, @floatFromInt(base.drafted)) / @as(f64, @floatFromInt(base.accepted)) });
++        for ([_]Setup{ .{ .twice = true }, .{ .streams = 3 }, .{ .drafts = false }, .{ .slope = 4 }, .{ .spec = true } }, [_][]const u8{ "the same request again, alone", "beside two others", "drafts off", "deeper drafts (cheap rows)", "early passes" }) |how, name| {
++            var s = how;
++            s.emc = e;
++            const other = try run(s, n);
++            defer other.deinit();
++            var same: usize = 0;
++            for (base.out, other.out) |*x, *y| same += @intFromBool(std.mem.eql(u32, x, y));
++            std.debug.print("  {s}: {d:.2}% of the replies are the same\n", .{ name, 100 * @as(f64, @floatFromInt(same)) / n });
++        }
++    }
++    var same: [L]usize = @splat(0);
++    for (kept[0].out, kept[1].out) |x, y| for (0..L) |k| {
++        same[k] += @intFromBool(std.mem.eql(u32, x[0 .. k + 1], y[0 .. k + 1]));
++    };
++    std.debug.print("EMC_TOPK=1 against today, the same seed: first {d}, {d}, {d} tokens the same in {d:.2}%, {d:.2}%, {d:.2}% of the replies\n", .{ 1, 2, 3, 100 * @as(f64, @floatFromInt(same[0])) / n, 100 * @as(f64, @floatFromInt(same[1])) / n, 100 * @as(f64, @floatFromInt(same[2])) / n });
++}
++
++test "emc properties: two requests with one seed share their noise, and each reply still follows the target's law" {
++    const n = 30000;
++    for ([_]u32{ 1, 2 }) |streams| {
++        const s: Setup = .{ .emc = .{ .topk = true }, .streams = streams, .alike = true };
++        var r: Rig = undefined;
++        try r.init(s);
++        defer r.deinit();
++        const got = [2][]Reply{ try gpa.alloc(Reply, n), try gpa.alloc(Reply, n) };
++        defer for (got) |g| gpa.free(g);
++        var same: usize = 0;
++        for (0..n) |i| {
++            var pair: [2]Reply = undefined;
++            if (streams == 2) try r.decode(s, 1000 + i, &pair) else for (0..2) |k| try r.decode(s, 1000 + i, pair[k..][0..1]);
++            for (got, pair) |g, o| g[i] = o;
++            same += @intFromBool(std.mem.eql(u32, &pair[0], &pair[1]));
++        }
++        for (got, 0..) |g, k| std.debug.print("one seed twice, {s}, reply {d}: off the target's law by {d:.2} sigma; the pair is equal in {d} of {d}\n", .{ if (streams == 2) "side by side" else "one after the other", k, try offLaw(g), same, n });
++    }
++}
++
++test "emc speed 1" {
++    (try run(.{ .emc = .{ .log = 1 }, .long = 48 }, 12000)).deinit();
++}
++
++test "emc speed 2" {
++    (try run(.{ .emc = .{ .log = 2 }, .long = 48 }, 12000)).deinit();
++}
++
++test "emc speed topk" {
++    (try run(.{ .emc = .{ .topk = true, .log = 1 }, .long = 48 }, 12000)).deinit();
++}
++
+ test "emc lanes: copied windows between coupled ones leave the law as it is" {
+     const n = 12000;
+     const today = try run(.{ .copies = true }, n);

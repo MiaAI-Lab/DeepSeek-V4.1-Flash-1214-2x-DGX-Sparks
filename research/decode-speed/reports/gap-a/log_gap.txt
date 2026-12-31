@@ -1,0 +1,46 @@
+1854 long solo drafted rounds, 1828 followed by the same reply's next choice
+commit to choose                   n  1828  p5   2.867  p50   3.052  p95   3.379  mean   3.073
+  first half of the log            n   914  p5   2.885  p50   3.065  p95   3.379  mean   3.089
+  second half                      n   914  p5   2.841  p50   3.032  p95   3.381  mean   3.058
+  second half, rows 2              n   316  p5   2.859  p50   3.048  p95   3.319  mean   3.064
+  second half, rows 3              n   363  p5   2.836  p50   3.015  p95   3.312  mean   3.036
+  second half, rows 4              n   231  p5   2.837  p50   3.043  p95   3.448  mean   3.071
+  second half, kept 1              n   300  p5   2.837  p50   3.041  p95   3.359  mean   3.057
+  second half, kept 2              n   304  p5   2.839  p50   3.022  p95   3.316  mean   3.041
+  second half, kept 3              n   179  p5   2.841  p50   3.024  p95   3.402  mean   3.059
+  second half, kept 4              n   129  p5   2.850  p50   3.053  p95   3.525  mean   3.087
+  context 90K to 150K              n  1167  p5   2.870  p50   3.057  p95   3.383  mean   3.079
+    its verify                     n  1167  p5  26.461  p50  30.712  p95  35.675  mean  30.887
+  context 150K to 250K             n 0
+    its verify                     n 0
+  context 250K to 1048K            n   661  p5   2.859  p50   3.041  p95   3.358  mean   3.063
+    its verify                     n   661  p5  29.379  p50  33.752  p95  39.179  mean  33.899
+gaps of 3.8 ms and more, by the drafts the next pass held: {1: 0, 2: 0, 3: 0, 5: 6}
+  rows 2                           n   597  p5   2.876  p50   3.056  p95   3.327  mean   3.073
+  rows 3                           n   756  p5   2.856  p50   3.042  p95   3.334  mean   3.059
+  rows 4                           n   467  p5   2.863  p50   3.055  p95   3.458  mean   3.086
+  rows 5                           n     5  p5   3.506  p50   3.726  p95   3.935  mean   3.735
+  rows 6                           n     3  p5   3.687  p50   3.778  p95   3.869  mean   3.778
+  kept 1                           n   572  p5   2.871  p50   3.059  p95   3.359  mean   3.076
+  kept 2                           n   613  p5   2.867  p50   3.040  p95   3.328  mean   3.060
+  kept 3                           n   380  p5   2.856  p50   3.046  p95   3.384  mean   3.068
+  kept 4                           n   258  p5   2.864  p50   3.058  p95   3.510  mean   3.094
+  kept 5                           n     3  p5   3.600  p50   3.726  p95   3.935  mean   3.753
+  kept 6                           n     2  p5   3.687  p50   3.733  p95   3.778  mean   3.733
+  every draft kept                 n   830  p5   2.869  p50   3.052  p95   3.402  mean   3.077
+  some draft rejected              n   998  p5   2.863  p50   3.052  p95   3.359  mean   3.070
+  the next pass held 1 drafts      n     7  p5   2.863  p50   3.028  p95   3.458  mean   3.095
+  the next pass held 2 drafts      n     7  p5   2.969  p50   3.067  p95   3.109  mean   3.041
+  the next pass held 3 drafts      n  1783  p5   2.866  p50   3.049  p95   3.337  mean   3.064
+  the next pass held 5 drafts      n    31  p5   3.270  p50   3.600  p95   3.935  mean   3.608
+choose to commit (the verify)      n  1854  p5  26.733  p50  31.537  p95  38.067  mean  32.002
+  rows 2                           n   605  p5  26.282  p50  28.429  p95  31.920  mean  28.690
+  rows 3                           n   762  p5  29.243  p50  31.806  p95  35.504  mean  32.125
+  rows 4                           n   479  p5  32.653  p50  35.398  p95  39.605  mean  35.797
+  rows 5                           n     5  p5  37.135  p50  38.940  p95  48.266  mean  41.670
+  rows 6                           n     3  p5  41.222  p50  48.614  p95  49.864  mean  46.567
+choose to choose (the round)       n  1828  p5  29.777  p50  34.594  p95  41.157  mean  35.049
+share of the round: 0.0877
+gaps by size, ms: {'0-2.5': 0, '2.5-3.8': 1822, '3.8-5': 6, '5-8': 0, '8-50': 0, '50-1000000000.0': 0}
+guess: every draft kept 847 (0.457), of them with a drafted token left 574, expected to name the next token 161 by q (0.087), 215 by raw confidence (0.116)
+mean kept rows a round 2.195

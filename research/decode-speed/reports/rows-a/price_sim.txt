@@ -1,0 +1,11 @@
+1854 rounds; true row steps [3.79, 3.61, 3.65]
+host ms a round outside the model: 0.0
+  priced with verify_multi[0] (today)  62.522 tokens/s, 2.1494 tokens and 34.378 ms a round, k = 0..3 [0.009, 0.348, 0.323, 0.319]
+  priced with verify (greedy)          62.412 tokens/s, 2.1294 tokens and 34.119 ms a round, k = 0..3 [0.045, 0.264, 0.453, 0.238]
+  priced with live fit                 62.588 tokens/s, 2.1250 tokens and 33.952 ms a round, k = 0..3 [0.004, 0.425, 0.302, 0.269]
+  priced with even steps of 3.68       62.590 tokens/s, 2.1231 tokens and 33.921 ms a round, k = 0..3 [0.004, 0.433, 0.296, 0.267]
+host ms a round outside the model: 4.0
+  priced with verify_multi[0] (today)  56.005 tokens/s, 2.1494 tokens and 38.378 ms a round, k = 0..3 [0.009, 0.348, 0.323, 0.319]
+  priced with verify (greedy)          55.863 tokens/s, 2.1294 tokens and 38.119 ms a round, k = 0..3 [0.045, 0.264, 0.453, 0.238]
+  priced with live fit                 55.992 tokens/s, 2.1250 tokens and 37.952 ms a round, k = 0..3 [0.004, 0.425, 0.302, 0.269]
+  priced with even steps of 3.68       55.988 tokens/s, 2.1231 tokens and 37.921 ms a round, k = 0..3 [0.004, 0.433, 0.296, 0.267]

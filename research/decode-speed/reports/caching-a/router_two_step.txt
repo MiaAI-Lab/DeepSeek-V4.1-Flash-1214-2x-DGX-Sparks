@@ -1,0 +1,8 @@
+layer  3, random inputs                 :  40.6 of 384 experts stay possible for a row, 104.0 for a 3-row window -> 2.50 MB against 2.95 at 12 bits, 3.93 today
+layer  3, inputs leaning to six experts :  12.8 of 384 experts stay possible for a row,  35.4 for a 3-row window -> 2.15 MB against 2.95 at 12 bits, 3.93 today
+layer 10, random inputs                 :  41.5 of 384 experts stay possible for a row, 107.4 for a 3-row window -> 2.52 MB against 2.95 at 12 bits, 3.93 today
+layer 10, inputs leaning to six experts :  13.3 of 384 experts stay possible for a row,  37.1 for a 3-row window -> 2.16 MB against 2.95 at 12 bits, 3.93 today
+layer 20, random inputs                 :  45.7 of 384 experts stay possible for a row, 119.7 for a 3-row window -> 2.58 MB against 2.95 at 12 bits, 3.93 today
+layer 20, inputs leaning to six experts :   8.1 of 384 experts stay possible for a row,  23.5 for a 3-row window -> 2.09 MB against 2.95 at 12 bits, 3.93 today
+layer 39, random inputs                 :  46.3 of 384 experts stay possible for a row, 118.3 for a 3-row window -> 2.57 MB against 2.95 at 12 bits, 3.93 today
+layer 39, inputs leaning to six experts :  16.7 of 384 experts stay possible for a row,  45.4 for a 3-row window -> 2.20 MB against 2.95 at 12 bits, 3.93 today

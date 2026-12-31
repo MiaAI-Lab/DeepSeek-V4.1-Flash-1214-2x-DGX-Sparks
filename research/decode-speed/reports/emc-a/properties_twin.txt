@@ -1,0 +1,17 @@
+today: 1.310 drafts a kept token
+  the same request again, alone: 100.00% of the replies are the same
+  beside two others: 100.00% of the replies are the same
+  drafts off: 100.00% of the replies are the same
+  deeper drafts (cheap rows): 100.00% of the replies are the same
+  early passes: 100.00% of the replies are the same
+EMC_TOPK=1: 1.312 drafts a kept token
+  the same request again, alone: 98.25% of the replies are the same
+  beside two others: 93.33% of the replies are the same
+  drafts off: 84.77% of the replies are the same
+  deeper drafts (cheap rows): 82.55% of the replies are the same
+  early passes: 100.00% of the replies are the same
+EMC_TOPK=1 against today, the same seed: first 1, 2, 3 tokens the same in 100.00%, 91.93%, 84.77% of the replies
+one seed twice, one after the other, reply 0: off the target's law by -0.19 sigma; the pair is equal in 29756 of 30000
+one seed twice, one after the other, reply 1: off the target's law by 0.66 sigma; the pair is equal in 29756 of 30000
+one seed twice, side by side, reply 0: off the target's law by 0.20 sigma; the pair is equal in 30000 of 30000
+one seed twice, side by side, reply 1: off the target's law by 0.20 sigma; the pair is equal in 30000 of 30000

@@ -1,0 +1,12 @@
+## 1. mHC mixing, layers 0, 20, 39, both sites, 8 rows of random bf16 streams
+  1152 sums: owned by output 0 differ, cut by stream 961 differ (83%)
+## 2. K split of a projection: sk = 2 against sk = 4, real router weights as the matrix
+  131,072 outputs: 80% of the fp32 sums differ, 15 after bf16 rounding (1.1e-04 an output); a round makes about 215K q_a and kv outputs at 3 rows -> 25 changed values a round: pin the old sk
+## 3. one matrix for main_proj and a drafter wkv
+  relative error of the ring rows against exact arithmetic on the unquantized weights:
+    the chain as served, bf16 between steps, weights unquantized      0.0034
+    one matrix, no quantization                                       0.0000
+    the chain with 4-bit main_proj and wkv (today, noise model)       0.0994
+    one matrix from the 4-bit weights, stored as FP8 (32x32 scales)   0.1029
+    one matrix from the release weights, stored as FP8                0.0271
+  bytes a rank: today main_proj 39.3 + 3 wkv 3.9 = 43.3 MB; one matrix 23.6 MB in FP8 -> 19.6 MB less = 0.085 ms; 4 bits 11.8 MB -> 31.5 MB = 0.136 ms

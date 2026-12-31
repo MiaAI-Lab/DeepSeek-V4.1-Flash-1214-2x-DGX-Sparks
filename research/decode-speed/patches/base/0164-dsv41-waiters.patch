@@ -1,0 +1,160 @@
+Subject: [PATCH] dsv41 0164 Limit mHC tail waiters to the number of work items
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+Jay Leaton / Robert Wojciechowski https://github.com/wojo/ArcFlash-DSV41-1214-4M-2x-Spark/blob/931f99a61364b697de1ab35459512032e0240027/zig/patches-upstream/0105-cuda-dsv41-bound-mhc_cuda-parallel-tail-waiters-to-n.patch
+
+Controls
+  TF_DSV41_MHC_BOUND_WAITERS
+
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+index 2f3367a4..088fca3b 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/mhc_cuda.cu
+@@ -47,7 +47,9 @@ struct Args {
+     float eps, hc_eps, post_alpha; int iters;
+     long long spin;                              // TAIL: SM cycles a CTA waits for the last arrival (0: it leaves)
+     int defer;                                   // TAIL: the coefficient items run in coef_kernel (a side stream)
++    int bound_waiters;  // TF_DSV41_MHC_BOUND_WAITERS, formerly trailing padding
+ };
++static_assert(sizeof(Args) == 224, "mHC argument ABI");
+ 
+ __device__ __forceinline__ uint4 ld_stream(const void* p) { return tf_common::ld_nc(reinterpret_cast<const uint4*>(p)); }
+ __device__ __forceinline__ uint4 ld_plain(const void* p) { return *reinterpret_cast<const uint4*>(p); }
+diff --git a/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh b/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
+index 2ee1f435..49e9fe35 100644
+--- a/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
++++ b/zig/kernels/cuda/deepseek_v41/mhc_tail.cuh
+@@ -56,18 +56,23 @@ __device__ void tail(const Args& a, float* rowv, float4* st, int t) {
+     __shared__ int live, item;
+     __shared__ float nbuf[NB + 1];                           // a normed-input item's 40 square sums + rn
+     const int total = static_cast<int>(gridDim.x * gridDim.y), R = a.R;
++    // Every CTA publishes its writes. Only the last waiters can poll and claim
++    // work. Even with a zero spin budget the final ticket drains the queue.
++    const int nc = MIX && !a.defer ? R : 0, nitems = nc + R * F2N;
++    const int waiters = a.bound_waiters ? min(total, max(1, nitems)) : total;
+     if (t == 0) {
+         int n = atomicAdd(a.cnt, 1) + 1;
+-        if (n < total && a.spin > 0) {
++        const bool wait = n > total - waiters;
++        if (wait && n < total && a.spin > 0) {
+             const long long t0 = clock64();
+             while ((n = ld_acquire(a.cnt)) < total && clock64() - t0 < a.spin) __nanosleep(32);
+         }
+-        live = n >= total;
++        live = wait ? (n >= total ? 2 : 1) : 0;
+     }
+     __syncthreads();
+-    if (live) {
++    if (live == 0) return;
++    if (live == 2) {
+         __threadfence();
+-        const int nc = MIX && !a.defer ? R : 0, nitems = nc + R * F2N;
+         for (;;) {
+             if (t == 0) item = atomicAdd(a.cnt + 1, 1);
+             __syncthreads();
+@@ -82,7 +87,7 @@ __device__ void tail(const Args& a, float* rowv, float4* st, int t) {
+             __syncthreads();
+         }
+     }
+-    if (t == 0 && atomicAdd(a.cnt + 2, 1) == total - 1) {     // the last to leave: every counter back at 0
++    if (t == 0 && atomicAdd(a.cnt + 2, 1) == waiters - 1) {     // the last to leave: every counter back at 0
+         atomicExch(a.cnt, 0);
+         atomicExch(a.cnt + 1, 0);
+         atomicExch(a.cnt + 2, 0);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index aec36242..f0574f8e 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 142, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 143, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 55bf17ad..1371048f 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -130,6 +130,7 @@ pub const Kernels = struct {
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        k.ops.mhc_bound_waiters = try @import("sys").environment.read(bool, "TF_DSV41_MHC_BOUND_WAITERS", false);
+         try k.ops.resolveEngramFp8(m[11], optin);
+         try k.ops.resolveRouterExact(m[11], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 1e767232..e887f6f1 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,7 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    mhc_bound_waiters: bool = false,
+     attn: [8]cuda.Function,
+     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
+     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
+@@ -101,6 +102,7 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.mhc_bound_waiters = false;
+         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
+         inline for (f.attn, 0..) |fun, i| {
+             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
+@@ -644,6 +646,7 @@ pub const Ops = struct {
+         const i = try mhc.instance(a, mode, fn32);
+         var b = a;
+         if (b.spin < 0) b.@"defer" = 0; // as the binding: defer only with the tail
++        b.bound_waiters = @intFromBool(o.f.mhc_bound_waiters);
+         var args: cuda.Args = .{};
+         args.add(b);
+         const dyn_smem: u32 = if (mode == 3 and b.spin >= 0) 0 else @intCast(@as(u32, @intCast(a.R)) * mhc.ROWB);
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e15fd72c..c3f0157f 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -173,10 +173,11 @@ pub const mhc = struct {
+         iters: c_int = 0,
+         spin: i64 = -1, // R1 tail: SM cycles a CTA waits for the last arrival (the binding's -1: today's finish)
+         @"defer": c_int = 0, // R1 tail: the coefficient items run in coef_kernel on a side stream
++        bound_waiters: c_int = 0, // last four bytes of the existing launch argument
+     };
+ 
+     comptime {
+-        std.debug.assert(@offsetOf(Args, "post") == 48 and @offsetOf(Args, "nwbf16") == 136 and @offsetOf(Args, "R") == 184 and @offsetOf(Args, "spin") == 208 and @sizeOf(Args) == 224);
++        std.debug.assert(@offsetOf(Args, "post") == 48 and @offsetOf(Args, "nwbf16") == 136 and @offsetOf(Args, "R") == 184 and @offsetOf(Args, "spin") == 208 and @offsetOf(Args, "bound_waiters") == 220 and @sizeOf(Args) == 224);
+     }
+ 
+     pub const coef_symbol = "_ZN9dsv41_mhc11coef_kernelENS_4ArgsE";
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index d4c8b67b..4c644ec6 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -344,6 +344,7 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_X3LD_GRID_CAP")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("X3LD_GRID_CAP\x00");
+         if (env.Process.get(.{}, "TF_DSV41_PREFETCH_LATE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("PREFETCH_LATE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_AHEAD")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_AHEAD\x00");
++        if (env.Process.get(.{}, "TF_DSV41_MHC_BOUND_WAITERS")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MHC_BOUND_WAITERS\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 1192db8e..a24b7f0e 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -102,6 +102,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_X3LD_GRID_CAP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_LATE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 needs TF_DSV41_PREFETCH_AHEAD=1: the next piece's Engram rows are asked for behind this piece's launches)" },
++    .{ .name = "TF_DSV41_MHC_BOUND_WAITERS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

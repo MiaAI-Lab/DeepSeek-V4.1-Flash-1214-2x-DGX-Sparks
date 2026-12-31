@@ -1,0 +1,22 @@
+error: 'world3_emit_test.test.world three: decode calls take each rank's own heads and output groups' failed:
+error: 'emit_pins_test.test.worlds one, two and four: decode calls keep their main fingerprint' failed:
+error: 'world3_emit_test.test.world three: DSpark calls take each rank's own heads and output groups' failed:
+error: 'emit_pins_test.test.worlds one, two and four: DSpark calls keep their main fingerprint' failed:
+error: 'emit_pins_test.test.worlds one, two and four: prefetch sources keep their main fingerprint' failed:
+error: 'serve_knobs_test.test.TF_DSV41_PF_DENSE=fused on the prefill emitter: one fused GEMM a projection, the same reads and writes' failed:
+error: 'draft.calib_measure_test.test.the measurement equals Python's calib.measure: runs, gathered ints and the table' failed:
+error: 'draft.calib_measure_test.test.method, statistic, table_of, extend, split, wide_buckets and fallback_ids equal Python's' failed:
+error: 'draft.lanes_test.test.lane allocator: priced copies preserve serial tokens and the same control replays the same widths' failed:
+error: 'draft.golden_test.test.depth traces replay the Python decisions and state' failed:
+error: 'draft.golden_test.test.tree plans, joint allocations and fairness weights equal Python's' failed:
+Build Summary: 47/53 steps succeeded (4 failed); 1399/1417 tests passed (7 skipped, 11 failed)
+compile-dsv41-server success
+test-dsv41-bounds-host success
+test-dsv41-cuda-host success
+test-dsv41-serve-host success
+test-dsv41-env-host success
+test-dsv41-forward transitive failure
+test-dsv41-state success
+test-dsv41-kv success
+test-dsv41-draft transitive failure
+real	0m46.958s

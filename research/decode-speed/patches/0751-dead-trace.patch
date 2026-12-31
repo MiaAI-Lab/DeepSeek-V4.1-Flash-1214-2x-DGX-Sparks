@@ -1,0 +1,659 @@
+Subject: [PATCH] dsv41: 0751 trace what a middle layer knows of a draft (TF_DSV41_DEAD_TRACE)
+
+The trace alone: whether a probe at a middle layer could find a lost draft early, before any kernel is written. Off by
+default. With TF_DSV41_DEAD_TRACE=<path> on both ranks each row window copies its normed rows at layers 16, 20, 24, 28 and
+32 aside, waits, runs the real head over them, and each rank writes, for its half of the vocabulary: the next draft's
+logit, the logits of the drafter's eight best candidates, the layer's own eight best tokens, on rank 0 the raw rows, and at
+the commit the accepted count. out/dead_score.py joins the files and gives the verdict. No probe kernel and no dead flag.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 04b760e3..de62a0c1 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -377,6 +377,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_COPY_DRAFTER` | tool, test | other |
+ | `TF_DSV41_COPY_LOGISTIC` | tool, test | other |
+ | `TF_DSV41_CSA2_SGMM` | release, tool, test | other |
++| `TF_DSV41_DEAD_TRACE` | tool, test | writes |
+ | `TF_DSV41_DECODE_TP_LANES` | tool | other |
+ | `TF_DSV41_DECODE_TP_PREFILL` | tool | other |
+ | `TF_DSV41_DECODE_TP_PROF_ROWS` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4a6b6bf0..09e4fefc 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -653,6 +653,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
+ | `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
++| `TF_DSV41_DEAD_TRACE` | a path without control characters; unset: off; set on both ranks or on neither. For measuring only, every row window waits for it: each rank writes `<path>.rank<r>.bin` with the state of each row at layers 16, 20, 24, 28 and 32 (rank 0, 50 KB a row), what the head makes of it for the next draft, the drafter's candidates and the accepted count. The emitted tokens do not change. Needs the EXL3 checkpoint and its drafter |
+ | `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..c1c26dc4 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -13,6 +13,7 @@ const fwd = @import("forward.zig");
+ const eh = @import("engram_host.zig");
+ const graphs = @import("graphs.zig");
+ const round_graph = @import("round_graph.zig");
++const dead_trace = @import("dead_trace.zig");
+ const rowtab = @import("rowtab.zig");
+ const rowmode = @import("rowmode.zig");
+ const slots_mod = @import("slots.zig");
+@@ -64,6 +65,8 @@ pub const Batch = struct {
+     span: [2]usize = .{ 0, 0 },
+     /// TF_DSV41_ROUND_GRAPH (round_graph.zig)
+     rg: round_graph.Settings = .{},
++    /// TF_DSV41_DEAD_TRACE (dead_trace.zig)
++    dead: ?*dead_trace.Trace = null,
+     stats: struct {
+         windows: u64 = 0,
+         rows: u64 = 0,
+@@ -142,6 +145,7 @@ pub const Batch = struct {
+             .{ .role = taps_stash_role, .addr = if (b.taps_stash) |buf| buf.ptr else 0 },
+         };
+         try r.externals(bindings[0..if (f.opts.taps) 2 else 1]);
++        if (dead_trace.on) b.dead = try dead_trace.Trace.init(gpa, f);
+         return b;
+     }
+ 
+@@ -151,6 +155,7 @@ pub const Batch = struct {
+         for (b.stages.items) |*st| try st.drain();
+     }
+     pub fn deinit(b: *Batch) void {
++        if (b.dead) |t| t.deinit();
+         if (b.prof) |p| {
+             p.log(b.f.comm.rank());
+             b.gpa.destroy(p);
+@@ -177,6 +182,7 @@ pub const Batch = struct {
+             if (R > cap) break;
+             const cs = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), R, f.opts.limit - R, true);
+             try p.add(try rowmode.transform(a, cs, R, .{ .slots = nslots, .rmax = cap, .pts = k.slot.max_pages }));
++            if (dead_trace.on) try p.add(try dead_trace.head(a, f.cfg, f.widths, f.opts, R));
+         }
+     }
+ 
+@@ -210,6 +216,15 @@ pub const Batch = struct {
+     }
+ 
+     fn runRows(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
++        const t = b.dead orelse return b.runWindow(mix, ids, more);
++        var la = std.heap.ArenaAllocator.init(b.gpa);
++        defer la.deinit();
++        const cands = try dead_trace.candidates(la.allocator(), b.f, mix, ids.len);
++        try b.runWindow(mix, ids, more);
++        try t.window(b.f, mix, ids, b.R, cands);
++    }
++
++    fn runWindow(b: *Batch, mix: []const rowtab.Seg, ids: []const u32, more: bool) !void {
+         const f = b.f;
+         var tp = ph.nowNs();
+         var pt = WinProf.start(b.prof);
+@@ -329,6 +344,7 @@ pub const Batch = struct {
+         var tk = ph.nowNs();
+         defer b.lap(&tk, &b.stats.keep_ns);
+         if (accepted >= p.n) return error.BadWindow;
++        if (b.dead) |t| try t.commit(slot, accepted);
+         const f = b.f;
+         if (b.sess) |x| try x.reserveAt(slot, p.ids[0 .. accepted + 1]);
+         var pt = WinProf.start(b.prof);
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index cb83eb5d..8cf38ac2 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -77,6 +77,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         return error.NotEngram;
+     }
+     if (std.mem.eql(u8, step, "kx_dense")) return b.exchange(r, c);
++    if (std.mem.eql(u8, step, "dead_state")) {
++        const from = try r.tensorAddr(c.args[0].arg.t);
++        return r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(try r.tensorAddr(c.args[1].arg.t), from, 2 * R * D, s), "cuMemcpyDtoDAsync");
++    }
+     if (std.mem.eql(u8, step, "trace")) {
+         if (f.layer_hash == null) return error.TracedRows;
+         return @import("layer_hash_forward.zig").batch(f, r, c, b.hash_mix, b.hash_ids);
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f261c75f..10dd18b4 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -731,6 +731,7 @@ pub const Emitter = struct {
+                 try moe.engram(e, L);
+                 try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .site2);
+             } else try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .boundary);
++            try @import("dead_trace.zig").keep(e, L);
+             try e.attention(L);
+             try e.prefetchF(L);
+             const D: i64 = e.cfg.hidden;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..41fa322c 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,8 +227,10 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        var wire = protocol.imageWire(vision.images, vision.bias);
++        wire = protocol.withSetting(wire, protocol.dead_trace_bit, @intFromBool(@import("dead_trace.zig").read()));
++        protocol.agree(&m.session.plan, wire) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL and TF_DSV41_DEAD_TRACE must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..e27e7797 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("dead_trace_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/dead_trace.zig b/zig/src/families/deepseek_v41/dead_trace.zig
+new file mode 100644
+index 00000000..550d4f3a
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/dead_trace.zig
+@@ -0,0 +1,241 @@
++//! TF_DSV41_DEAD_TRACE=<path>: what a probe could know of a draft at the middle layers, and what became of the draft.
++
++// Each rank writes <path>.rank<r>.bin; out/dead_score.py joins them. A trace is slow: it waits for every window.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const codec = @import("handoff/codec.zig");
++const fwd = @import("forward.zig");
++const rowtab = @import("rowtab.zig");
++const Config = @import("config.zig").Config;
++
++const env_name = "TF_DSV41_DEAD_TRACE";
++
++/// The normed state entering these layers is kept: what a probe there would read.
++pub const layers = [_]u32{ 16, 20, 24, 28, 32 };
++/// The best tokens kept of each list: the drafter's candidates, and a layer's own.
++pub const best = 8;
++const rows_cap: usize = rowtab.buckets[rowtab.buckets.len - 1];
++
++/// Set once at startup (serve_knobs_apply.zig), after both ranks agreed; outside block.Options, which names sessions.
++pub var on = false;
++
++pub fn read() bool {
++    return @import("sys").environment.Process.get(.{}, env_name) != null;
++}
++
++pub fn install(o: block.Options) !void {
++    on = false;
++    if (!read()) return;
++    if (o.format != .exl3 or !o.taps) {
++        std.log.scoped(.dsv41).err(env_name ++ " needs the EXL3 checkpoint and its drafter (TF_DSV41_DRAFTS)", .{});
++        return error.InvalidEnvironment;
++    }
++    on = true;
++}
++
++/// At layer `L`'s first norm of a row window: its rows copied aside, for `Trace.window`.
++pub fn keep(e: *block.Emitter, L: u32) !void {
++    if (!on or !e.o.rows) return;
++    const j = std.mem.indexOfScalar(u32, &layers, L) orelse return;
++    const D: i64 = e.cfg.hidden;
++    const at = 2 * @as(i64, @intCast(j * rows_cap)) * D;
++    try e.glue("dead_state", &.{
++        try e.buf("w.out", .{}, .bf16, &.{ e.n, D }),
++        try e.view(.{ .buf = "w.dt.state" }, .bf16, &.{ e.n, D }, &.{ D, 1 }, at),
++    });
++}
++
++/// The head over the kept rows, into this rank's columns.
++pub fn head(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64) ![]const calls.Call {
++    var e: block.Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++    const D: i64 = cfg.hidden;
++    const V: i64 = (try @import("partition.zig").share(cfg.vocab, o.rank, o.world)).len;
++    try e.upstream("head", try e.buf("w.dt.lens", .{}, .bf16, &.{ n, D }), D, V, try e.buf("w.dt.logits", .{}, .f32, &.{ n, V }));
++    return e.out.items;
++}
++
++pub const Token = extern struct { id: u32 = none, value: f32 = 0 };
++pub const none = std.math.maxInt(u32);
++
++/// The `best` largest of a row of logits, largest first; ids from `lo`, this rank's first column.
++pub fn top(row: []const f32, lo: u32) [best]Token {
++    var out: [best]Token = @splat(.{ .value = -std.math.inf(f32) });
++    for (row, 0..) |v, i| {
++        if (!(v > out[best - 1].value)) continue;
++        var at: usize = best - 1;
++        while (at > 0 and v > out[at - 1].value) : (at -= 1) out[at] = out[at - 1];
++        out[at] = .{ .id = lo + @as(u32, @intCast(i)), .value = v };
++    }
++    return out;
++}
++
++fn valueOf(row: []const f32, lo: u32, id: u32) f32 {
++    return if (id != none and id >= lo and id - lo < row.len) row[id - lo] else std.math.nan(f32);
++}
++
++/// What a layer's state says of the next token: the draft's and the candidates' logits (nan: other rank), its own best.
++pub const Look = extern struct { draft: f32, cands: [best]f32, top: [best]Token };
++
++pub fn look(row: []const f32, lo: u32, draft: u32, cands: [best]Token) Look {
++    var x: Look = .{ .draft = valueOf(row, lo, draft), .cands = undefined, .top = top(row, lo) };
++    for (&x.cands, cands) |*v, c| v.* = valueOf(row, lo, c.id);
++    return x;
++}
++
++/// A window's record: this, its segments [slot, start, rows], its ids, then `Row` and the raw states (rank 0).
++pub const Head = extern struct { magic: u32 = 0x31545444, serial: u32, rows: u32, segs: u32, state_cols: u32 };
++/// A commit's: `accepted` drafts of `slot`'s rows of window `serial`.
++pub const Commit = extern struct { magic: u32 = 0x31435444, serial: u32, slot: u32, accepted: u32 };
++/// The drafter's candidates for the draft after this row (its own logits, before the Markov step), then the looks.
++pub const Row = extern struct { cands: [best]Token, looks: [layers.len]Look };
++
++pub const Trace = struct {
++    gpa: std.mem.Allocator,
++    fd: c_int,
++    serial: u32 = 0,
++    /// final norm / layer norm by layer: turns a layer's normed row into what the head expects
++    ratio: [layers.len][]f32,
++    /// the serial of the window each slot waits in
++    waits: [16]u32 = @splat(0),
++
++    pub fn init(gpa: std.mem.Allocator, f: *fwd.Forward) !*Trace {
++        const t = try gpa.create(Trace);
++        errdefer gpa.destroy(t);
++        t.* = .{ .gpa = gpa, .fd = -1, .ratio = @splat(&.{}) };
++        errdefer for (t.ratio) |x| gpa.free(x);
++        const D: usize = f.cfg.hidden;
++        const final = try gpa.alloc(f32, D);
++        defer gpa.free(final);
++        try weight(f, "norm", final);
++        var nb: [32]u8 = undefined;
++        for (&t.ratio, layers) |*x, L| {
++            x.* = try gpa.alloc(f32, D);
++            try weight(f, try std.fmt.bufPrint(&nb, "L{d}.attn_norm", .{L}), x.*);
++            for (x.*, final) |*v, w| v.* = w / v.*;
++        }
++        const path = @import("sys").environment.Process.get(.{}, env_name) orelse return error.InvalidEnvironment;
++        const name = try std.fmt.allocPrintSentinel(gpa, "{s}.rank{d}.bin", .{ path, f.opts.rank }, 0);
++        defer gpa.free(name);
++        t.fd = std.c.open(name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
++        if (t.fd < 0) {
++            std.log.scoped(.dsv41).err(env_name ++ ": cannot open {s}", .{name});
++            return error.InvalidEnvironment;
++        }
++        if (f.opts.rank == 0) std.log.scoped(.dsv41).warn("dead trace: {s}, every row window waits for its trace: no speed measured now counts", .{name});
++        return t;
++    }
++
++    pub fn deinit(t: *Trace) void {
++        _ = std.c.close(t.fd);
++        for (t.ratio) |x| t.gpa.free(x);
++        t.gpa.destroy(t);
++    }
++
++    fn put(t: *Trace, bytes: []const u8) !void {
++        var at: usize = 0;
++        while (at < bytes.len) {
++            const n = std.c.write(t.fd, bytes[at..].ptr, bytes.len - at);
++            if (n <= 0) return error.DeadTraceWrite;
++            at += @intCast(n);
++        }
++    }
++
++    /// Behind a window of `ids`, `R` rows with its padding, before its draft pass: `cands` were read before it.
++    pub fn window(t: *Trace, f: *fwd.Forward, mix: []const rowtab.Seg, ids: []const u32, R: u32, cands: []const [best]Token) !void {
++        const r = f.runner;
++        var arena = std.heap.ArenaAllocator.init(t.gpa);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const D: usize = f.cfg.hidden;
++        const share = try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.opts.world);
++        const V: usize = share.len;
++        const lo: u32 = @intCast(share.lo);
++        const cs = try head(a, f.cfg, f.widths, f.opts, R);
++        const states = try a.alloc(u16, layers.len * ids.len * D);
++        const lens = try a.alloc(u16, @as(usize, R) * D);
++        const logits = try a.alloc(f32, ids.len * V);
++        const rows = try a.alloc(Row, ids.len);
++        for (rows, cands) |*x, c| x.cands = c;
++        try r.stream.synchronize();
++        for (t.ratio, 0..) |ratio, j| {
++            const s = states[j * ids.len * D ..][0 .. ids.len * D];
++            const from = (r.addressOf("w.dt.state") orelse return error.Unbound) + 2 * j * rows_cap * D;
++            try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = from, .len = 2 * s.len }, 0, std.mem.sliceAsBytes(s));
++            @memset(lens, 0);
++            for (s, 0..) |v, i| lens[i] = codec.f32ToBf16(codec.bf16ToF32(v) * ratio[i % D]);
++            try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = r.addressOf("w.dt.lens") orelse return error.Unbound, .len = 2 * lens.len }, 0, std.mem.sliceAsBytes(lens));
++            try r.window(cs);
++            try r.stream.synchronize();
++            try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = r.addressOf("w.dt.logits") orelse return error.Unbound, .len = 4 * logits.len }, 0, std.mem.sliceAsBytes(logits));
++            for (rows, 0..) |*x, i| x.looks[j] = look(logits[i * V ..][0..V], lo, draftAfter(mix, ids, i), x.cands);
++        }
++        t.serial += 1;
++        for (mix) |m| t.waits[m.slot] = t.serial;
++        try t.write(mix, ids, rows, if (f.opts.rank == 0) states else &.{}, D);
++    }
++
++    pub fn write(t: *Trace, mix: []const rowtab.Seg, ids: []const u32, rows: []const Row, states: []const u16, D: usize) !void {
++        const h: Head = .{ .serial = t.serial, .rows = @intCast(ids.len), .segs = @intCast(mix.len), .state_cols = if (states.len > 0) @intCast(D) else 0 };
++        try t.put(std.mem.asBytes(&h));
++        for (mix) |m| try t.put(std.mem.asBytes(&[3]u32{ m.slot, @intCast(m.start), m.rows }));
++        try t.put(std.mem.sliceAsBytes(ids));
++        try t.put(std.mem.sliceAsBytes(rows));
++        try t.put(std.mem.sliceAsBytes(states));
++    }
++
++    pub fn commit(t: *Trace, slot: u32, accepted: u32) !void {
++        if (slot >= t.waits.len or t.waits[slot] == 0) return;
++        try t.put(std.mem.asBytes(&Commit{ .serial = t.waits[slot], .slot = slot, .accepted = accepted }));
++        t.waits[slot] = 0;
++    }
++};
++
++/// The draft row `i` judges: the next row's token in the same segment; none behind a segment's last row.
++pub fn draftAfter(mix: []const rowtab.Seg, ids: []const u32, i: usize) u32 {
++    var a: usize = 0;
++    for (mix) |m| {
++        a += m.rows;
++        if (i < a) return if (i + 1 < a) ids[i + 1] else none;
++    }
++    return none;
++}
++
++/// The last draft pass, when it was one slot's alone: whose rows "w.ds.logits" holds, and how many. Read once.
++var last: ?struct { slot: u32, rows: usize } = null;
++
++/// A group of a draft pass is launched: `n` slots from row `at` of the round, `rows` logit rows a slot.
++pub fn passed(at: usize, n: usize, slot: u32, rows: usize) void {
++    if (on) last = if (at == 0 and n == 1) .{ .slot = slot, .rows = rows } else null;
++}
++
++/// The logit rows of the last pass that belong to a window of `n` rows; 0: another slot's, a group's, or read already.
++pub fn ours(mix: []const rowtab.Seg, n: usize) usize {
++    const p = last orelse return 0;
++    last = null;
++    return if (mix.len == 1 and n > 1 and mix[0].slot == p.slot) @min(n - 1, p.rows) else 0;
++}
++
++/// The last draft pass's own best tokens for each draft of a window; a copied draft is not among them (dead_score.py).
++pub fn candidates(a: std.mem.Allocator, f: *fwd.Forward, mix: []const rowtab.Seg, n: usize) ![][best]Token {
++    const out = try a.alloc([best]Token, n);
++    @memset(out, @splat(.{}));
++    const drafts = ours(mix, n);
++    if (drafts == 0) return out;
++    const r = f.runner;
++    const share = try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.opts.world);
++    const V: usize = share.len;
++    const logits = try a.alloc(f32, drafts * V);
++    try r.stream.synchronize();
++    try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = r.addressOf("w.ds.logits") orelse return error.Unbound, .len = 4 * logits.len }, 0, std.mem.sliceAsBytes(logits));
++    for (out[0..drafts], 0..) |*x, i| x.* = top(logits[i * V ..][0..V], @intCast(share.lo));
++    return out;
++}
++
++fn weight(f: *fwd.Forward, name: []const u8, out: []f32) !void {
++    const t = f.runner.weights.get(name) orelse return error.MissingWeight;
++    if (t.len != 4 * out.len) return error.MissingWeight;
++    try cuda.DeviceBuffer.download(.{ .d = f.runner.d, .ptr = t.ptr, .len = t.len }, 0, std.mem.sliceAsBytes(out));
++}
+diff --git a/zig/src/families/deepseek_v41/dead_trace_test.zig b/zig/src/families/deepseek_v41/dead_trace_test.zig
+new file mode 100644
+index 00000000..5963d4fd
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/dead_trace_test.zig
+@@ -0,0 +1,148 @@
++//! TF_DSV41_DEAD_TRACE: off is the base's program; on, five copies a row window, and records of a fixed layout.
++
++const std = @import("std");
++const testing = std.testing;
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const check = @import("calls_check.zig");
++const dead_trace = @import("dead_trace.zig");
++const rowtab = @import("rowtab.zig");
++const Config = @import("config.zig").Config;
++
++const Seg = rowtab.Seg;
++
++fn emit(a: std.mem.Allocator, on: bool, rows: bool, n: i64) ![]calls.Call {
++    dead_trace.on = on;
++    defer dead_trace.on = false;
++    const limit: i64 = 1 << 17;
++    const pages = @divExact(limit, block.Pool.page);
++    const o: block.Options = .{
++        .limit = limit,
++        .rope_rows = limit + 2048,
++        .r1 = true,
++        .taps = true,
++        .branches = true,
++        .mhc_defer = true,
++        .mhc_proj_defer = 14,
++        .mhc_proj_min_rows = 6,
++        .kv_norm_store = true,
++        .rows = rows,
++        .pool = .{ .comp_pages = pages + 2, .ik_pages = pages + 1, .pts = pages, .split = true, .early = true },
++    };
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    return block.emit(a, &cfg, &w, o, &backbone, n, 98_000, true);
++}
++
++fn text(a: std.mem.Allocator, x: anytype) ![]const u8 {
++    var out: std.Io.Writer.Allocating = .init(a);
++    try std.json.Stringify.value(x, .{}, &out.writer);
++    return out.written();
++}
++
++test "dead trace: off keeps the base's fingerprint; on adds one unmarked copy at each traced layer of a row window" {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    for ([_]i64{ 1, 3, 4, 6, 16 }) |n| {
++        var arena = std.heap.ArenaAllocator.init(testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const off = try emit(a, false, true, n);
++        h.update(try text(a, off));
++        var i: usize = 0;
++        var L: u32 = 0;
++        var kept: usize = 0;
++        for (try emit(a, true, true, n), 0..) |c, k| {
++            if (c.begin == .layer and k > 0) L += 1;
++            if (!std.mem.eql(u8, c.name, "glue.dead_state")) {
++                try testing.expectEqualStrings(try text(a, off[i]), try text(a, c));
++                i += 1;
++                continue;
++            }
++            try testing.expectEqual(dead_trace.layers[kept], L);
++            try testing.expect(!c.side and !c.fork and !c.join and !c.defer_side and !c.defer_join and c.wait == 0);
++            try testing.expectEqualStrings("w.out", c.args[0].arg.t.role.buf);
++            try testing.expectEqual(@as(i64, @intCast(kept * 64 * 5120 * 2)), c.args[1].arg.t.offset);
++            kept += 1;
++        }
++        try testing.expectEqual(off.len, i);
++        try testing.expectEqual(dead_trace.layers.len, kept);
++        // the one-slot forward has no trace to write
++        const one = try emit(a, false, false, n);
++        try testing.expectEqual(one.len, (try emit(a, true, false, n)).len);
++    }
++    var digest: [32]u8 = undefined;
++    h.final(&digest);
++    try testing.expectEqualStrings("2566648e5b1e46c314de37461107bffe47bb75e5edd94c9388381206bb14d5a2", &std.fmt.bytesToHex(digest, .lower));
++}
++
++test "dead trace: a look holds the best tokens in order and only this rank's columns" {
++    var row: [40]f32 = undefined;
++    for (&row, 0..) |*v, i| v.* = @floatFromInt((i * 7) % 40); // every value once
++    row[3] = -std.math.inf(f32);
++    var cands: [dead_trace.best]dead_trace.Token = @splat(.{});
++    for (cands[0..3], [_]u32{ 105, 99, 140 }) |*c, id| c.* = .{ .id = id, .value = 1 };
++    const x = dead_trace.look(&row, 100, 117, cands);
++    for (x.top, 0..) |t, i| {
++        try testing.expectEqual(@as(f32, @floatFromInt(39 - i)), t.value);
++        try testing.expectEqual(t.value, row[t.id - 100]);
++    }
++    try testing.expectEqual(row[17], x.draft);
++    try testing.expectEqual(row[5], x.cands[0]);
++    for (x.cands[1..]) |v| try testing.expect(std.math.isNan(v)); // below, above, none
++    try testing.expect(std.math.isNan(dead_trace.look(&row, 100, dead_trace.none, cands).draft));
++}
++
++test "dead trace: a row judges the next token of its own segment" {
++    const mix = [_]Seg{ .{ .slot = 0, .start = 10, .rows = 3 }, .{ .slot = 2, .start = 5, .rows = 1 }, .{ .slot = 3, .start = 9, .rows = 2 } };
++    const ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
++    const none = dead_trace.none;
++    for ([_]u32{ 2, 3, none, none, 6, none }, 0..) |want, i| try testing.expectEqual(want, dead_trace.draftAfter(&mix, &ids, i));
++}
++
++test "dead trace: the file's layout is the one out/dead_score.py reads" {
++    try testing.expectEqual(20, @sizeOf(dead_trace.Head));
++    try testing.expectEqual(16, @sizeOf(dead_trace.Commit));
++    try testing.expectEqual(100, @sizeOf(dead_trace.Look));
++    try testing.expectEqual(64 + 5 * 100, @sizeOf(dead_trace.Row));
++    var fds: [2]c_int = undefined;
++    try testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
++    defer _ = std.c.close(fds[0]);
++    var t: dead_trace.Trace = .{ .gpa = testing.allocator, .fd = fds[1], .serial = 7, .ratio = @splat(&.{}) };
++    t.waits[2] = 7;
++    const mix = [_]Seg{.{ .slot = 2, .start = 41, .rows = 2 }};
++    const rows: [2]dead_trace.Row = @splat(std.mem.zeroes(dead_trace.Row));
++    const states: [5 * 2 * 3]u16 = @splat(9);
++    try t.write(&mix, &.{ 11, 12 }, &rows, &states, 3);
++    try t.commit(2, 1);
++    try t.commit(2, 1); // a second keep of the slot is no commit of a traced window
++    _ = std.c.close(fds[1]);
++    var got: [4096]u8 = undefined;
++    const n: usize = @intCast(std.c.read(fds[0], &got, got.len));
++    const head = [_]u32{ 0x31545444, 7, 2, 1, 3, 2, 41, 2, 11, 12 };
++    try testing.expectEqual(@as(usize, 40 + 2 * 564 + 60 + 16), n);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&head), got[0..40]);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&states), got[40 + 2 * 564 ..][0..60]);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&[_]u32{ 0x31435444, 7, 2, 1 }), got[n - 16 .. n]);
++}
++
++test "dead trace: a window takes candidates from its own slot's lone pass, once, and no more rows than it wrote" {
++    dead_trace.on = true;
++    defer dead_trace.on = false;
++    const one = [_]Seg{.{ .slot = 3, .start = 8, .rows = 4 }};
++    dead_trace.passed(0, 1, 3, 2); // a compact pass writes two rows
++    try testing.expectEqual(@as(usize, 2), dead_trace.ours(&one, 4));
++    try testing.expectEqual(@as(usize, 0), dead_trace.ours(&one, 4));
++    dead_trace.passed(0, 1, 2, 3); // another slot's
++    try testing.expectEqual(@as(usize, 0), dead_trace.ours(&one, 4));
++    dead_trace.passed(0, 2, 3, 3); // two slots in the group
++    try testing.expectEqual(@as(usize, 0), dead_trace.ours(&one, 4));
++    dead_trace.passed(0, 1, 3, 3);
++    dead_trace.passed(3, 1, 4, 3); // a second group wrote over the first
++    try testing.expectEqual(@as(usize, 0), dead_trace.ours(&one, 4));
++    dead_trace.passed(0, 1, 3, 3);
++    try testing.expectEqual(@as(usize, 3), dead_trace.ours(&one, 4));
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 3c026ff9..f93c09db 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -13,6 +13,7 @@ const dspark = @import("draft/dspark.zig");
+ const dsd = @import("dspark_dev.zig");
+ const ph = @import("phases.zig");
+ const core = @import("dspark_slots.zig");
++const dead_trace = @import("dead_trace.zig");
+ const SlotPass = core.SlotPass;
+ const self = core.SlotPass.self;
+ const propose = core.SlotPass.propose;
+@@ -291,6 +292,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         x.cur_width = n;
+         x.cur_emit_j = eff_ej;
+         x.cur_logit_width = fshape.logit_width;
++        dead_trace.passed(at, gk, slots[g[0]], fshape.logit_width);
+         x.cur_compact = fshape.compact;
+         x.cur_full = use_full;
+         x.cur_full_alg = alg;
+@@ -663,6 +665,7 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     x.cur_width = n;
+     x.cur_emit_j = n;
+     x.cur_logit_width = n;
++    dead_trace.passed(at, ms.len, ms[0].slot, n);
+     x.cur_compact = false;
+     x.cur_full = false;
+     x.cur_pos_off = @intCast(lay.positions);
+@@ -697,6 +700,7 @@ pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @imp
+     const key_alg: u8 = alg | (if (compact) @as(u8, 0x8) else 0);
+     x.cur_emit_j = ej;
+     x.cur_logit_width = if (compact) ej else n;
++    dead_trace.passed(at, ms.len, ms[0].slot, x.cur_logit_width);
+     x.cur_compact = compact;
+     x.cur_full = true;
+     x.cur_full_alg = alg;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..c83b24ee 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 76, 46, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c2e22ff..55bc5365 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -359,6 +359,7 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
+         if (env.Process.get(.{}, "TF_DSV41_SEARCH_FIRST")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("SEARCH_FIRST\x00");
++        if (@import("dead_trace.zig").read()) h.update("DEAD_TRACE\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 9956474f..e0b382b4 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -124,6 +124,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         f.opts.search_first = true;
+         if (rank == 0) std.log.scoped(.dsv41).info("branches: new search keys first on the side stream, the query on main (TF_DSV41_SEARCH_FIRST=1)", .{});
+     }
++    try @import("dead_trace.zig").install(f.opts);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+     f.opts.pf_overlap = try pfOverlap(&env);
+     f.opts.pf_overlap_site = try pfOverlapSite(&env);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..a42f666e 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,12 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with a setting that must be the same on both ranks at bit `at`; 0 (off) sends `wire` as it was.
++pub fn withSetting(wire: [2]i64, at: u6, value: u8) [2]i64 {
++    return .{ wire[0], wire[1] | @as(i64, value) << at };
++}
++pub const dead_trace_bit: u6 = 58;
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a4b9cca8..5bcf5fae 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -197,6 +197,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
++    .{ .name = "TF_DSV41_DEAD_TRACE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_TIMING", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

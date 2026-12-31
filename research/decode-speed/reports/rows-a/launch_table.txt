@@ -1,0 +1,309 @@
+# rank 0, last position 96000: launches a window by rows {1: 936, 2: 936, 3: 936, 4: 936, 5: 936}
+# the other rank's window is the same, launch by launch: {1: True, 2: True, 3: True, 4: True, 5: True}
+main     x1   glue.positions
+            1 rows: cuMemsetD32Async 1x1x1 4B
+            2 rows: cuMemsetD32Async 1x1x1 8B
+            3 rows: cuMemsetD32Async 1x1x1 12B
+            4 rows: cuMemsetD32Async 1x1x1 16B
+            5 rows: cuMemsetD32Async 1x1x1 20B
+main     x1   glue.embed
+            1 rows: embed_send_kernel 20x1x1
+            2 rows: embed_send_kernel 40x1x1
+            3 rows: embed_send_kernel 60x1x1
+            4 rows: embed_send_kernel 80x1x1
+            5 rows: embed_send_kernel 100x1x1
+main     x1   glue.embed
+            1 rows: tp_roce 1x1x1 10240B
+            2 rows: tp_roce 2x1x1 20480B
+            3 rows: tp_roce 2x1x1 30720B
+            4 rows: tp_roce 4x1x1 40960B
+            5 rows: tp_roce 4x1x1 51200B
+main     x1   glue.embed
+            1 rows: embed_sum_kernel 20x1x1
+            2 rows: embed_sum_kernel 40x1x1
+            3 rows: embed_sum_kernel 60x1x1
+            4 rows: embed_sum_kernel 80x1x1
+            5 rows: embed_sum_kernel 100x1x1
+main     x1   tf_dsv41_mhc_cuda_v1.run hc_attn.fn16
+            1 rows: boundary_kernel<0,1,1,0,0,1> 40x4x1 sm128
+            2 rows: boundary_kernel<0,1,1,0,0,1> 40x4x1 sm256
+            3 rows: boundary_kernel<0,1,1,0,0,1> 40x4x1 sm384
+            4 rows: boundary_kernel<0,1,1,0,0,1> 40x4x1 sm512
+            5 rows: boundary_kernel<0,1,1,0,0,1> 40x4x1 sm640
+deferred x40  tf_dsv41_mhc_cuda_v1.coef hc_attn.base
+            1 rows: coef_kernel 1x1x1
+            2 rows: coef_kernel 2x1x1
+            3 rows: coef_kernel 3x1x1
+            4 rows: coef_kernel 4x1x1
+            5 rows: coef_kernel 5x1x1
+main     x40  tf_dsv41_x3seg_v3.rot_in attn.wq_a.suh
+            1 rows: seg_rot_in_kernel 10x1x2
+            2 rows: seg_rot_in_kernel 10x2x2
+            3 rows: seg_rot_in_kernel 10x3x2
+            4 rows: seg_rot_in_kernel 10x4x2
+            5 rows: seg_rot_in_kernel 10x5x2
+main     x1   tf_dsv41_dense3_v1.linear attn.wq_a.lanes
+            1 rows: lanes_linear_kernel<10,2,8,1> 28x1x1 sm4096
+            2 rows: lanes_linear_kernel<10,2,8,1> 28x1x1 sm8192
+            3 rows: lanes_linear_kernel<10,2,8,1> 28x1x1 sm12288
+            4 rows: lanes_linear_kernel<10,2,8,1> 28x1x1 sm16384
+            5 rows: lanes_linear_kernel<10,2,8,1> 28x1x1 sm20480
+side     x32  tf_dsv41_kv_glue_v1.norm_store attn.kv_norm
+            1 rows: kv_norm_store 1x1x1
+            2 rows: kv_norm_store 2x1x1
+            3 rows: kv_norm_store 3x1x1
+            4 rows: kv_norm_store 4x1x1
+            5 rows: kv_norm_store 5x1x1
+main     x40  tf_dsv41_x3seg_v3.rot_in attn.wq_b.suh
+            1 rows: seg_rot_in_kernel 3x1x1
+            2 rows: seg_rot_in_kernel 3x2x1
+            3 rows: seg_rot_in_kernel 3x3x1
+            4 rows: seg_rot_in_kernel 3x4x1
+            5 rows: seg_rot_in_kernel 3x5x1
+main     x40  tf_dsv41_dense3_v1.linear attn.wq_b.lanes
+            1 rows: lanes_linear_kernel<8,2,8,1> 128x1x1 sm4096
+            2 rows: lanes_linear_kernel<8,2,8,1> 128x1x1 sm8192
+            3 rows: lanes_linear_kernel<8,2,8,1> 128x1x1 sm12288
+            4 rows: lanes_linear_kernel<8,2,8,1> 128x1x1 sm16384
+            5 rows: lanes_linear_kernel<8,2,8,1> 128x1x1 sm20480
+main     x2   tf_dsv41_attn_cuda_v1.attn swa.v
+            1 rows: split_kernel<4,1,0,4> 20x2x1 cl4 sm100864
+            2 rows: split_kernel<4,1,0,4> 20x2x2 cl4 sm100864
+            3 rows: split_kernel<4,1,0,1> 5x2x3 sm98816
+            4 rows: split_kernel<4,1,0,1> 5x2x4 sm98816
+            5 rows: split_kernel<4,1,0,1> 5x2x5 sm98816
+main     x2   tf_dsv41_dense3_v1.linear attn.wo_a.0.lanes
+            1 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm4096
+            2 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm8192
+            3 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm12288
+            4 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm16384
+            5 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm20480
+main     x40  tf_dsv41_dense3_v1.linear attn.wo_b.lanes
+            1 rows: lanes_linear_kernel<8,2,8,1> 40x1x1 sm4096
+            2 rows: lanes_linear_kernel<8,2,8,1> 40x1x1 sm8192
+            3 rows: lanes_linear_kernel<8,2,8,1> 40x1x1 sm12288
+            4 rows: lanes_linear_kernel<8,2,8,1> 40x1x1 sm16384
+            5 rows: lanes_linear_kernel<8,2,8,1> 40x1x1 sm20480
+main     x80  glue.exchange
+            1 rows: tp_roce 1x1x1 10240B
+            2 rows: tp_roce 2x1x1 20480B
+            3 rows: tp_roce 2x1x1 30720B
+            4 rows: tp_roce 4x1x1 40960B
+            5 rows: tp_roce 4x1x1 51200B
+main     x40  tf_dsv41_mhc_cuda_v1.run hc_ffn.fn16
+            1 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm128
+            2 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm256
+            3 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm384
+            4 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm512
+            5 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm640
+deferred x40  tf_dsv41_mhc_cuda_v1.coef hc_ffn.base
+            1 rows: coef_kernel 1x1x1
+            2 rows: coef_kernel 2x1x1
+            3 rows: coef_kernel 3x1x1
+            4 rows: coef_kernel 4x1x1
+            5 rows: coef_kernel 5x1x1
+main     x40  tf_dsv41_router_gemv_v2.route moe.gate
+            1 rows: narrow_kernel<1,4> 96x1x1
+            2 rows: narrow_kernel<2,4> 96x1x1
+            3 rows: narrow_kernel<3,4> 96x1x1
+            4 rows: narrow_kernel<4,8> 48x1x1
+            5 rows: narrow_kernel<5,8> 48x1x1
+main     x40  tensorfold_exl3_experts_v1.rot_in ex.suh_g
+            1 rows: rot_in_kernel 7x10x1
+            2 rows: rot_in_kernel 14x10x1
+            3 rows: rot_in_kernel 21x10x1
+            4 rows: rot_in_kernel 28x10x1
+            5 rows: rot_in_kernel 35x10x1
+main     x4   tf_dsv41_x3ld_epi_v1.gateup ex.tp_g
+            1 rows: dsv41_x3ld_epi_gu_1_2_10 9x8x7
+            2 rows: dsv41_x3ld_epi_gu_1_2_10 9x8x14
+            3 rows: dsv41_x3ld_epi_gu_1_2_10 9x8x21
+            4 rows: dsv41_x3ld_epi_gu_1_2_10 9x8x28
+            5 rows: dsv41_x3ld_epi_gu_1_2_10 9x8x35
+main     x4   tf_dsv41_x3ld_epi_v1.down ex.tp_d
+            1 rows: dsv41_x3ld_epi_dnb_2_2_10 7x1x40
+            2 rows: dsv41_x3ld_epi_dnb_2_2_10 14x1x40
+            3 rows: dsv41_x3ld_epi_dnb_2_2_10 21x1x40
+            4 rows: dsv41_x3ld_epi_dnb_2_2_10 28x1x40
+            5 rows: dsv41_x3ld_epi_dnb_2_2_10 35x1x40
+main     x2   glue.engram_rows
+            1 rows: gate_copy_kernel 2x1x1
+            2 rows: gate_copy_kernel 3x1x1
+            3 rows: gate_copy_kernel 5x1x1
+            4 rows: gate_copy_kernel 6x1x1
+            5 rows: gate_copy_kernel 8x1x1
+main     x2   glue.engram_rows
+            1 rows: tp_roce 1x1x1 6144B
+            2 rows: tp_roce 1x1x1 12288B
+            3 rows: tp_roce 2x1x1 18432B
+            4 rows: tp_roce 2x1x1 24576B
+            5 rows: tp_roce 2x1x1 30720B
+main     x2   glue.engram_rows
+            1 rows: gather_cols_kernel 24x1x1
+            2 rows: gather_cols_kernel 48x1x1
+            3 rows: gather_cols_kernel 72x1x1
+            4 rows: gather_cols_kernel 96x1x1
+            5 rows: gather_cols_kernel 120x1x1
+main     x2   glue.engram_wkv_gather
+            1 rows: tp_roce 2x1x1 25600B
+            2 rows: tp_roce 4x1x1 51200B
+            3 rows: tp_roce 8x1x1 76800B
+            4 rows: tp_roce 8x1x1 102400B
+            5 rows: tp_roce 8x1x1 128000B
+main     x2   glue.engram_wkv_gather
+            1 rows: gather_cols_kernel 100x1x1
+            2 rows: gather_cols_kernel 200x1x1
+            3 rows: gather_cols_kernel 300x1x1
+            4 rows: gather_cols_kernel 400x1x1
+            5 rows: gather_cols_kernel 500x1x1
+main     x2   tf_dsv41_glue_v1.engram_fuse_dec engram.qk
+            1 rows: dsv41_engram_fuse_dec 4x1x1
+            2 rows: dsv41_engram_fuse_dec 4x2x1
+            3 rows: dsv41_engram_fuse_dec 4x3x1
+            4 rows: dsv41_engram_fuse_dec 4x4x1
+            5 rows: dsv41_engram_fuse_dec 4x5x1
+main     x2   tf_dsv41_mhc_cuda_v1.run hc_attn.fn16
+            1 rows: boundary_kernel<0,2,1,0,0,1> 40x4x1 sm128
+            2 rows: boundary_kernel<0,2,1,0,0,1> 40x4x1 sm256
+            3 rows: boundary_kernel<0,2,1,0,0,1> 40x4x1 sm384
+            4 rows: boundary_kernel<0,2,1,0,0,1> 40x4x1 sm512
+            5 rows: boundary_kernel<0,2,1,0,0,1> 40x4x1 sm640
+main     x2   tf_dsv41_dense3_v1.linear attn.wq_a.lanes
+            1 rows: lanes_linear_kernel<8,2,8,1> 20x1x1 sm4096
+            2 rows: lanes_linear_kernel<8,2,8,1> 20x1x1 sm8192
+            3 rows: lanes_linear_kernel<8,2,8,1> 20x1x1 sm12288
+            4 rows: lanes_linear_kernel<8,2,8,1> 20x1x1 sm16384
+            5 rows: lanes_linear_kernel<8,2,8,1> 20x1x1 sm20480
+main     x2   tf_dsv41_dense3_v1.linear attn.wkv.lanes
+            1 rows: lanes_linear_kernel<10,2,8,1> 8x1x1 sm4096
+            2 rows: lanes_linear_kernel<10,2,8,1> 8x1x1 sm8192
+            3 rows: lanes_linear_kernel<10,2,8,1> 8x1x1 sm12288
+            4 rows: lanes_linear_kernel<10,2,8,1> 8x1x1 sm16384
+            5 rows: lanes_linear_kernel<10,2,8,1> 8x1x1 sm20480
+main     x37  tf_dsv41_mhc_cuda_v1.run hc_attn.fn16
+            1 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm128
+            2 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm256
+            3 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm384
+            4 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm512
+            5 rows: boundary_kernel<1,2,1,0,0,1> 40x4x1 sm640
+side     x4   _pool_norm attn.comp_norm
+            1 rows: _pool_norm 1x1x1
+            2 rows: _pool_norm 2x1x1
+            3 rows: _pool_norm 3x1x1
+            4 rows: _pool_norm 4x1x1
+            5 rows: _pool_norm 5x1x1
+side     x4   _kv_store
+            1 rows: _kv_store 1x1x1
+            2 rows: _kv_store 2x1x1
+            3 rows: _kv_store 3x1x1
+            4 rows: _kv_store 4x1x1
+            5 rows: _kv_store 5x1x1
+side     x4   _index_k attn.ix_knorm
+            1 rows: _index_k 1x1x1
+            2 rows: _index_k 2x1x1
+            3 rows: _index_k 3x1x1
+            4 rows: _index_k 4x1x1
+            5 rows: _index_k 5x1x1
+side     x8   tf_dsv41_x3seg_v3.rot_in attn.ix_wq_b.suh
+            1 rows: seg_rot_in_kernel 3x1x1
+            2 rows: seg_rot_in_kernel 3x2x1
+            3 rows: seg_rot_in_kernel 3x3x1
+            4 rows: seg_rot_in_kernel 3x4x1
+            5 rows: seg_rot_in_kernel 3x5x1
+side     x8   tf_dsv41_dense3_v1.linear attn.ix_wq_b.lanes
+            1 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm4096
+            2 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm8192
+            3 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm12288
+            4 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm16384
+            5 rows: lanes_linear_kernel<10,2,8,1> 32x1x1 sm20480
+side     x8   _rope
+            1 rows: _rope 1x8x1
+            2 rows: _rope 2x8x1
+            3 rows: _rope 3x8x1
+            4 rows: _rope 4x8x1
+            5 rows: _rope 5x8x1
+side     x3   _scores_b
+            1 rows: _scores_b 1x800x1
+            2 rows: _scores_b 2x800x1
+            3 rows: _scores_b 3x800x1
+            4 rows: _scores_b 4x800x1
+            5 rows: _scores_b 5x800x1
+side     x3   tf_dsv41_topk_b_v1.topk
+            1 rows: topk_b_kernel 8x1x1 cl8 sm26624
+            2 rows: topk_b_kernel 8x2x1 cl8 sm26624
+            3 rows: topk_b_kernel 8x3x1 cl8 sm26624
+            4 rows: topk_b_kernel 8x4x1 cl8 sm26624
+            5 rows: topk_b_kernel 8x5x1 cl8 sm26624
+main     x8   tf_dsv41_kv_glue_v1.norm_store attn.kv_norm
+            1 rows: kv_norm_store 1x1x1
+            2 rows: kv_norm_store 2x1x1
+            3 rows: kv_norm_store 3x1x1
+            4 rows: kv_norm_store 4x1x1
+            5 rows: kv_norm_store 5x1x1
+main     x38  tf_dsv41_attn_cuda_v1.attn swa.v
+            1 rows: split_kernel<4,1,0,4> 20x2x1 cl4 sm100864
+            2 rows: split_kernel<4,1,0,2> 10x2x2 cl2 sm82432
+            3 rows: split_kernel<4,1,0,1> 5x2x3 sm98816
+            4 rows: split_kernel<4,1,0,1> 5x2x4 sm98816
+            5 rows: split_kernel<4,1,0,1> 5x2x5 sm98816
+main     x38  tf_dsv41_dense3_v1.linear attn.wo_a.0.lanes
+            1 rows: lanes_linear_kernel<8,2,8,1> 32x1x1 sm4096
+            2 rows: lanes_linear_kernel<8,2,8,1> 32x1x1 sm8192
+            3 rows: lanes_linear_kernel<8,2,8,1> 32x1x1 sm12288
+            4 rows: lanes_linear_kernel<8,2,8,1> 32x1x1 sm16384
+            5 rows: lanes_linear_kernel<8,2,8,1> 32x1x1 sm20480
+main     x37  tf_dsv41_dense3_v1.linear attn.wq_a.lanes
+            1 rows: lanes_linear_kernel<8,2,8,1> 28x1x1 sm4096
+            2 rows: lanes_linear_kernel<8,2,8,1> 28x1x1 sm8192
+            3 rows: lanes_linear_kernel<8,2,8,1> 28x1x1 sm12288
+            4 rows: lanes_linear_kernel<8,2,8,1> 28x1x1 sm16384
+            5 rows: lanes_linear_kernel<8,2,8,1> 28x1x1 sm20480
+main     x36  tf_dsv41_x3ld_epi_v1.gateup ex.tp_g
+            1 rows: dsv41_x3ld_epi_gu_1_2_12 9x8x7
+            2 rows: dsv41_x3ld_epi_gu_1_2_12 9x8x14
+            3 rows: dsv41_x3ld_epi_gu_1_2_12 9x8x21
+            4 rows: dsv41_x3ld_epi_gu_1_2_12 9x8x28
+            5 rows: dsv41_x3ld_epi_gu_1_2_12 9x8x35
+main     x36  tf_dsv41_x3ld_epi_v1.down ex.tp_d
+            1 rows: dsv41_x3ld_epi_dnb_2_2_12 7x1x40
+            2 rows: dsv41_x3ld_epi_dnb_2_2_12 14x1x40
+            3 rows: dsv41_x3ld_epi_dnb_2_2_12 21x1x40
+            4 rows: dsv41_x3ld_epi_dnb_2_2_12 28x1x40
+            5 rows: dsv41_x3ld_epi_dnb_2_2_12 35x1x40
+side     x1   _scores_b
+            1 rows: _scores_b 1x1600x1
+            2 rows: _scores_b 2x1600x1
+            3 rows: _scores_b 3x1600x1
+            4 rows: _scores_b 4x1600x1
+            5 rows: _scores_b 5x1600x1
+side     x1   tf_dsv41_topk_b_v1.topk
+            1 rows: topk_b_kernel 8x1x2 cl8 sm51200
+            2 rows: topk_b_kernel 8x2x2 cl8 sm51200
+            3 rows: topk_b_kernel 8x3x2 cl8 sm51200
+            4 rows: topk_b_kernel 8x4x2 cl8 sm51200
+            5 rows: topk_b_kernel 8x5x2 cl8 sm51200
+side     x4   _scores
+            1 rows: _scores 1x256x1
+            2 rows: _scores 2x256x1
+            3 rows: _scores 3x256x1
+            4 rows: _scores 4x256x1
+            5 rows: _scores 5x256x1
+side     x4   tf_dsv41_attn_cuda_v1.topk
+            1 rows: topk_kernel 4x1x1 cl4 sm18432
+            2 rows: topk_kernel 4x2x1 cl4 sm18432
+            3 rows: topk_kernel 4x3x1 cl4 sm18432
+            4 rows: topk_kernel 4x4x1 cl4 sm18432
+            5 rows: topk_kernel 4x5x1 cl4 sm18432
+main     x1   tensorfold_exl3_linear_v4.rot_in
+            1 rows: rot_in_kernel 10x1x1
+            2 rows: rot_in_kernel 10x2x1
+            3 rows: rot_in_kernel 10x3x1
+            4 rows: rot_in_kernel 10x4x1
+            5 rows: rot_in_kernel 10x5x1
+main     x1   tensorfold_exl3_linear_v4.linear_kit
+            1 rows: linear_kernel<12,2,8> 505x1x1 sm4096
+            2 rows: linear_kernel<12,2,8> 505x1x1 sm8192
+            3 rows: linear_kernel<12,2,8> 505x1x1 sm12288
+            4 rows: linear_kernel<12,2,8> 505x1x1 sm16384
+            5 rows: linear_kernel<12,2,8> 505x1x1 sm20480
+# 144 launches do not change from 1 to 5 rows (--all lists them)

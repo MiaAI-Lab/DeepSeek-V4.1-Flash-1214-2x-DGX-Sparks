@@ -1,0 +1,61 @@
+factors fitted: {'A': 1.92, 'B': 1.57, 'D': 1.01, 'E': 2.02}
+draft pass, ms (M 3.28): {'A': 3.07, 'B': 3.26, 'D': 3.03, 'E': 3.29}
+round at 96K, 3 rows, 0.3 ms of host, search at 2.4 ns a key: {'A': 34.89, 'B': 34.87, 'D': 34.53, 'E': 35.11} M 35.19 (W1/1)
+round at 96K, 3 rows, 0.3 ms of host, search at its bytes: {'A': 34.27, 'B': 34.5, 'D': 34.2, 'E': 34.49} M 35.19 (W1/1)
+round at 96K, 3 rows, 0.3 ms of host, search at 4.3 ns a key: {'A': 35.59, 'B': 35.58, 'D': 35.24, 'E': 35.82} M 35.19 (W1/1)
+read a rank a round today: 6.61 GB
+
+## one writer, 3 rows, 96K: ms a round against today, low / mid / high of four readings; every exchange, old and new, at the price above
+layout                                       MB less added                    8 us                   12 us                   20 us                   30 us   tok/s  break-even, us an added exchange
+mHC by output, 16 to 8 (0750 mhc)                 26     0   -0.13 / -0.12 / -0.11   -0.13 / -0.12 / -0.11   -0.13 / -0.12 / -0.11   -0.13 / -0.12 / -0.11    64.1   none added
+mHC cut evenly, 12 to 12                          39     0   -0.20 / -0.18 / -0.17   -0.20 / -0.18 / -0.17   -0.20 / -0.18 / -0.17   -0.20 / -0.18 / -0.17    64.3   none added
+wkv, gathered beside wq_b (0750 wkv)              26    32   -0.17 / -0.16 / -0.11   -0.17 / -0.15 / -0.11   -0.17 / -0.13 / +0.02   -0.16 / -0.04 / +0.33    64.2   23 to 55
+mHC + wkv (0750 has no word for it)               52    32   -0.30 / -0.28 / -0.22   -0.30 / -0.27 / -0.22   -0.30 / -0.24 / -0.11   -0.29 / -0.15 / +0.20    64.4   27 to 58
+mHC + wkv + wq_a (0750 all)                      141    40   -0.65 / -0.40 / -0.25   -0.58 / -0.28 / +0.04   -0.43 / +0.09 / +0.47   +0.19 / +0.59 / +0.87    64.4   11 to 36
+wq_a alone                                        82    40   -0.33 / -0.16 / -0.03   -0.26 / -0.01 / +0.23   -0.11 / +0.30 / +0.66   +0.38 / +0.80 / +1.06    63.9   6 to 27
+wq_a + compressor                                100    40   -0.40 / -0.20 / -0.10   -0.32 / -0.07 / +0.20   -0.16 / +0.25 / +0.63   +0.35 / +0.75 / +1.03    64.1   7 to 30
+router, exchange before the experts               79    40   +0.11 / +0.31 / +0.31   +0.27 / +0.47 / +0.47   +0.59 / +0.79 / +0.79   +0.99 / +1.19 / +1.19    63.1   0 to 5
+router, exchange behind the shared expert         79    40   -0.13 / +0.07 / +0.07   -0.13 / +0.07 / +0.07   -0.13 / +0.22 / +0.25   -0.13 / +0.65 / +0.65    63.8   0 to 47
+search keys by position, 4 layers                 16     4   -0.22 / -0.22 / -0.22   -0.20 / -0.20 / -0.20   -0.17 / -0.17 / -0.17   -0.13 / -0.13 / -0.13    64.3   63 to 63
+search query                                      16     8   +0.09 / +0.09 / +0.09   +0.12 / +0.12 / +0.12   +0.18 / +0.18 / +0.18   +0.26 / +0.26 / +0.26    63.7   0 to 0
+drafter: main_proj                                20     1   -0.08 / -0.07 / -0.06   -0.07 / -0.07 / -0.06   -0.07 / -0.06 / -0.05   -0.06 / -0.05 / -0.04    64.0   71 to 86
+drafter: main_proj + its mHC                      22     1   -0.09 / -0.08 / -0.07   -0.08 / -0.08 / -0.07   -0.08 / -0.07 / -0.06   -0.07 / -0.06 / -0.05    64.1   80 to 96
+weights: mHC, wkv, main_proj                      72    33   -0.38 / -0.35 / -0.29   -0.37 / -0.34 / -0.28   -0.36 / -0.29 / -0.18   -0.34 / -0.19 / +0.14    64.5   29 to 59
+weights + search keys                             88    37   -0.60 / -0.57 / -0.51   -0.58 / -0.54 / -0.49   -0.54 / -0.46 / -0.35   -0.48 / -0.33 / +0.01    64.9   33 to 59
+all of it                                        289    93   -0.85 / -0.69 / -0.43   -0.72 / -0.51 / -0.07   -0.34 / +0.06 / +0.63   +0.48 / +1.09 / +1.56    64.9   13 to 28
+the same, search at its bytes:
+mHC + wkv + wq_a (0750 all)                      141    40   -0.76 / -0.50 / -0.28   -0.71 / -0.34 / -0.06   -0.61 / +0.03 / +0.41   -0.03 / +0.54 / +0.81    64.5   13 to 42
+wq_a alone                                        82    40   -0.43 / -0.25 / -0.03   -0.38 / -0.06 / +0.15   -0.26 / +0.25 / +0.61   +0.20 / +0.76 / +1.02    64.0   8 to 36
+wq_a + compressor                                100    40   -0.52 / -0.33 / -0.10   -0.46 / -0.15 / +0.06   -0.36 / +0.17 / +0.49   +0.09 / +0.67 / +0.89    64.2   11 to 39
+search keys by position, 4 layers                 16     4   -0.08 / -0.07 / -0.07   -0.08 / -0.07 / -0.07   -0.08 / -0.07 / -0.06   -0.08 / -0.07 / -0.03    64.1   38 to 68
+weights + search keys                             88    37   -0.49 / -0.45 / -0.35   -0.48 / -0.44 / -0.35   -0.47 / -0.36 / -0.27   -0.45 / -0.25 / +0.07    64.7   32 to 60
+all of it                                        289    93   -1.00 / -0.69 / -0.43   -0.92 / -0.53 / -0.06   -0.55 / +0.01 / +0.69   +0.30 / +1.03 / +1.62    64.9   13 to 31
+the same, search at 4.3 ns a key:
+mHC + wkv + wq_a (0750 all)                      141    40   -0.65 / -0.40 / -0.25   -0.58 / -0.28 / +0.04   -0.43 / +0.09 / +0.47   +0.19 / +0.59 / +0.87    64.4   11 to 36
+wq_a alone                                        82    40   -0.33 / -0.16 / -0.03   -0.26 / -0.01 / +0.23   -0.11 / +0.30 / +0.66   +0.38 / +0.80 / +1.06    63.9   6 to 27
+wq_a + compressor                                100    40   -0.40 / -0.20 / -0.10   -0.32 / -0.07 / +0.20   -0.16 / +0.25 / +0.63   +0.35 / +0.75 / +1.03    64.1   7 to 30
+search keys by position, 4 layers                 16     4   -0.45 / -0.45 / -0.45   -0.43 / -0.43 / -0.43   -0.40 / -0.40 / -0.40   -0.36 / -0.36 / -0.36    64.7   120 to 120
+weights + search keys                             88    37   -0.83 / -0.80 / -0.73   -0.81 / -0.77 / -0.71   -0.76 / -0.69 / -0.58   -0.70 / -0.55 / -0.22    65.3   39 to 66
+all of it                                        289    93   -1.08 / -0.91 / -0.65   -0.95 / -0.74 / -0.30   -0.57 / -0.17 / +0.41   +0.25 / +0.86 / +1.34    65.3   17 to 31
+
+## upper bound, one writer, 3 rows, 96K, ms a round against today (exchanges of today at 12 us); search at 2.4 ns a key
+  nothing done twice, exchanges as today     -1.53 / -1.44 / -1.15 -> 33.7 / 33.8 / 34.0 ms = 66.8 / 66.6 / 66.1 tokens/s
+  the work of today, free exchanges          -1.13 / -0.90 / -0.66 -> 34.1 / 34.3 / 34.5 ms = 66.0 / 65.6 / 65.1 tokens/s
+  both                                       -2.64 / -2.28 / -2.16 -> 32.6 / 32.9 / 33.0 ms = 69.1 / 68.4 / 68.1 tokens/s
+
+## upper bound, one writer, 3 rows, 96K, ms a round against today (exchanges of today at 12 us); search at its bytes
+  nothing done twice, exchanges as today     -1.48 / -1.26 / -0.98 -> 33.7 / 33.9 / 34.2 ms = 66.7 / 66.3 / 65.8 tokens/s
+  the work of today, free exchanges          -1.13 / -0.88 / -0.60 -> 34.1 / 34.3 / 34.6 ms = 66.0 / 65.6 / 65.0 tokens/s
+  both                                       -2.47 / -2.14 / -1.97 -> 32.7 / 33.1 / 33.2 ms = 68.7 / 68.1 / 67.7 tokens/s
+
+## upper bound, one writer, 3 rows, 96K, ms a round against today (exchanges of today at 12 us); search at 4.3 ns a key
+  nothing done twice, exchanges as today     -1.88 / -1.79 / -1.50 -> 33.3 / 33.4 / 33.7 ms = 67.5 / 67.3 / 66.8 tokens/s
+  the work of today, free exchanges          -1.13 / -0.90 / -0.66 -> 34.1 / 34.3 / 34.5 ms = 66.0 / 65.6 / 65.1 tokens/s
+  both                                       -2.99 / -2.64 / -2.51 -> 32.2 / 32.6 / 32.7 ms = 69.9 / 69.1 / 68.8 tokens/s
+
+## several writers, each at 96K: ms a round, low / mid / high, 12 us an exchange; [mid with the search at its bytes / at 4.3 ns a key]
+  1 writer    35.2 ms: weights -0.37/-0.34/-0.28 (-1.0%); 0750 all -0.58/-0.28/+0.04 (-0.8%); search keys -0.20/-0.20/-0.20 [-0.07 / -0.43] (-0.6%); weights + search -0.58/-0.54/-0.49 [-0.44 / -0.77] (-1.5%)
+  2 writers   45.9 ms: weights -0.38/-0.34/-0.28 (-0.7%); 0750 all -0.58/-0.28/+0.04 (-0.6%); search keys -0.20/-0.20/-0.20 [-0.15 / -0.43] (-0.4%); weights + search -0.58/-0.54/-0.49 [-0.51 / -0.77] (-1.2%)
+  4 writers   62.6 ms: weights -0.27/-0.23/-0.17 (-0.4%); 0750 all -0.58/-0.18/+0.10 (-0.3%); search keys -0.32/-0.29/-0.22 [-0.29 / -0.43] (-0.5%); weights + search -0.58/-0.50/-0.43 [-0.54 / -0.65] (-0.8%)
+  6 writers   88.9 ms: weights -0.27/-0.24/-0.17 (-0.3%); 0750 all -0.58/-0.23/+0.00 (-0.3%); search keys -0.48/-0.44/-0.40 [-0.44 / -0.44] (-0.5%); weights + search -0.74/-0.68/-0.57 [-0.68 / -0.66] (-0.8%)
+  round times M: requests.csv; six writers: C6 legs, short prompts, so without any search

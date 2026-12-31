@@ -1,0 +1,2506 @@
+Subject: [PATCH] dsv41: 0710 time decode windows by row count (periodic or first-K) and choose the 4-row router block
+
+For measuring, not for speed. Both ranks issue the same 936 launches (928 emitted calls) at 1 to 5 rows, and 26 Dec Sparks
+kernel benchmarks show no avoidable jump at 2 or 4 rows (expert launches add 0.10 to 0.18 ms/row at equal bytes and read new
+experts at 231 to 242 GB/s; router L2-warm takes 14.34 us at 3 rows vs 14.35 us at 4). This additive patch combines both
+builders' profiling modes and outputs under unified switches, all off by default and launch-for-launch identical to base.
+
+- TF_DSV41_PROFILE_ROWS=0 (off), 1..1024 (periodic: every n-th decode window), or first / first:1..64 (first k windows per
+  row count 1..16, default 3, skipping prefill per-call events; needs valid TF_DSV41_PROFILE and TF_DSV41_SLOTS >= 2).
+  Selected windows run eager with per-stream GPU events (paused during boot calibration via op_calib_scope) and write both
+  row_windows (per-window rows, writers, position, per-layer distinct experts, ms/site) and row_table (aggregated site-by-row
+  summary with stream tags and consecutive step deltas sorted by largest |delta_ms|).
+- TF_DSV41_DEPTH=shuffled: a lone writer verifies 0..top drafts equally often so one short run covers all row counts on W1 text.
+- TF_DSV41_ROUTER_R4_WARPS=0|8 (default 8), 4 or 2: dispatches existing zero-spill narrow_kernel<4,4> or <4,2> via block.Options.
+- zig build emit-dsv41-rows-plan: records all 1..6 row decode launches on both ranks without a GPU.
+
+All new settings are validated at startup and agreed across ranks in session_protocol.zig. No CUDA source changes.
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 04b760e3..99e7ff8d 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -537,6 +537,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
+ | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
+ | `TF_DSV41_PROFILE` | tool, test | writes |
++| `TF_DSV41_PROFILE_ROWS` | tool, test | writes |
+ | `TF_DSV41_PROGRAMS_MAX` | tool, test | other |
+ | `TF_DSV41_PROMPT_PROF` | tool, test | logs |
+ | `TF_DSV41_PROMPT_TAIL` | tool, test | other |
+@@ -550,6 +551,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
+ | `TF_DSV41_ROUND_PROF` | tool, test | logs |
+ | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
++| `TF_DSV41_ROUTER_R4_WARPS` | tool, test | other |
+ | `TF_DSV41_ROWS_CAP` | tool, test | other |
+ | `TF_DSV41_SAMPLED_CAL` | tool, test | other |
+ | `TF_DSV41_SAMPLING` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 4a6b6bf0..dd1b657e 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -581,6 +581,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PHASES_OUT` | a path without control characters |
+ | `TF_DSV41_PREPARED` | a path without control characters |
+ | `TF_DSV41_PROFILE` | a path without control characters |
++| `TF_DSV41_PROFILE_ROWS` | 0 (default: off), a whole count 1..1024 (every n-th decode window), or `first` / `first:1..64` (first k windows per row count 1..16, default 3, skipping prefill per-call events; above off it needs `TF_DSV41_PROFILE`, `TF_DSV41_SLOTS` of 2 or more and the same value on both ranks). Selected decode windows run without their graph (paused during boot calibration), each call timed on its own stream, and write both `row_windows` (per-window rows, writers, position, distinct experts a layer and ms a site) and `row_table` (site-by-row summary and consecutive step deltas sorted by largest delta) into `TF_DSV41_PROFILE`. The launches and replies stay the same. `TF_DSV41_DEPTH=shuffled` gives a lone writer every row count |
+ | `TF_DSV41_TRACE_TOKENS` | a path without control characters |
+ | `TF_DSV41_CALIB_DIR` | a path without control characters; checked at startup on Metal; unchecked on CUDA |
+ | `TF_DSV41_CALIB_FILE` | a path without control characters; checked at startup on Metal; unchecked on CUDA |
+@@ -653,6 +654,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_PF_TBO` | 0 or 1 |
+ | `TF_DSV41_ATTN_WRITE` | 0 or 1 (1: a written round's attention with chosen keys on attn_wr.cuh, the same bytes as attn_split.cuh's; default 0) |
+ | `TF_DSV41_ATTN_WRITE_FEW` | 0 or 1 (1: the same for rounds of 1 to 4 rows on attn_wh.cuh, the same bytes; default 0) |
++| `TF_DSV41_ROUTER_R4_WARPS` | 0 (default: 8), 2, 4 or 8 (the same value on both ranks): warps, so experts, in a block of the router's launch at 4 rows; 4 and 2 give a decode window 96 and 192 blocks of the same kernel instead of 48, the same bytes |
+ | `TF_DSV41_SEARCH_FIRST` | 0 or 1 (default 0). 1: while writing, a layer that makes new search keys makes them first on the side stream while the main stream makes the query, instead of one after the other. The same launches on the same bytes in another order. Needs `TF_DSV41_BRANCHES=1` |
+ | `TF_DSV41_INDEX_BOUND` | 0 or 1 |
+ | `TF_DSV41_X3LD_EPI` | 0 or 1 |
+@@ -698,7 +700,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_HYBRID_CONTAINS` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_SPEC_DRAFT` | 0, 1, on, off, true or false (any case) |
+ | `TF_DSV41_SPEC_NUCLEUS` | 0, 1, on, off, true or false (any case) |
+-| `TF_DSV41_DEPTH` | cost or static (case-insensitive) |
++| `TF_DSV41_DEPTH` | cost, static or shuffled (case-insensitive). shuffled, for measuring: a lone writer's rounds verify 0 to all of their drafts, each depth as often, in a fixed order, whatever the text; several writers' rounds are cost's |
+ | `TF_DSV41_DRAFT_DEPTH` | a whole count 0..15 (default 5 cost / 3 static) |
+ | `TF_DSV41_DEPTH_JOINT` | 0 or off or false or 1 or on or true or 2 (case-insensitive) |
+ | `TF_DSV41_DEPTH_FAIR` | a finite number from 0 to 4 (default existing fair term) |
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index 4bb5f00d..18c2e75d 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -108,6 +108,10 @@ pub fn steps(b: *std.Build) void {
+     const record = b.addRunArtifact(catalog);
+     const output = record.captureStdOut(.{});
+     b.step("emit-dsv41-catalog", "Record symbol resolution without CUDA device work").dependOn(&b.addInstallFile(output, "dsv41-launches.txt").step);
++    const rows_plan = b.addExecutable(.{ .name = "dsv41-rows-plan", .root_module = module(b, b.graph.host, "rows_plan.zig", false) });
++    const rows_run = b.addRunArtifact(rows_plan);
++    const rows_out = rows_run.captureStdOut(.{});
++    b.step("emit-dsv41-rows-plan", "Record a decode window's launches at 1 to 6 rows without CUDA device work").dependOn(&b.addInstallFile(rows_out, "dsv41-rows-plan.txt").step);
+     const runner_base = module(b, target, "cuda_test.zig", true);
+     const runner = b.addExecutable(.{ .name = "tf-dsv41-test", .root_module = runnerModule(b, target, runner_base.import_table.get("cuda").?, runner_base.import_table.get("dsv41_kernels").?) });
+     _ = runner.getEmittedBin();
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..3afa8b44 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -24,6 +24,7 @@ const batch_engram = @import("batch_engram.zig");
+ const batch_graph = @import("batch_graph.zig");
+ const batch_target = @import("batch_target.zig");
+ const batch_prof = @import("batch_prof.zig");
++const profile_windows = @import("profile_windows.zig");
+ 
+ pub const Error = error{ BadWindow, NotAChain, RowsCap, BadPlan, TreeWindow, Sampling, Slots };
+ 
+@@ -80,6 +81,7 @@ pub const Batch = struct {
+         keep_ns: u64 = 0,
+     } = .{},
+     prof: ?*WinProf = null, // TF_DSV41_WIN_PROF=1: host ns per runRows step, logged at deinit; null: no clock reads
++    row_prof: profile_windows.Tracker = .{}, // TF_DSV41_PROFILE_ROWS (profile_windows.zig): lockstep eager row timing
+     /// the session store (model.zig): each slot's kept rows are its committed ids
+     sess: ?*sessions_gpu.Sessions = null,
+ 
+@@ -96,7 +98,7 @@ pub const Batch = struct {
+         errdefer if (!assembled) tab.deinit();
+         const pend = try gpa.alloc(?Pend, ss.n);
+         errdefer if (!assembled) gpa.free(pend);
+-        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current() };
++        b.* = .{ .gpa = gpa, .f = f, .ss = ss, .cap = cap, .settings = s, .tab = tab, .pend = pend, .rg = try round_graph.current(), .row_prof = .{ .mode = try profile_windows.current() } };
+         assembled = true;
+         if (try WinProf.fromEnv()) b.prof = try gpa.create(WinProf);
+         if (b.prof) |p| p.* = .{};
+@@ -288,7 +290,11 @@ pub const Batch = struct {
+             m.armed = false;
+         };
+         pt.mark(.bookkeep);
+-        if (b.g) |*g| {
++        // counted alike on every rank, so no rank asks the others to agree on a capture while they run eagerly
++        const timed = b.row_prof.dueWindow(b.stats.windows, R, f.calibrating);
++        if (timed) if (r.prof) |p| p.rowWindow(R, @intCast(mix.len), rowtab.lastPos(mix));
++        defer if (timed) if (r.prof) |p| p.rowWindow(0, 0, 0);
++        if (!timed) if (b.g) |*g| {
+             const fp = b.fingerprint();
+             pt.mark(.fingerprint);
+             // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
+@@ -315,7 +321,7 @@ pub const Batch = struct {
+             }
+             if (at != null) b.stats.split += 1;
+             return f.gatedEnd();
+-        }
++        };
+         try r.timedWindow(cs);
+         try f.gatedEnd();
+     }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f261c75f..761aee6a 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -130,6 +130,8 @@ pub const Options = struct {
+     r1: bool = false,
+     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
+     router_group_rot: bool = false,
++    /// TF_DSV41_ROUTER_R4_WARPS: router narrow_kernel warps a block at 4 rows (8 default, or 4 / 2; same bits).
++    router_r4_warps: u8 = 8,
+     /// TF_DSV41_X3LD_EPI: decode x3ld + epilogues as two fused launches (ticket words "s.ex.epi" / "s.dx.epi")
+     x3ld_epi: bool = false,
+     /// KV-only RMS feeding SWA store; separately gated, default off.
+@@ -559,9 +561,9 @@ pub const Emitter = struct {
+                 const rlist = try e.a.alloc(Arg, l.count);
+                 @memset(rlist, rs);
+                 try e.ext("tf_dsv41_dense3_v1.linear", &.{
+-                    xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
+-                    z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
+-                    .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
++                    xh,                 .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
++                    z,                  counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
++                    .{ .i = l.k2 },     .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
+                     .{ .list = rlist },
+                 });
+             } else {
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 7c1be6ec..4c3a60cf 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -69,19 +69,19 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+         // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+         try e.ext("tf_dsv41_mhc_cuda_v1.run", &.{
+-            x,                                                                                                                     xout,
+-            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }),     prev[1],
+-            prev[2],                                                                                                               prev[0],
+-            b0,                                                                                                                    f0,
+-            f0,                                                                                                                    try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
+-            try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                          tap,
+-            nw,                                                                                                                    try e.buf("w.out", .{}, .bf16, &.{ n, D }),
+-            f0,                                                                                                                    f0,
+-            f0,                                                                                                                    try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
+-            .{ .i = n },                                                                                                           .{ .i = @backingInt(Mode.final) },
+-            .{ .f = E.dec(e.cfg.eps) },                                                                                            .{ .f = E.dec(e.cfg.hc_eps) },
+-            .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                                  .{ .i = e.cfg.hc_sinkhorn_iters },
+-            .{ .i = e.o.mhc_spin },                                                                                                .{ .i = 0 },
++            x,                                                                                                                 xout,
++            try e.buf("w.recv.{s}", .{if (std.mem.eql(u8, which, "hc_ffn")) "attn" else "moe"}, .bf16, &.{ e.o.world, n, D }), prev[1],
++            prev[2],                                                                                                           prev[0],
++            b0,                                                                                                                f0,
++            f0,                                                                                                                try e.buf("L.mhc.part", .{}, .f32, &.{ n, 4, 40, 32 }),
++            try e.buf("L.mhc.c", .{}, .bf16, &.{ n, D }),                                                                      tap,
++            nw,                                                                                                                try e.buf("w.out", .{}, .bf16, &.{ n, D }),
++            f0,                                                                                                                f0,
++            f0,                                                                                                                try e.buf("w.mhc.cnt", .{}, .i32, &.{4}),
++            .{ .i = n },                                                                                                       .{ .i = @backingInt(Mode.final) },
++            .{ .f = E.dec(e.cfg.eps) },                                                                                        .{ .f = E.dec(e.cfg.hc_eps) },
++            .{ .f = E.dec(e.cfg.hc_post_alpha) },                                                                              .{ .i = e.cfg.hc_sinkhorn_iters },
++            .{ .i = e.o.mhc_spin },                                                                                            .{ .i = 0 },
+         });
+         e.df_side = true;
+         e.df_pending = true;
+@@ -207,7 +207,7 @@ pub fn moe(e: *E, L: u32) !void {
+     const ucount = try e.buf("{s}.count", .{sc}, .i32, &.{1});
+     const members = try e.buf("{s}.members", .{sc}, .i32, &.{ P, n });
+     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
+-    const rc = wide.routerCfg(n);
++    const rc = wide.routerCfgFor(n, e.o.router_r4_warps);
+     // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
+     const grouped = fold and rc[2] == 0 and Et <= 512;
+     const scale: f64 = E.dec(e.cfg.routed_scale);
+@@ -325,7 +325,7 @@ pub fn moe(e: *E, L: u32) !void {
+         else
+             uids;
+         try e.ext(if (gu_fill > 0) "tf_dsv41_x3ld_epi_v1.gateup_fill" else if (gu_wide) "tf_dsv41_x3ld_epi_v1.gateup_wide" else "tf_dsv41_x3ld_epi_v1.gateup", &.{
+-            xg,          xu,          tp_g,            tp_u,            k2_g,            k2_u,        grid_ids,        ucount,
++            xg,          xu,          tp_g,            tp_u,            k2_g,            k2_u,        grid_ids,    ucount,
+             members,     z,           .{ .i = 2 },     .{ .i = D },     .{ .i = I },     .{ .i = P }, .{ .i = 4 }, .{ .i = slots },
+             .{ .i = 2 }, .{ .i = 8 }, .{ .i = gu_pd }, .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+             suh_d,       xd,          .{ .i = Et },    limit,           .{ .i = 1 },     ticket,
+@@ -333,7 +333,7 @@ pub fn moe(e: *E, L: u32) !void {
+         if (gu_fill > 0) try e.appendLast(&.{ tp_d, k2_d, .{ .i = I }, .{ .i = D }, .{ .i = gu_fill } });
+         const dn_pd: i64 = @intCast(@import("sys").environment.read(u32, "TF_DSV41_X3LD_EPI_PD", 2) catch 2);
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+-            xd,          xd,          tp_d,            tp_d,            k2_d,            k2_d,        grid_ids,        ucount,
++            xd,          xd,          tp_d,            tp_d,            k2_d,            k2_d,        grid_ids,    ucount,
+             members,     z,           .{ .i = 1 },     .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
+             .{ .i = 2 }, .{ .i = 8 }, .{ .i = dn_pd }, .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+             cw,          out,         .{ .i = Et },    ticket,
+@@ -412,18 +412,18 @@ pub fn engram(e: *E, L: u32) !void {
+     const sqrt_d: Arg = .{ .f = @sqrt(@as(f64, @floatFromInt(D))) };
+     if (e.o.cuda_fuse_dec and e.cfg.hc_mult == 4 and N >= 5 * D and @rem(D, 8) == 0) {
+         try e.ext("tf_dsv41_glue_v1.engram_fuse_dec", &.{
+-            x, .{ .i = 4 * D }, kv, .{ .i = N }, qk, .none, .none,
+-            eps, clamp, sqrt_d, .{ .i = D }, .{ .b = false }, .{ .b = false },
++            x,   .{ .i = 4 * D }, kv,     .{ .i = N }, qk,              .none,           .none,
++            eps, clamp,           sqrt_d, .{ .i = D }, .{ .b = false }, .{ .b = false },
+         });
+     } else {
+         try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+-            .{ .name = "X", .arg = x },         .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+-            .{ .name = "KV", .arg = kv },       .{ .name = "kv_stride", .arg = .{ .i = N } },
+-            .{ .name = "QK", .arg = qk },       .{ .name = "KEEP", .arg = qk },
+-            .{ .name = "GATE", .arg = qk },     .{ .name = "eps", .arg = eps },
+-            .{ .name = "clamp", .arg = clamp }, .{ .name = "sqrt_d", .arg = sqrt_d },
+-            .{ .name = "D", .arg = .{ .i = D } }, .{ .name = "BK", .arg = .{ .i = 64 } },
+-            .{ .name = "UB", .arg = .{ .i = 1024 } }, .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
++            .{ .name = "X", .arg = x },                      .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
++            .{ .name = "KV", .arg = kv },                    .{ .name = "kv_stride", .arg = .{ .i = N } },
++            .{ .name = "QK", .arg = qk },                    .{ .name = "KEEP", .arg = qk },
++            .{ .name = "GATE", .arg = qk },                  .{ .name = "eps", .arg = eps },
++            .{ .name = "clamp", .arg = clamp },              .{ .name = "sqrt_d", .arg = sqrt_d },
++            .{ .name = "D", .arg = .{ .i = D } },            .{ .name = "BK", .arg = .{ .i = 64 } },
++            .{ .name = "UB", .arg = .{ .i = 1024 } },        .{ .name = "HAS_KEEP", .arg = .{ .b = false } },
+             .{ .name = "HAS_GATE", .arg = .{ .b = false } },
+         });
+     }
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 30f40d7b..f6b1b157 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -153,12 +153,17 @@ pub fn decode(e: *E, layer: ?u32, which: []const u8, mode: anytype, in_place: bo
+ 
+ /// router_gemv config at `n` rows: (row tile, warps, experts a warp); past 16 rows the prefill config.
+ pub fn routerCfg(n: i64) [3]i64 {
++    return routerCfgFor(n, 8);
++}
++
++/// routerCfg with TF_DSV41_ROUTER_R4_WARPS at 4 rows (`r4_warps` in {2, 4, 8}; more blocks, the same bits).
++pub fn routerCfgFor(n: i64, r4_warps: u8) [3]i64 {
+     if (n > cuda_rows) return .{ 16, 8, 2 };
+     return switch (n) {
+         1 => .{ 1, 4, 0 },
+         2 => .{ 2, 4, 0 },
+         3 => .{ 3, 4, 0 },
+-        4 => .{ 4, 8, 0 },
++        4 => .{ 4, if (r4_warps == 2 or r4_warps == 4 or r4_warps == 8) @as(i64, r4_warps) else 8, 0 },
+         5 => .{ 5, 8, 0 },
+         6 => .{ 6, 8, 0 },
+         7, 8 => .{ 8, 8, 0 },
+@@ -183,4 +188,11 @@ test "wide rows: router config as router_gemv.config / row_tile" {
+     try std.testing.expectEqual([3]i64{ 16, 2, 0 }, routerCfg(16));
+     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(17));
+     try std.testing.expectEqual([3]i64{ 16, 8, 2 }, routerCfg(64));
++    for (1..65) |r| {
++        const n: i64 = @intCast(r);
++        try std.testing.expectEqual(routerCfg(n), routerCfgFor(n, 8));
++        if (n != 4) for ([_]u8{ 2, 4 }) |w| try std.testing.expectEqual(routerCfg(n), routerCfgFor(n, w));
++    }
++    try std.testing.expectEqual([3]i64{ 4, 4, 0 }, routerCfgFor(4, 4));
++    try std.testing.expectEqual([3]i64{ 4, 2, 0 }, routerCfgFor(4, 2));
+ }
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 2a89b226..1c7e083d 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -80,6 +80,9 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     const store = gt.sessions;
+     gt.sessions = null;
+     defer gt.sessions = store;
++    const pause_prof = if (gt.rows) |b| b.row_prof.mode.isOn() else false;
++    if (pause_prof) try f.setCalibrating(true);
++    defer if (pause_prof) f.setCalibrating(false) catch {};
+     try prefillAll(tgt, gt, pass, slot_ids[0..n_calib], false);
+     // each slot's continuation, 1-row windows kept one by one (distinct sampled continuations when n_calib >= 2)
+     var conts: [4][cm.max_rows]u32 = undefined;
+@@ -287,10 +290,12 @@ fn measureSampledMatrices(
+     // 2. Prepare active sparse V[S, R] cells (including padded-bucket cells V[*,9]/V[*,11] when TF_DSV41_BUCKET_VERIFY=1).
+     const bucket_verify = @import("sys").environment.read(bool, "TF_DSV41_BUCKET_VERIFY", true) catch true;
+     const v_spec = [_]VCell{
+-        .{ .s = 1, .r = 1 }, .{ .s = 1, .r = 2 }, .{ .s = 1, .r = 3 }, .{ .s = 1, .r = 4 }, .{ .s = 1, .r = 5 }, .{ .s = 1, .r = 6 },
+-        .{ .s = 2, .r = 2 }, .{ .s = 2, .r = 3 }, .{ .s = 2, .r = 4 }, .{ .s = 2, .r = 6 }, .{ .s = 2, .r = 8 }, .{ .s = 2, .r = 9 }, .{ .s = 2, .r = 10 }, .{ .s = 2, .r = 12 },
+-        .{ .s = 3, .r = 3 }, .{ .s = 3, .r = 6 }, .{ .s = 3, .r = 8 }, .{ .s = 3, .r = 9 }, .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 16 },
+-        .{ .s = 4, .r = 4 }, .{ .s = 4, .r = 6 }, .{ .s = 4, .r = 7 }, .{ .s = 4, .r = 8 }, .{ .s = 4, .r = 9 }, .{ .s = 4, .r = 10 }, .{ .s = 4, .r = 11 }, .{ .s = 4, .r = 12 }, .{ .s = 4, .r = 16 },
++        .{ .s = 1, .r = 1 },  .{ .s = 1, .r = 2 },  .{ .s = 1, .r = 3 },  .{ .s = 1, .r = 4 },  .{ .s = 1, .r = 5 },  .{ .s = 1, .r = 6 },
++        .{ .s = 2, .r = 2 },  .{ .s = 2, .r = 3 },  .{ .s = 2, .r = 4 },  .{ .s = 2, .r = 6 },  .{ .s = 2, .r = 8 },  .{ .s = 2, .r = 9 },
++        .{ .s = 2, .r = 10 }, .{ .s = 2, .r = 12 }, .{ .s = 3, .r = 3 },  .{ .s = 3, .r = 6 },  .{ .s = 3, .r = 8 },  .{ .s = 3, .r = 9 },
++        .{ .s = 3, .r = 10 }, .{ .s = 3, .r = 11 }, .{ .s = 3, .r = 12 }, .{ .s = 3, .r = 16 }, .{ .s = 4, .r = 4 },  .{ .s = 4, .r = 6 },
++        .{ .s = 4, .r = 7 },  .{ .s = 4, .r = 8 },  .{ .s = 4, .r = 9 },  .{ .s = 4, .r = 10 }, .{ .s = 4, .r = 11 }, .{ .s = 4, .r = 12 },
++        .{ .s = 4, .r = 16 },
+     };
+     var v_cells: [v_spec.len]VCell = undefined;
+     var n_v: usize = 0;
+@@ -541,20 +546,37 @@ pub fn boot(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, k: cal
+     };
+     var s4buf: [128]u8 = undefined;
+     const s4str = std.fmt.bufPrint(&s4buf, "S3(6/9/10)={d:.1}/{d:.1}/{d:.1} S4(6/7/8/9/10/11/12)={d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}/{d:.1}", .{
+-        got.costs.verify_multi[2][5], got.costs.verify_multi[2][8], got.costs.verify_multi[2][9],
+-        got.costs.verify_multi[3][5], got.costs.verify_multi[3][6], got.costs.verify_multi[3][7], got.costs.verify_multi[3][8], got.costs.verify_multi[3][9], got.costs.verify_multi[3][10], got.costs.verify_multi[3][11],
++        got.costs.verify_multi[2][5],  got.costs.verify_multi[2][8], got.costs.verify_multi[2][9],
++        got.costs.verify_multi[3][5],  got.costs.verify_multi[3][6], got.costs.verify_multi[3][7],
++        got.costs.verify_multi[3][8],  got.costs.verify_multi[3][9], got.costs.verify_multi[3][10],
++        got.costs.verify_multi[3][11],
+     }) catch "";
+     log.info("dsv41 calibration (zig): draft {d:.2} ms (W1=[{d:.2},{d:.2}] W2=[{d:.2},{d:.2},{d:.2}] W3=[{d:.2},{d:.2},{d:.2},{d:.2}] W5=[{d:.2},{d:.2}]), slot {d:.2} ms, verify {s} ms, sampled V[S,R] S1(1/4/6)={d:.1}/{d:.1}/{d:.1} S2(3/4/8)={d:.1}/{d:.1}/{d:.1} {s} ms, measured in {d:.1} s{s}{s}{s}", .{
+         got.costs.draft,
+-        got.costs.draft_by_w[1][2], got.costs.draft_by_w[1][3],
+-        got.costs.draft_by_w[2][1], got.costs.draft_by_w[2][2], got.costs.draft_by_w[2][3],
+-        got.costs.draft_by_w[3][0], got.costs.draft_by_w[3][1], got.costs.draft_by_w[3][2], got.costs.draft_by_w[3][3],
+-        got.costs.draft_by_w[5][0], got.costs.draft_by_w[5][1],
+-        got.costs.slot, wr.buffered(),
+-        got.costs.verify_multi[0][0], got.costs.verify_multi[0][3], got.costs.verify_multi[0][5],
+-        got.costs.verify_multi[1][2], got.costs.verify_multi[1][3], got.costs.verify_multi[1][7],
++        got.costs.draft_by_w[1][2],
++        got.costs.draft_by_w[1][3],
++        got.costs.draft_by_w[2][1],
++        got.costs.draft_by_w[2][2],
++        got.costs.draft_by_w[2][3],
++        got.costs.draft_by_w[3][0],
++        got.costs.draft_by_w[3][1],
++        got.costs.draft_by_w[3][2],
++        got.costs.draft_by_w[3][3],
++        got.costs.draft_by_w[5][0],
++        got.costs.draft_by_w[5][1],
++        got.costs.slot,
++        wr.buffered(),
++        got.costs.verify_multi[0][0],
++        got.costs.verify_multi[0][3],
++        got.costs.verify_multi[0][5],
++        got.costs.verify_multi[1][2],
++        got.costs.verify_multi[1][3],
++        got.costs.verify_multi[1][7],
+         s4str,
+-        secs, if (path != null) " (stored " else " (not stored", path orelse "", ")",
++        secs,
++        if (path != null) " (stored " else " (not stored",
++        path orelse "",
++        ")",
+     });
+     return .{ .costs = got.costs, .path = path };
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 9dad3f95..01cc6fe4 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -227,8 +227,11 @@ pub const Model = struct {
+         try protocol.preflight(&m.session.plan);
+         // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
+         const vision = try @import("image_opts.zig").fromEnv();
+-        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
+-            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++        const row_mode = try @import("profile_windows.zig").current();
++        const pk = @import("serve_knobs.zig");
++        const warps: u32 = try pk.routerR4Warps(&pk.env);
++        protocol.agree(&m.session.plan, protocol.withRows(protocol.imageWire(vision.images, vision.bias), row_mode.code(), warps)) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES, TF_DSV41_BIAS_VL, TF_DSV41_PROFILE_ROWS and TF_DSV41_ROUTER_R4_WARPS must be the same on both ranks", .{@errorName(err)});
+             return err;
+         };
+         if (vision.images and !cuda_stage.isStaged(o))
+@@ -356,6 +359,10 @@ pub const Model = struct {
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
++        if (row_mode.isOn() and m.slots == 1) {
++            if (!quiet) std.log.scoped(.dsv41).err("TF_DSV41_PROFILE_ROWS times row windows: it needs TF_DSV41_SLOTS of 2 or more", .{});
++            return error.InvalidEnvironment;
++        }
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+         // TF_CUDA_CARVEOUT=1: the pool's family tensors in the display carveout first; refused without a pool
+         m.carve = try kvs.openCarveout(gpa, &m.driver, pool_opts != null, @import("sys").environment.Process{});
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..c3dca330 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -15,5 +15,6 @@ test {
+     _ = @import("catalog_test.zig");
+     _ = @import("cuda_format.zig");
+     _ = @import("launch_bounds_test.zig");
++    _ = @import("rows_plan_test.zig");
+     inline for (.{ dk, dk.Kernels, dk.dense, dk.dense.Functions, dk.dense.Ops, dk.exl3, dk.exl3.Functions, dk.exl3.Ops, dk.ops, dk.ops.Functions, dk.ops.Ops, dk.replay, dk.kv_glue.Ops, dk.sampling }) |m| std.testing.refAllDecls(m);
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index f8840568..afa53b35 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -239,7 +239,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.code_accept = try @import("sys").environment.value(bool, "TF_DSV41_CODE_ACCEPT", get("TF_DSV41_CODE_ACCEPT"), s.code_accept);
+     if (s.code_accept) s.context_bucket = try @import("sys").environment.value(u64, "TF_DSV41_GRAPH_BUCKET", get("TF_DSV41_GRAPH_BUCKET"), s.context_bucket);
+     s.mode = @fromBackingInt(@intCast(try @import("sys").environment.value(u8, "TF_DSV41_DEPTH", get("TF_DSV41_DEPTH"), 0)));
+-    s.cap = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_DEPTH", get("TF_DSV41_DRAFT_DEPTH"), if (s.mode == .cost) 5 else 3);
++    s.cap = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_DEPTH", get("TF_DSV41_DRAFT_DEPTH"), if (s.mode == .static) 3 else 5);
+     s.skip = try @import("sys").environment.value(bool, "TF_DSV41_DRAFT_SKIP", get("TF_DSV41_DRAFT_SKIP"), s.skip);
+     s.joint = try @import("sys").environment.value(u2, "TF_DSV41_DEPTH_JOINT", get("TF_DSV41_DEPTH_JOINT"), s.joint);
+     s.fair = try @import("sys").environment.value(f64, "TF_DSV41_DEPTH_FAIR", get("TF_DSV41_DEPTH_FAIR"), joint.fair);
+@@ -266,7 +266,7 @@ pub fn env(name: [*:0]const u8) ?[]const u8 {
+ /// `depthSettings` for a pass of `block` drafts: the cost depth's default cap is the block when it is past 5.
+ pub fn depthSettingsFor(get: *const fn ([*:0]const u8) ?[]const u8, block: usize) !depth.Settings {
+     var s = try depthSettings(get);
+-    if (s.mode == .cost and trimmed(get("TF_DSV41_DRAFT_DEPTH")) == null) s.cap = @max(s.cap, @min(block, 15));
++    if (s.mode != .static and trimmed(get("TF_DSV41_DRAFT_DEPTH")) == null) s.cap = @max(s.cap, @min(block, 15));
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env_test.zig b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+index 500dc624..a67bb1ef 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env_test.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env_test.zig
+@@ -115,6 +115,19 @@ test "sampled calibration is default off and rejects invalid flags" {
+     Env.pairs = &.{};
+ }
+ 
++test "TF_DSV41_DEPTH=shuffled keeps the cost depth's other settings and its cap; another word is refused" {
++    for ([_]usize{ 3, 7 }) |block| { // the cap is the default, then the block
++        Env.pairs = &.{};
++        var want = try calib_env.depthSettingsFor(&Env.get, block);
++        want.mode = .shuffled;
++        Env.pairs = &.{.{ "TF_DSV41_DEPTH", " Shuffled" }};
++        try std.testing.expectEqual(want, try calib_env.depthSettingsFor(&Env.get, block));
++    }
++    Env.pairs = &.{.{ "TF_DSV41_DEPTH", "shuffle" }};
++    try std.testing.expectError(error.InvalidEnvironment, calib_env.depthSettings(&Env.get));
++    Env.pairs = &.{};
++}
++
+ const Env = struct {
+     var pairs: []const [2][]const u8 = &.{};
+     fn get(name: [*:0]const u8) ?[]const u8 {
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31b518f4..6da867f9 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -1,5 +1,6 @@
+ //! Cost-derived DSpark depth: verify the k drafts maximizing E(k) - lambda verify[k]; clock-free, so ranks agree.
+ const std = @import("std");
++const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const Allocator = std.mem.Allocator;
+ const Costs = @import("costs.zig").Costs;
+ const calib = @import("calib.zig");
+@@ -9,7 +10,8 @@ const tree = @import("tree.zig");
+ pub const rate_window = 16; // rounds in a slot's running rate
+ pub const slot_rows = 16; // a slot's window at most
+ 
+-pub const Mode = enum { cost, static };
++/// shuffled, for measuring: cost, but a lone stream verifies 0 to all of its drafts, each depth as often.
++pub const Mode = enum { cost, static, shuffled };
+ 
+ /// The knobs (TF_DSV41_DEPTH, _DRAFT_DEPTH, _DRAFT_SKIP, _DEPTH_JOINT, _DEPTH_FAIR, _DEPTH_HOST_MS, _GRAPH_ROWS_MAX).
+ pub const Settings = struct {
+@@ -161,6 +163,8 @@ pub const Depth = struct {
+     diag_w_picks: [6]u64 = @splat(0),
+     last_round_width: u32 = 0,
+     diag_zero_depth: u64 = 0,
++    lone: u64 = 0, // shuffled: a lone stream's rounds so far
++    told: bool = false, // shuffled: the log says that streams together take cost's depths
+ 
+     const costs_rows = 64;
+ 
+@@ -244,7 +248,7 @@ pub const Depth = struct {
+             return 0;
+         }
+         var k = top;
+-        if (d.set.mode == .cost) {
++        if (d.set.mode != .static) {
+             const cal = d.calForConst(is_sampled);
+             var qs: [slot_rows]f64 = undefined;
+             for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
+@@ -262,6 +266,10 @@ pub const Depth = struct {
+             } else {
+                 k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+             }
++            if (d.set.mode == .shuffled and alone) {
++                k = @max(lo, @as(usize, @intCast(std.hash.int(d.lone) % (top + 1))));
++                d.lone += 1;
++            }
+             if (k == 0 and top > 0) d.diag_zero_depth += 1;
+             st.q1 = qs[0];
+             if (k < top) {
+@@ -530,12 +538,11 @@ pub const Depth = struct {
+         std.log.scoped(.dsv41).info(
+             "dsv41 diag ({d} rnds, bypass={d}, wide={d}, narrow={d}, z0={d}): rows[1..12]=[{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}] 13+={d} | mfac=[{d:.2},{d:.2},{d:.2},{d:.2}]",
+             .{
+-                d.diag_rounds, d.bypass_total_rounds, d.diag_wide_picks, d.diag_narrow_picks, d.diag_zero_depth,
+-                d.diag_rows[1], d.diag_rows[2], d.diag_rows[3], d.diag_rows[4],
+-                d.diag_rows[5], d.diag_rows[6], d.diag_rows[7], d.diag_rows[8],
+-                d.diag_rows[9], d.diag_rows[10], d.diag_rows[11], d.diag_rows[12],
+-                d.diag_rows[13] + d.diag_rows[14] + d.diag_rows[15] + d.diag_rows[16],
+-                sc.marginFactor(0, 0.1), sc.marginFactor(0, 0.8), sc.marginFactor(0, 1.8), sc.marginFactor(0, 3.0),
++                d.diag_rounds,           d.bypass_total_rounds,   d.diag_wide_picks,                                                     d.diag_narrow_picks,     d.diag_zero_depth,
++                d.diag_rows[1],          d.diag_rows[2],          d.diag_rows[3],                                                        d.diag_rows[4],          d.diag_rows[5],
++                d.diag_rows[6],          d.diag_rows[7],          d.diag_rows[8],                                                        d.diag_rows[9],          d.diag_rows[10],
++                d.diag_rows[11],         d.diag_rows[12],         d.diag_rows[13] + d.diag_rows[14] + d.diag_rows[15] + d.diag_rows[16], sc.marginFactor(0, 0.1), sc.marginFactor(0, 0.8),
++                sc.marginFactor(0, 1.8), sc.marginFactor(0, 3.0),
+             },
+         );
+     }
+@@ -588,7 +595,7 @@ pub const Depth = struct {
+ 
+     /// Keep every old depth as a floor. Prose/cold slots are frozen; any long-context ask preserves the whole round.
+     fn expand(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, ks: []usize) !void {
+-        if (!d.set.code_accept or d.set.mode != .cost or d.set.joint == 2 or others != 0 or asks.len < 2) return;
++        if (!d.set.code_accept or d.set.mode == .static or d.set.joint == 2 or others != 0 or asks.len < 2) return;
+         for (asks) |a| if (a.position > 4096) return;
+         var baseline_rows: u64 = 0;
+         for (ks) |k| baseline_rows += 1 + k;
+@@ -634,6 +641,10 @@ pub const Depth = struct {
+     pub fn chooseJoint(d: *Depth, asks: []const Ask, others: u64, other_windows: usize, alone_in: ?bool, ks: []usize) !void {
+         d.close();
+         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
++        if (d.set.mode == .shuffled and !alone and !d.told) {
++            d.told = true;
++            if (!quiet) std.log.scoped(.dsv41).info("TF_DSV41_DEPTH=shuffled: a lone writer's rounds only, others keep cost's depths", .{});
++        }
+         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
+             for (asks, ks) |a, *k| k.* = try d.chooseForTokens(a.slot, a.conf, a.margin, a.tokens, a.most, alone, a.first, a.sampled);
+             // Exact-row single windows have no paid padding to spend.
+diff --git a/zig/src/families/deepseek_v41/draft/lanes_test.zig b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+index 81e6911d..89f35de5 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes_test.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes_test.zig
+@@ -217,6 +217,35 @@ test "zero depth under an overconfident head keeps the serial decode" {
+     }
+ }
+ 
++test "TF_DSV41_DEPTH=shuffled: a lone stream verifies 0 to 5 drafts alike, streams together as cost does, the replies serial" {
++    var c = try servedCosts(gpa);
++    defer c.deinit(gpa);
++    const conf = [2][5]f64{ @splat(0.9), @splat(0.1) };
++    var asks: [2]depth.Depth.Ask = undefined;
++    for (&asks, &conf, 0..) |*a, *q, i| a.* = .{ .slot = @intCast(i), .conf = q, .most = 5, .first = 7, .position = 100, .sampled = true };
++    var ks: [2][2]usize = undefined;
++    for (&ks, [_]depth.Mode{ .cost, .shuffled }) |*k, mode| {
++        var d = try depth.Depth.init(gpa, c, 5, .{ .joint = 2, .mode = mode });
++        defer d.deinit();
++        try d.chooseJoint(&asks, 0, 0, null, k);
++        try std.testing.expectEqual(mode == .shuffled, d.told);
++        var rounds: [6][2]u32 = @splat(.{ 0, 0 }); // by depth, the even and the odd rounds: a period of 2 times one of them
++        for (0..240) |n| {
++            var one: [1]usize = undefined;
++            try d.chooseJoint(asks[0..1], 0, 0, null, &one);
++            rounds[one[0]][n % 2] += 1;
++        }
++        if (mode == .shuffled) for (rounds) |r| for (r) |x| try std.testing.expect(x >= 10 and x <= 30);
++    }
++    try std.testing.expectEqual(ks[0], ks[1]);
++    for ([_]?lanes.Sampling{ null, hot, warm }) |s| {
++        const cases = [_]Case{ .{ .prompt = &p1, .sampling = s, .max_new = 90 }, .{ .prompt = &p2, .sampling = s, .max_new = 45 } };
++        const r = try run(&cases, .{ .joint = 2, .depth = .{ .mode = .shuffled } });
++        defer r.deinit();
++        try expectSerial(&cases, r, .{});
++    }
++}
++
+ test "shared forwards past 32 rows (Python's 64) keep every stream serial" {
+     const dims: twin.Dims = .{ .bigram = 8.0, .head = 0.08, .block = 10 }; // a wider block than V4.1's 5 fills the rows
+     const flat = [_]u32{ 7, 3, 9, 1 };
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 705ac5b9..77dd7601 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 153, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 153, 77, 46, 57 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -235,3 +235,14 @@ test "gate and up prefetch accepts only supported column counts" {
+     for ([_][]const u8{ "0", "1", "2", "4" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, true);
+     for ([_][]const u8{ "3", "5", "8", "-1" }) |v| try check("TF_DSV41_X3LD_EPI_GU_FILL", v, false);
+ }
++
++test "DeepSeek strict env: row profile mode, router R=4 warps and shuffled depth refuse malformed values" {
++    for ([_][]const u8{ "0", "2", "4", "8" }) |v| try check("TF_DSV41_ROUTER_R4_WARPS", v, true);
++    for ([_][]const u8{ "1", "3", "6", "16", "-1", "bad" }) |v| try check("TF_DSV41_ROUTER_R4_WARPS", v, false);
++    for ([_][]const u8{ "0", "1", "2", "1024", "first", " FIRST ", "first:1", "first:3", "First:64" }) |v|
++        try check("TF_DSV41_PROFILE_ROWS", v, true);
++    for ([_][]const u8{ "-1", "1025", "two", "1.5", "first:0", "first:65", "first:", "first:+3", "first:bad", "firsts" }) |v|
++        try check("TF_DSV41_PROFILE_ROWS", v, false);
++    for ([_][]const u8{ "cost", "static", "shuffled", " Shuffled " }) |v| try check("TF_DSV41_DEPTH", v, true);
++    for ([_][]const u8{ "shuffle", "random", "1" }) |v| try check("TF_DSV41_DEPTH", v, false);
++}
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 16c0000e..46a36e67 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -140,6 +140,7 @@ pub const Forward = struct {
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
++    calibrating: bool = false, // true on every rank during calib_gpu.measure when row profiling is active
+ 
+     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
+         var o = opts;
+@@ -500,6 +501,8 @@ pub const Forward = struct {
+ 
+     pub const op_calib_mark = fwd_follow.op_calib_mark;
+     pub const op_calib_gather = fwd_follow.op_calib_gather;
++    pub const op_calib_scope = fwd_follow.op_calib_scope;
++    pub const setCalibrating = fwd_follow.setCalibrating;
+     pub const calibMark = fwd_follow.calibMark;
+     pub const calibGather = fwd_follow.calibGather;
+     pub const followCalib = fwd_follow.followCalib;
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 02d99713..c1a33dec 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -86,9 +86,16 @@ pub fn finishPrompt(f: *Forward) !void {
+ /// 28: [op, rows, words, row ids..., bits two to a word] the next picks' masked rows (grammar_gpu.zig)
+ pub const op_grammar: i64 = 28;
+ 
+-/// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered (ops 64-67: calib)
++/// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered; 67: [op, on] calib scope
+ pub const op_calib_mark: i64 = 64;
+ pub const op_calib_gather: i64 = 65;
++pub const op_calib_scope: i64 = 67;
++
++/// Toggles `f.calibrating` on every rank in PlanLink lockstep so row profiling pauses during boot calibration.
++pub fn setCalibrating(f: *Forward, on: bool) !void {
++    if (f.leads()) try f.link.?.send(&.{ op_calib_scope, @intFromBool(on) });
++    f.calibrating = on;
++}
+ 
+ /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
+ pub fn calibMark(f: *Forward) !u64 {
+@@ -295,6 +302,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             if (msg.len != 2 or msg[1] < 0) return error.BadPlan;
+             try f.followCalib(@intCast(msg[1]));
+         },
++        op_calib_scope => {
++            if (msg.len != 2) return error.BadPlan;
++            f.calibrating = msg[1] != 0;
++        },
+         op_stop => return true,
+         op_sess_save => {
+             const x = f.sess orelse return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index ccb13338..3986490c 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -5,6 +5,8 @@ const cuda = @import("cuda");
+ const calls = @import("block_calls.zig");
+ const run = @import("run.zig");
+ const split = @import("profile_rows.zig");
++const windows = @import("profile_windows.zig");
++const row_tab = @import("profile_row_table.zig");
+ 
+ pub const Profile = struct {
+     gpa: std.mem.Allocator,
+@@ -25,6 +27,12 @@ pub const Profile = struct {
+     /// the last prefill window's calls (`prefillRows` files them) and every segment's by its size and position
+     seg: split.Segment = .{},
+     splits: split.Splits = .{},
++    /// TF_DSV41_PROFILE_ROWS: per-window log + site-by-row table; `skip_prefill` omits prefill events in `first` mode
++    rows: ?windows.Log = null,
++    row_table: ?row_tab.Table = null,
++    skip_prefill: bool = false,
++    counts: ?cuda.HostBuffer = null,
++    layers: usize = 0,
+ 
+     pub const Totals = struct {
+         calls: std.StringArrayHashMapUnmanaged(Total) = .empty,
+@@ -69,6 +77,16 @@ pub const Profile = struct {
+                 return self(ptr).after(s);
+             }
+         }.f,
++        .rowWindow = struct {
++            fn f(ptr: *anyopaque, rows: u32, writers: u32, last: u64) void {
++                self(ptr).rowWindow(rows, writers, last);
++            }
++        }.f,
++        .experts = struct {
++            fn f(ptr: *anyopaque, s: cuda.Stream, count: u64) anyerror!void {
++                return self(ptr).experts(s, count);
++            }
++        }.f,
+         .end = struct {
+             fn f(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
+                 return self(ptr).end(s);
+@@ -86,9 +104,23 @@ pub const Profile = struct {
+     }
+ 
+     pub fn fromEnv(gpa: std.mem.Allocator, d: *const cuda.Driver) !?*Profile {
+-        const p = @import("sys").environment.Process.get(.{}, "TF_DSV41_PROFILE") orelse return null;
++        const env = @import("sys").environment;
++        const p = try env.path("TF_DSV41_PROFILE", env.Process.get(.{}, "TF_DSV41_PROFILE")) orelse return null;
++        const mode = try windows.current();
+         const x = try gpa.create(Profile);
+-        x.* = .{ .gpa = gpa, .d = d, .path = p };
++        errdefer gpa.destroy(x);
++        x.* = .{
++            .gpa = gpa,
++            .d = d,
++            .path = p,
++            .rows = if (mode.isOn()) .{} else null,
++            .row_table = switch (mode) {
++                .off => null,
++                .every => .{ .samples_per_row = 0 },
++                .first => |k| .{ .samples_per_row = k },
++            },
++            .skip_prefill = mode == .first,
++        };
+         return x;
+     }
+ 
+@@ -101,10 +133,27 @@ pub const Profile = struct {
+     pub fn begin(p: *Profile) void {
+         p.prefill = false;
+         p.used = 0;
++        p.layers = 0;
+         p.open.clearRetainingCapacity();
+         p.t0 = nowNs();
+     }
+ 
++    /// Arms the row window about to be timed (`writers > 0`), or disarms (`writers == 0`).
++    pub fn rowWindow(p: *Profile, rows: u32, writers: u32, last: u64) void {
++        const l = &(p.rows orelse return);
++        l.arm(rows, writers, last);
++    }
++
++    /// A layer's distinct experts (the i32 at `count`), copied behind its calls on `s` when armed.
++    pub fn experts(p: *Profile, s: cuda.Stream, count: u64) !void {
++        const l = &(p.rows orelse return);
++        if (!l.armed or p.layers == windows.max_layers) return;
++        if (p.counts == null) p.counts = try cuda.HostBuffer.alloc(p.d, 4 * windows.max_layers);
++        const to = p.counts.?.bytes[4 * p.layers ..].ptr;
++        try p.d.check(p.d.api.cuMemcpyDtoHAsync_v2(to, count, 4, s.handle), "cuMemcpyDtoHAsync");
++        p.layers += 1;
++    }
++
+     /// A prefill segment's window (its end adds to the prefill totals).
+     pub fn beginPrefill(p: *Profile) void {
+         p.begin();
+@@ -113,12 +162,14 @@ pub const Profile = struct {
+ 
+     /// The rows the last prefill window covered, from prompt row `start` (`tail`: a CED decoder replay's).
+     pub fn prefillRows(p: *Profile, rows: u64, start: u64, tail: bool) !void {
++        if (p.skip_prefill) return;
+         if (tail) p.pf.tail_rows += rows else p.pf.rows += rows;
+         try p.splits.add(p.gpa, rows, start, tail, &p.seg);
+     }
+ 
+     /// Before a call: its start event on the stream.
+     pub fn before(p: *Profile, s: cuda.Stream, c: *const calls.Call) !void {
++        if (p.prefill and p.skip_prefill) return;
+         const at = p.used;
+         try (try p.event()).record(s);
+         try p.open.append(p.gpa, .{ .call = c, .at = at });
+@@ -126,12 +177,21 @@ pub const Profile = struct {
+ 
+     /// After a call: its end event.
+     pub fn after(p: *Profile, s: cuda.Stream) !void {
++        if (p.prefill and p.skip_prefill) return;
+         try (try p.event()).record(s);
+     }
+ 
+     /// The window's end: wait for the stream, add every call's time and the window's wall time.
+     pub fn end(p: *Profile, s: cuda.Stream) !void {
+         defer p.open.clearRetainingCapacity();
++        defer if (p.rows) |*l| l.arm(0, 0, 0);
++        if (p.prefill and p.skip_prefill) {
++            p.prefill = false;
++            return;
++        }
++        const log: ?*windows.Log = if (p.prefill or p.open.items.len == 0) null else if (p.rows) |*l| if (l.armed) l else null else null;
++        const last = p.used;
++        if (log != null) try (try p.event()).record(s);
+         try s.synchronize();
+         const wall = nowNs() -| p.t0;
+         const map = if (p.prefill) &p.pf.calls else &p.totals;
+@@ -145,7 +205,11 @@ pub const Profile = struct {
+             p.windows += 1;
+         }
+         const rows = rowsOf(p.open.items);
++        const win_rows: u32 = if (log) |l| (if (l.rows > 0) l.rows else @intCast(rows orelse 0)) else @intCast(rows orelse 0);
++        const rt: ?*row_tab.Table = if (log != null and win_rows >= 1 and win_rows <= row_tab.max_rows) if (p.row_table) |*t| t else null else null;
++        if (rt) |t| t.recordWindow(win_rows, wall);
+         var kb: [256]u8 = undefined;
++        var skb: [256]u8 = undefined;
+         for (p.open.items) |o| {
+             const key = try keyOf(&kb, o.call, if (p.prefill) null else rows);
+             const ms = try p.events.items[o.at].elapsedMs(p.events.items[o.at + 1]);
+@@ -160,18 +224,33 @@ pub const Profile = struct {
+             g.value_ptr.ns += ns;
+             if (p.prefill) p.pf.gpu_ns += ns else p.gpu_ns += ns;
+             if (p.prefill) try p.seg.add(p.gpa, g.key_ptr.*, ns);
++            if (log) |l| try l.add(p.gpa, try keyOf(&kb, o.call, null), ns);
++            if (rt) |t| try t.recordCall(p.gpa, win_rows, try row_tab.siteKey(&skb, o.call), ns);
++        }
++        if (log) |l| {
++            const span = try p.events.items[p.open.items[0].at].elapsedMs(p.events.items[last]);
++            const ex: []const i32 = if (p.counts) |b| b.slice(i32)[0..p.layers] else &.{};
++            try l.close(p.gpa, win_rows, @intFromFloat(@max(0.0, span) * 1e6), ex);
+         }
+         p.prefill = false;
+     }
+ 
+     /// The totals as one JSON object.
+-    fn write(p: *const Profile, w: *std.Io.Writer) !void {
++    pub fn write(p: *const Profile, w: *std.Io.Writer) !void {
+         try w.print("{{\"windows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.windows, @as(f64, @floatFromInt(p.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.gpu_ns)) / 1e6 });
+         for (p.totals.keys(), p.totals.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
+         try w.print("}}, \"prefill\": {{\"segments\": {d}, \"rows\": {d}, \"tail_rows\": {d}, \"wall_ms\": {d:.3}, \"gpu_ms\": {d:.3}, \"calls\": {{", .{ p.pf.windows, p.pf.rows, p.pf.tail_rows, @as(f64, @floatFromInt(p.pf.wall_ns)) / 1e6, @as(f64, @floatFromInt(p.pf.gpu_ns)) / 1e6 });
+         for (p.pf.calls.keys(), p.pf.calls.values(), 0..) |k, v, i| try w.print("{s}\"{s}\": {{\"calls\": {d}, \"ms\": {d:.4}}}", .{ if (i == 0) "" else ", ", k, v.calls, @as(f64, @floatFromInt(v.ns)) / 1e6 });
+         try w.print("}}}}, \"prefill_by_rows\": ", .{});
+         try p.splits.write(w);
++        if (p.rows) |*l| {
++            try w.writeAll(", \"row_windows\": ");
++            try l.write(w);
++        }
++        if (p.row_table) |*t| {
++            try w.writeAll(", \"row_table\": ");
++            try t.write(p.gpa, w);
++        }
+         try w.print("}}\n", .{});
+     }
+ 
+@@ -188,6 +267,9 @@ pub const Profile = struct {
+         p.open.deinit(p.gpa);
+         p.splits.deinit(p.gpa);
+         p.seg.calls.deinit(p.gpa);
++        if (p.rows) |*l| l.deinit(p.gpa);
++        if (p.row_table) |*t| t.deinit(p.gpa);
++        if (p.counts) |*b| b.free();
+         for (p.totals.keys()) |k| p.gpa.free(k);
+         p.totals.deinit(p.gpa);
+         for (p.pf.calls.keys()) |k| p.gpa.free(k);
+diff --git a/zig/src/families/deepseek_v41/profile_row_table.zig b/zig/src/families/deepseek_v41/profile_row_table.zig
+new file mode 100644
+index 00000000..e0b4e145
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/profile_row_table.zig
+@@ -0,0 +1,280 @@
++//! Decode site-by-row GPU time summary table and consecutive row-count deltas as JSON (embedded in TF_DSV41_PROFILE).
++
++const std = @import("std");
++const calls = @import("block_calls.zig");
++
++pub const max_rows: usize = 16;
++pub const default_samples_per_row: u32 = 3;
++
++pub const RowSummary = struct {
++    windows: u64 = 0,
++    wall_ns: u64 = 0,
++    gpu_ns: u64 = 0,
++};
++
++pub const Cell = struct {
++    calls: u64 = 0,
++    ns: u64 = 0,
++};
++
++pub const SiteRow = [max_rows + 1]Cell;
++
++/// Per-row-count decode window totals and per-site GPU times, keyed by kernel, stream tag and weight site.
++pub const Table = struct {
++    samples_per_row: u32 = default_samples_per_row,
++    rows: [max_rows + 1]RowSummary = @splat(.{}),
++    sites: std.StringArrayHashMapUnmanaged(SiteRow) = .empty,
++
++    pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
++        for (t.sites.keys()) |k| gpa.free(k);
++        t.sites.deinit(gpa);
++        t.* = .{};
++    }
++
++    /// True while `r` is in 1..max_rows and still needs eager timed windows to reach `samples_per_row`.
++    pub fn wantsEager(t: *const Table, r: u32) bool {
++        return r >= 1 and r <= max_rows and t.rows[r].windows < t.samples_per_row;
++    }
++
++    pub fn recordWindow(t: *Table, r: u32, wall_ns: u64) void {
++        if (r < 1 or r > max_rows) return;
++        t.rows[r].windows += 1;
++        t.rows[r].wall_ns += wall_ns;
++    }
++
++    pub fn recordCall(t: *Table, gpa: std.mem.Allocator, r: u32, site: []const u8, ns: u64) !void {
++        if (r < 1 or r > max_rows) return;
++        t.rows[r].gpu_ns += ns;
++        const g = try t.sites.getOrPut(gpa, site);
++        if (!g.found_existing) {
++            errdefer t.sites.swapRemoveAt(g.index);
++            g.key_ptr.* = try gpa.dupe(u8, site);
++            g.value_ptr.* = @splat(.{});
++        }
++        g.value_ptr[r].calls += 1;
++        g.value_ptr[r].ns += ns;
++    }
++
++    /// Writes the site-by-row JSON table, consecutive step totals and sites sorted by largest |delta|.
++    pub fn write(t: *const Table, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
++        var active: [max_rows]u32 = undefined;
++        var n_active: usize = 0;
++        for (1..max_rows + 1) |r| if (t.rows[r].windows > 0) {
++            active[n_active] = @intCast(r);
++            n_active += 1;
++        };
++        const rs = active[0..n_active];
++        try w.print("{{\"samples_per_row\": {d}, \"rows\": {{", .{t.samples_per_row});
++        for (rs, 0..) |r, i| {
++            const s = t.rows[r];
++            const wf = @as(f64, @floatFromInt(s.windows));
++            const wms = @as(f64, @floatFromInt(s.wall_ns)) / 1e6;
++            const gms = @as(f64, @floatFromInt(s.gpu_ns)) / 1e6;
++            try w.print("{s}\"{d}\": {{\"windows\": {d}, \"wall_ms\": {d:.4}, \"gpu_ms\": {d:.4}, \"per_window_wall_ms\": {d:.4}, \"per_window_gpu_ms\": {d:.4}}}", .{
++                if (i == 0) "" else ", ", r, s.windows, wms, gms, wms / wf, gms / wf,
++            });
++        }
++        try w.writeAll("}, \"step_totals_ms\": {");
++        var step_i: usize = 0;
++        for (0..rs.len) |i| {
++            if (i + 1 >= rs.len or rs[i + 1] != rs[i] + 1) continue;
++            const r0 = rs[i];
++            const r1 = rs[i + 1];
++            const dw = perWinMs(t.rows[r1].wall_ns, t.rows[r1].windows) - perWinMs(t.rows[r0].wall_ns, t.rows[r0].windows);
++            const dg = perWinMs(t.rows[r1].gpu_ns, t.rows[r1].windows) - perWinMs(t.rows[r0].gpu_ns, t.rows[r0].windows);
++            try w.print("{s}\"{d}->{d}\": {{\"wall_ms\": {d:.4}, \"gpu_ms\": {d:.4}}}", .{
++                if (step_i == 0) "" else ", ", r0, r1, dw, dg,
++            });
++            step_i += 1;
++        }
++        try w.writeAll("}, \"sites\": [");
++        const order = try gpa.alloc(usize, t.sites.count());
++        defer gpa.free(order);
++        for (order, 0..) |*idx, i| idx.* = i;
++        std.mem.sort(usize, order, SortCtx{ .t = t, .rs = rs }, SortCtx.less);
++        const keys = t.sites.keys();
++        const vals = t.sites.values();
++        for (order, 0..) |idx, oi| {
++            const site = keys[idx];
++            const cells = vals[idx];
++            try w.print("{s}{{\"site\": \"{f}\", \"by_rows\": {{", .{
++                if (oi == 0) "" else ", ", std.zig.fmtString(site),
++            });
++            var ci: usize = 0;
++            for (rs) |r| {
++                const c = cells[r];
++                if (c.calls == 0) continue;
++                const wf = @as(f64, @floatFromInt(t.rows[r].windows));
++                const ms = perWinMs(c.ns, t.rows[r].windows);
++                try w.print("{s}\"{d}\": {{\"calls\": {d}, \"calls_per_window\": {d:.2}, \"ms_per_window\": {d:.4}}}", .{
++                    if (ci == 0) "" else ", ", r, c.calls, @as(f64, @floatFromInt(c.calls)) / wf, ms,
++                });
++                ci += 1;
++            }
++            try w.writeAll("}, \"deltas_ms\": {");
++            var di: usize = 0;
++            for (0..rs.len) |i| {
++                if (i + 1 >= rs.len or rs[i + 1] != rs[i] + 1) continue;
++                const r0 = rs[i];
++                const r1 = rs[i + 1];
++                if (cells[r0].calls == 0 and cells[r1].calls == 0) continue;
++                const d = perWinMs(cells[r1].ns, t.rows[r1].windows) - perWinMs(cells[r0].ns, t.rows[r0].windows);
++                try w.print("{s}\"{d}->{d}\": {d:.4}", .{ if (di == 0) "" else ", ", r0, r1, d });
++                di += 1;
++            }
++            try w.writeAll("}}");
++        }
++        try w.writeAll("]}");
++    }
++};
++
++fn perWinMs(ns: u64, windows: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(windows));
++}
++
++const SortCtx = struct {
++    t: *const Table,
++    rs: []const u32,
++
++    fn maxDelta(ctx: SortCtx, cells: SiteRow) f64 {
++        var best: f64 = 0.0;
++        for (0..ctx.rs.len) |i| {
++            if (i + 1 >= ctx.rs.len or ctx.rs[i + 1] != ctx.rs[i] + 1) continue;
++            const r0 = ctx.rs[i];
++            const r1 = ctx.rs[i + 1];
++            const d = @abs(perWinMs(cells[r1].ns, ctx.t.rows[r1].windows) - perWinMs(cells[r0].ns, ctx.t.rows[r0].windows));
++            if (d > best) best = d;
++        }
++        return best;
++    }
++
++    fn maxMs(ctx: SortCtx, cells: SiteRow) f64 {
++        var best: f64 = 0.0;
++        for (ctx.rs) |r| {
++            const m = perWinMs(cells[r].ns, ctx.t.rows[r].windows);
++            if (m > best) best = m;
++        }
++        return best;
++    }
++
++    fn less(ctx: SortCtx, a: usize, b: usize) bool {
++        const vals = ctx.t.sites.values();
++        const da = ctx.maxDelta(vals[a]);
++        const db = ctx.maxDelta(vals[b]);
++        if (da != db) return da > db;
++        const ma = ctx.maxMs(vals[a]);
++        const mb = ctx.maxMs(vals[b]);
++        if (ma != mb) return ma > mb;
++        return std.mem.order(u8, ctx.t.sites.keys()[a], ctx.t.sites.keys()[b]) == .lt;
++    }
++};
++
++/// The first weight or static buffer an argument names, without its layer prefix ("s.L12.attn.wq_b" -> "attn.wq_b").
++pub fn weightSite(args: []const calls.Arg) ?[]const u8 {
++    for (args) |a| switch (a) {
++        .t => |t| {
++            const role = switch (t.role) {
++                .weight => |w| w,
++                .buf => |b| if (std.mem.startsWith(u8, b, "s.")) b[2..] else continue,
++                else => continue,
++            };
++            if (role.len < 2 or role[0] != 'L' or !std.ascii.isDigit(role[1])) return role;
++            const dot = std.mem.indexOfScalar(u8, role, '.') orelse return role;
++            return role[dot + 1 ..];
++        },
++        .list => |l| if (weightSite(l)) |s| return s,
++        else => {},
++    };
++    return null;
++}
++
++/// A row-table site label: "<kernel>[ (side|defer|l2pf)][ <weight_site>]" without the row-count prefix.
++pub fn siteKey(buf: []u8, c: *const calls.Call) ![]const u8 {
++    var w: std.Io.Writer = .fixed(buf);
++    try w.writeAll(c.name);
++    if (c.side) {
++        try w.writeAll(" (side)");
++    } else if (c.defer_side) {
++        try w.writeAll(" (defer)");
++    } else if (std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) {
++        try w.writeAll(" (l2pf)");
++    }
++    for (c.args) |n| if (weightSite(&.{n.arg})) |s| {
++        try w.print(" {s}", .{s});
++        break;
++    };
++    return w.buffered();
++}
++
++test "row profile table: wantsEager caps eager samples per row count and ignores out-of-range rows" {
++    var tab: Table = .{ .samples_per_row = 2 };
++    defer tab.deinit(std.testing.allocator);
++    try std.testing.expect(!tab.wantsEager(0));
++    try std.testing.expect(!tab.wantsEager(max_rows + 1));
++    try std.testing.expect(tab.wantsEager(1));
++    try std.testing.expect(tab.wantsEager(4));
++    tab.recordWindow(4, 10_000_000);
++    try std.testing.expect(tab.wantsEager(4));
++    tab.recordWindow(4, 10_000_000);
++    try std.testing.expect(!tab.wantsEager(4));
++    try std.testing.expect(tab.wantsEager(1));
++}
++
++test "row profile table: siteKey tags main, side, defer and l2pf calls and strips layer numbers" {
++    var buf: [256]u8 = undefined;
++    const w_arg = calls.Named{ .arg = .{ .t = .{
++        .role = .{ .weight = "L14.moe.gate" },
++        .dt = .bf16,
++        .shape = &.{ 384, 5120 },
++        .stride = &.{ 5120, 1 },
++    } } };
++    const main_c: calls.Call = .{ .triton = false, .name = "tf_dsv41_router_gemv_v2.route", .args = &.{w_arg} };
++    try std.testing.expectEqualStrings("tf_dsv41_router_gemv_v2.route moe.gate", try siteKey(&buf, &main_c));
++    const side_c: calls.Call = .{ .triton = false, .name = "tf_dsv41_plain_bf16.gemm", .side = true, .args = &.{w_arg} };
++    try std.testing.expectEqualStrings("tf_dsv41_plain_bf16.gemm (side) moe.gate", try siteKey(&buf, &side_c));
++    const defer_c: calls.Call = .{ .triton = false, .name = "tf_dsv41_mhc_cuda_v1.coef", .defer_side = true, .args = &.{} };
++    try std.testing.expectEqualStrings("tf_dsv41_mhc_cuda_v1.coef (defer)", try siteKey(&buf, &defer_c));
++    const l2_c: calls.Call = .{ .triton = false, .name = "tf_dsv41_l2pf_v1.prefetch", .args = &.{} };
++    try std.testing.expectEqualStrings("tf_dsv41_l2pf_v1.prefetch (l2pf)", try siteKey(&buf, &l2_c));
++}
++
++test "row profile table: JSON output aligns sites by row count, computes step deltas and sorts by largest delta" {
++    const gpa = std.testing.allocator;
++    var tab: Table = .{ .samples_per_row = 2 };
++    defer tab.deinit(gpa);
++    tab.recordWindow(1, 20_000_000);
++    tab.recordWindow(1, 20_000_000);
++    try tab.recordCall(gpa, 1, "small_site", 1_000_000);
++    try tab.recordCall(gpa, 1, "small_site", 1_000_000);
++    try tab.recordCall(gpa, 1, "jump_site", 2_000_000);
++    try tab.recordCall(gpa, 1, "jump_site", 2_000_000);
++    tab.recordWindow(2, 25_000_000);
++    try tab.recordCall(gpa, 2, "small_site", 1_200_000);
++    try tab.recordCall(gpa, 2, "jump_site", 5_500_000);
++    tab.recordWindow(4, 32_000_000);
++    try tab.recordCall(gpa, 4, "jump_site", 9_000_000);
++
++    var out: std.Io.Writer.Allocating = .init(gpa);
++    defer out.deinit();
++    try tab.write(gpa, &out.writer);
++
++    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
++    defer parsed.deinit();
++    const root = parsed.value.object;
++    try std.testing.expectEqual(@as(i64, 2), root.get("samples_per_row").?.integer);
++    const r1 = root.get("rows").?.object.get("1").?.object;
++    try std.testing.expectEqual(@as(i64, 2), r1.get("windows").?.integer);
++    try std.testing.expectApproxEqAbs(@as(f64, 20.0), r1.get("per_window_wall_ms").?.float, 1e-3);
++    try std.testing.expectApproxEqAbs(@as(f64, 3.0), r1.get("per_window_gpu_ms").?.float, 1e-3);
++    const steps = root.get("step_totals_ms").?.object;
++    try std.testing.expect(steps.get("1->2") != null);
++    try std.testing.expect(steps.get("2->4") == null);
++    try std.testing.expectApproxEqAbs(@as(f64, 5.0), steps.get("1->2").?.object.get("wall_ms").?.float, 1e-3);
++    try std.testing.expectApproxEqAbs(@as(f64, 3.7), steps.get("1->2").?.object.get("gpu_ms").?.float, 1e-3);
++    const sites = root.get("sites").?.array.items;
++    try std.testing.expectEqual(@as(usize, 2), sites.len);
++    try std.testing.expectEqualStrings("jump_site", sites[0].object.get("site").?.string);
++    try std.testing.expectApproxEqAbs(@as(f64, 3.5), sites[0].object.get("deltas_ms").?.object.get("1->2").?.float, 1e-3);
++    try std.testing.expectEqualStrings("small_site", sites[1].object.get("site").?.string);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.2), sites[1].object.get("deltas_ms").?.object.get("1->2").?.float, 1e-3);
++}
+diff --git a/zig/src/families/deepseek_v41/profile_windows.zig b/zig/src/families/deepseek_v41/profile_windows.zig
+new file mode 100644
+index 00000000..26b3f110
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/profile_windows.zig
+@@ -0,0 +1,228 @@
++//! TF_DSV41_PROFILE_ROWS: timed row windows (periodic `1..1024` or per-row `first[:1..64]`), lockstep on every rank.
++
++const std = @import("std");
++const row_tab = @import("profile_row_table.zig");
++const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
++
++pub const name = "TF_DSV41_PROFILE_ROWS";
++/// Windows listed: later ones are still timed and summed.
++pub const max_windows = 4096;
++/// Layers a window's distinct experts are kept for.
++pub const max_layers = 64;
++const first_flag: u32 = 1 << 16;
++
++/// How decode windows are selected for eager per-stream timing, agreed across ranks at startup.
++pub const Mode = union(enum) {
++    off,
++    every: u32,
++    first: u32,
++
++    pub fn isOn(m: Mode) bool {
++        return m != .off;
++    }
++
++    pub fn code(m: Mode) u32 {
++        return switch (m) {
++            .off => 0,
++            .every => |n| n,
++            .first => |k| first_flag | k,
++        };
++    }
++
++    pub fn fromCode(c: u32) Mode {
++        if (c == 0) return .off;
++        if (c & first_flag != 0) return .{ .first = c & (first_flag - 1) };
++        return .{ .every = c };
++    }
++};
++
++/// Lockstep per-rank window selector (no clock or host state: identical decisions on every rank).
++pub const Tracker = struct {
++    mode: Mode = .off,
++    seen: [row_tab.max_rows + 1]u32 = @splat(0),
++
++    pub fn dueWindow(tr: *Tracker, win_num: u64, rows: u32, calibrating: bool) bool {
++        if (calibrating) return false;
++        return switch (tr.mode) {
++            .off => false,
++            .every => |n| due(win_num, n),
++            .first => |k| blk: {
++                if (rows < 1 or rows > row_tab.max_rows or tr.seen[rows] >= k) break :blk false;
++                tr.seen[rows] += 1;
++                break :blk true;
++            },
++        };
++    }
++};
++
++/// Parses TF_DSV41_PROFILE_ROWS and validates that TF_DSV41_PROFILE names a valid file when enabled.
++pub fn parse(raw: ?[]const u8, file: ?[]const u8) !Mode {
++    const env = @import("sys").environment;
++    const c = try env.value(u32, name, raw, 0);
++    const m = Mode.fromCode(c);
++    if (!m.isOn()) return .off;
++    if ((try env.path("TF_DSV41_PROFILE", file)) != null) return m;
++    if (!quiet) std.log.scoped(.dsv41).err("{s} needs TF_DSV41_PROFILE=<file>", .{name});
++    return error.InvalidEnvironment;
++}
++
++/// This process's row-profile mode: `.off` (default) times no row windows.
++pub fn current() !Mode {
++    const env = @import("sys").environment.Process{};
++    return parse(env.get(name), env.get("TF_DSV41_PROFILE"));
++}
++
++/// Whether row window `n`, a count every rank keeps alike, is timed in periodic mode.
++pub fn due(n: u64, every: u32) bool {
++    return every > 0 and n % every == 0;
++}
++
++pub const Window = struct { rows: u32, writers: u32, last: u64, span_ns: u64, experts: []const i32, ns: []const u64 };
++
++pub const Log = struct {
++    /// a site's column: its place in the first window that ran it
++    sites: std.StringArrayHashMapUnmanaged(void) = .empty,
++    windows: std.ArrayList(Window) = .empty,
++    /// the open window's arm state, bucket rows, writers, last position and ns by site
++    armed: bool = false,
++    rows: u32 = 0,
++    writers: u32 = 0,
++    last: u64 = 0,
++    ns: std.ArrayList(u64) = .empty,
++
++    /// Arms a row window when `writers > 0`; `writers == 0` disarms and clears metadata.
++    pub fn arm(l: *Log, rows: u32, writers: u32, last: u64) void {
++        l.armed = writers > 0;
++        l.rows = if (writers > 0) rows else 0;
++        l.writers = writers;
++        l.last = if (writers > 0) last else 0;
++    }
++
++    pub fn deinit(l: *Log, gpa: std.mem.Allocator) void {
++        for (l.sites.keys()) |k| gpa.free(k);
++        l.sites.deinit(gpa);
++        for (l.windows.items) |x| {
++            gpa.free(x.experts);
++            gpa.free(x.ns);
++        }
++        l.windows.deinit(gpa);
++        l.ns.deinit(gpa);
++    }
++
++    pub fn add(l: *Log, gpa: std.mem.Allocator, site: []const u8, ns: u64) !void {
++        const at = l.sites.getIndex(site) orelse blk: {
++            const own = try gpa.dupe(u8, site);
++            errdefer gpa.free(own);
++            try l.sites.put(gpa, own, {});
++            break :blk l.sites.count() - 1;
++        };
++        while (l.ns.items.len <= at) try l.ns.append(gpa, 0);
++        l.ns.items[at] += ns;
++    }
++
++    /// Lists the open window; `experts`: its distinct experts a layer, in layer order.
++    pub fn close(l: *Log, gpa: std.mem.Allocator, rows: u32, span_ns: u64, experts: []const i32) !void {
++        defer {
++            l.ns.clearRetainingCapacity();
++            l.armed = false;
++            l.rows = 0;
++            l.writers = 0;
++            l.last = 0;
++        }
++        if (l.windows.items.len == max_windows) return;
++        try l.windows.ensureUnusedCapacity(gpa, 1);
++        const ex = try gpa.dupe(i32, experts);
++        errdefer gpa.free(ex);
++        const ns = try gpa.dupe(u64, l.ns.items);
++        l.windows.appendAssumeCapacity(.{ .rows = rows, .writers = l.writers, .last = l.last, .span_ns = span_ns, .experts = ex, .ns = ns });
++    }
++
++    /// `{"sites": [..], "windows": [{"rows": 3, .., "experts": [a layer, ..], "ms": [a site, ..]}, ..]}`
++    pub fn write(l: *const Log, w: *std.Io.Writer) !void {
++        try w.writeAll("{\"sites\": [");
++        for (l.sites.keys(), 0..) |k, i| try w.print("{s}\"{s}\"", .{ if (i == 0) "" else ", ", k });
++        try w.writeAll("], \"windows\": [");
++        for (l.windows.items, 0..) |x, i| {
++            try w.print("{s}{{\"rows\": {d}, \"writers\": {d}, \"last\": {d}, \"span_ms\": {d:.4}, \"experts\": [", .{ if (i == 0) "" else ",\n", x.rows, x.writers, x.last, ms(x.span_ns) });
++            for (x.experts, 0..) |n, j| try w.print("{s}{d}", .{ if (j == 0) "" else ",", n });
++            try w.writeAll("], \"ms\": [");
++            for (x.ns, 0..) |n, j| try w.print("{s}{d:.4}", .{ if (j == 0) "" else ",", ms(n) });
++            try w.writeAll("]}");
++        }
++        try w.writeAll("]}");
++    }
++};
++
++fn ms(ns: u64) f64 {
++    return @as(f64, @floatFromInt(ns)) / 1e6;
++}
++
++const t = std.testing;
++
++test "the period: off unless set, accepts periodic or first[:k], refused when malformed or without a file" {
++    try t.expectEqual(Mode.off, try parse(null, null));
++    try t.expectEqual(Mode.off, try parse("0", null));
++    try t.expectEqual(Mode{ .every = 2 }, try parse("2", "/tmp/p.json"));
++    try t.expectEqual(Mode{ .every = 1024 }, try parse("1024", "/tmp/p.json"));
++    try t.expectEqual(Mode{ .first = 3 }, try parse("first", "/tmp/p.json"));
++    try t.expectEqual(Mode{ .first = 3 }, try parse(" FIRST ", "/tmp/p.json"));
++    try t.expectEqual(Mode{ .first = 1 }, try parse("first:1", "/tmp/p.json"));
++    try t.expectEqual(Mode{ .first = 64 }, try parse("First:64", "/tmp/p.json"));
++    try t.expectError(error.InvalidEnvironment, parse("2", null));
++    try t.expectError(error.InvalidEnvironment, parse("first", null));
++    for ([_][]const u8{ "", " ", "\t", "bad\npath" }) |bad_file| {
++        try t.expectError(error.InvalidEnvironment, parse("2", bad_file));
++        try t.expectError(error.InvalidEnvironment, parse("first", bad_file));
++    }
++    for ([_][]const u8{ "-1", "two", "1.5", "1025", "first:0", "first:65", "first:", "first:+3", "first:bad", "firsts" }) |raw|
++        try t.expectError(error.InvalidEnvironment, parse(raw, "/tmp/p.json"));
++    for (0..9) |n| try t.expect(!due(n, 0));
++    for (1..9) |n| {
++        try t.expect(due(n, 1));
++        try t.expectEqual(n % 3 == 0, due(n, 3));
++    }
++}
++
++test "row tracker: off, periodic, first[:k], out-of-range rows and calibration pause stay lockstep" {
++    var off: Tracker = .{ .mode = .off };
++    try t.expect(!off.dueWindow(1, 2, false));
++
++    var per: Tracker = .{ .mode = .{ .every = 2 } };
++    try t.expect(!per.dueWindow(1, 2, false));
++    try t.expect(!per.dueWindow(2, 2, true)); // paused during boot calibration
++    try t.expect(per.dueWindow(2, 2, false));
++
++    var first: Tracker = .{ .mode = .{ .first = 2 } };
++    try t.expect(!first.dueWindow(1, 4, true)); // calibration never consumes budget
++    try t.expect(!first.dueWindow(2, 0, false));
++    try t.expect(!first.dueWindow(3, row_tab.max_rows + 1, false));
++    try t.expect(first.dueWindow(4, 4, false));
++    try t.expect(first.dueWindow(5, 4, false));
++    try t.expect(!first.dueWindow(6, 4, false)); // capped at 2 for R=4
++    try t.expect(first.dueWindow(7, 2, false)); // R=2 still has budget
++}
++
++test "the list: a window's sites in one order, a new site after the old ones, valid JSON" {
++    const gpa = t.allocator;
++    var l: Log = .{};
++    defer l.deinit(gpa);
++    l.arm(2, 1, 96_001);
++    try l.add(gpa, "route moe.gate", 1_000_000);
++    try l.add(gpa, "down ex.xd", 2_000_000);
++    try l.add(gpa, "route moe.gate", 500_000);
++    try l.close(gpa, 2, 4_000_000, &.{ 8, 9 });
++    try l.add(gpa, "topk", 250_000);
++    try l.close(gpa, 3, 5_000_000, &.{ 11, 12 });
++    var w: std.Io.Writer.Allocating = .init(gpa);
++    defer w.deinit();
++    try l.write(&w.writer);
++    const j = try std.json.parseFromSlice(std.json.Value, gpa, w.written(), .{});
++    defer j.deinit();
++    try t.expectEqualStrings("topk", j.value.object.get("sites").?.array.items[2].string);
++    const xs = j.value.object.get("windows").?.array.items;
++    try t.expectEqual(@as(i64, 96_001), xs[0].object.get("last").?.integer);
++    try t.expectEqual(@as(f64, 1.5), xs[0].object.get("ms").?.array.items[0].float);
++    try t.expectEqual(@as(i64, 9), xs[0].object.get("experts").?.array.items[1].integer);
++    try t.expectEqual(@as(f64, 0.25), xs[1].object.get("ms").?.array.items[2].float);
++    try t.expectEqual(@as(i64, 0), xs[1].object.get("writers").?.integer); // unlabelled: not the window before's
++}
+diff --git a/zig/src/families/deepseek_v41/router_r4_test.zig b/zig/src/families/deepseek_v41/router_r4_test.zig
+new file mode 100644
+index 00000000..4a0fece8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/router_r4_test.zig
+@@ -0,0 +1,127 @@
++//! Host tests for TF_DSV41_ROUTER_R4_WARPS: default invariance, 4-row emitter diff, kernel check and knob parsing.
++
++const std = @import("std");
++const t = std.testing;
++const dk = @import("dsv41_kernels");
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const listing = @import("widths_listing.zig");
++const serve_knobs = @import("serve_knobs.zig");
++const Config = @import("config.zig").Config;
++
++fn makeWidths(a: std.mem.Allocator) !block.Widths {
++    var w: block.Widths = .{};
++    try listing.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    return w;
++}
++
++fn emitDecode(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64) ![]calls.Call {
++    var opt = o;
++    opt.l2pf_budget = 0;
++    return block.emit(a, cfg, w, opt, &.{ 0, 1 }, n, 256, true);
++}
++
++fn sameArg(x: calls.Arg, y: calls.Arg) bool {
++    if (@backingInt(x) != @backingInt(y)) return false;
++    return switch (x) {
++        .i => |v| v == y.i,
++        .f => |v| v == y.f,
++        .b => |v| v == y.b,
++        .none => true,
++        .list => |xs| blk: {
++            if (xs.len != y.list.len) break :blk false;
++            for (xs, y.list) |a, b| if (!sameArg(a, b)) break :blk false;
++            break :blk true;
++        },
++        .t, .opaque_table => |tx| blk: {
++            const ty = if (x == .t) y.t else y.opaque_table;
++            if (tx.dt != ty.dt or tx.offset != ty.offset or !std.mem.eql(i64, tx.shape, ty.shape)) break :blk false;
++            break :blk switch (tx.role) {
++                .empty => ty.role == .empty,
++                .weight => |s| ty.role == .weight and std.mem.eql(u8, s, ty.role.weight),
++                .buf => |s| ty.role == .buf and std.mem.eql(u8, s, ty.role.buf),
++            };
++        },
++    };
++}
++
++fn sameCall(a: calls.Call, b: calls.Call) bool {
++    if (!std.mem.eql(u8, a.name, b.name) or a.args.len != b.args.len) return false;
++    if (a.triton != b.triton or a.side != b.side or a.defer_side != b.defer_side) return false;
++    for (a.args, b.args) |x, y| if (!sameArg(x.arg, y.arg)) return false;
++    return true;
++}
++
++test "TF_DSV41_ROUTER_R4_WARPS: off by default keeps decode plans bit-identical for R=1..5 on both ranks" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try makeWidths(a);
++    for ([_]u32{ 0, 1 }) |rank| {
++        for ([_]i64{ 1, 2, 3, 4, 5 }) |n| {
++            const base_o: block.Options = .{ .world = 2, .rank = rank, .r1 = true, .x3ld_epi = true };
++            const off_o: block.Options = .{ .world = 2, .rank = rank, .r1 = true, .x3ld_epi = true, .router_r4_warps = 8 };
++            const ca = try emitDecode(a, &cfg, &w, base_o, n);
++            const cb = try emitDecode(a, &cfg, &w, off_o, n);
++            try t.expectEqual(ca.len, cb.len);
++            for (ca, cb) |x, y| try t.expect(sameCall(x, y));
++        }
++    }
++}
++
++test "TF_DSV41_ROUTER_R4_WARPS: switch changes only router_gemv nw at R=4 and satisfies kernel check" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try makeWidths(a);
++    for ([_]u8{ 2, 4 }) |nw| {
++        for ([_]i64{ 1, 2, 3, 5 }) |n| {
++            const base = try emitDecode(a, &cfg, &w, .{ .world = 2, .rank = 0, .r1 = true, .x3ld_epi = true }, n);
++            const alt = try emitDecode(a, &cfg, &w, .{ .world = 2, .rank = 0, .r1 = true, .x3ld_epi = true, .router_r4_warps = nw }, n);
++            try t.expectEqual(base.len, alt.len);
++            for (base, alt) |x, y| try t.expect(sameCall(x, y));
++        }
++        const base4 = try emitDecode(a, &cfg, &w, .{ .world = 2, .rank = 0, .r1 = true, .x3ld_epi = true }, 4);
++        const alt4 = try emitDecode(a, &cfg, &w, .{ .world = 2, .rank = 0, .r1 = true, .x3ld_epi = true, .router_r4_warps = nw }, 4);
++        try t.expectEqual(base4.len, alt4.len);
++        var router_hits: usize = 0;
++        for (base4, alt4) |x, y| {
++            if (std.mem.eql(u8, x.name, "tf_dsv41_router_gemv_v2.route")) {
++                router_hits += 1;
++                try t.expectEqual(@as(i64, 4), y.args[10].arg.i);
++                try t.expectEqual(@as(i64, 8), x.args[11].arg.i);
++                try t.expectEqual(@as(i64, nw), y.args[11].arg.i);
++                try t.expectEqual(@as(i64, 0), y.args[12].arg.i);
++                for (x.args, y.args, 0..) |xa, ya, ai| if (ai != 11) try t.expect(sameArg(xa.arg, ya.arg));
++                try dk.ops.rg.check(.{ .R = 4, .E = 384, .K = 6, .slots = 7, .select = 1, .group = 1, .GE = 385 }, 4, nw, 0, 4 * 384, 128);
++            } else {
++                try t.expect(sameCall(x, y));
++            }
++        }
++        try t.expect(router_hits == 2);
++    }
++}
++
++test "serve_knobs.routerR4Warps: parses unset/blank/0/2/4/8 and refuses unsupported warp counts" {
++    const Fake = struct {
++        var val: ?[]const u8 = null;
++        fn get(name: []const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, name, "TF_DSV41_ROUTER_R4_WARPS")) val else null;
++        }
++    };
++    for ([_]?[]const u8{ null, "", " ", "0", "8" }) |v| {
++        Fake.val = v;
++        try t.expectEqual(@as(u8, 8), try serve_knobs.routerR4Warps(&Fake.get));
++    }
++    Fake.val = "2";
++    try t.expectEqual(@as(u8, 2), try serve_knobs.routerR4Warps(&Fake.get));
++    Fake.val = "4";
++    try t.expectEqual(@as(u8, 4), try serve_knobs.routerR4Warps(&Fake.get));
++    for ([_][]const u8{ "1", "3", "6", "16", "bad" }) |bad| {
++        Fake.val = bad;
++        try t.expectError(error.InvalidEnvironment, serve_knobs.routerR4Warps(&Fake.get));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/rows_plan.zig b/zig/src/families/deepseek_v41/rows_plan.zig
+new file mode 100644
+index 00000000..89e344d8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/rows_plan.zig
+@@ -0,0 +1,451 @@
++//! A decode window's launches at a row count, recorded on a host: the served program and Runner over a fake driver.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const abi = cuda.abi;
++const block = @import("block.zig");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const rowmode = @import("rowmode.zig");
++const graphs = @import("graphs.zig");
++const forward_glue = @import("forward_glue.zig");
++const Config = @import("config.zig").Config;
++
++/// The emitter's: which kernels a GPU would refuse is a note there, and the build runner shows any note as a failure.
++pub const std_options: std.Options = .{ .log_level = .err };
++
++/// The streams a window issues on, by the fake handle's value.
++pub const Lane = enum(usize) { main = 1, side = 2, deferred = 3, prefetch = 4 };
++
++pub const Launch = struct {
++    lane: Lane,
++    /// the call that issued it: its name, then the weight site ("tf_dsv41_router_gemv_v2.route moe.gate")
++    site: []const u8,
++    layer: i32,
++    /// the kernel's symbol; for Triton and cuBLASLt the call's name, for an exchange or a memset the driver's
++    kernel: []const u8,
++    grid: [3]u32,
++    threads: u32 = 0,
++    shared: u32 = 0,
++    cluster: u32 = 1,
++    /// an exchange's bytes a rank
++    bytes: u64 = 0,
++    /// every argument value hashed (a call issued by name: its emitted arguments)
++    args: u64 = 0,
++
++    pub fn eql(a: Launch, b: Launch) bool {
++        return std.mem.eql(u8, a.kernel, b.kernel) and std.meta.eql(a.grid, b.grid) and a.threads == b.threads and
++            a.shared == b.shared and a.cluster == b.cluster and a.bytes == b.bytes and a.args == b.args and a.at(b);
++    }
++
++    /// The same place in the window, whatever runs there.
++    pub fn at(a: Launch, b: Launch) bool {
++        return a.lane == b.lane and a.layer == b.layer and std.mem.eql(u8, a.site, b.site);
++    }
++};
++
++pub const Op = union(enum) { launch: Lane, record: struct { event: usize, lane: Lane }, wait: struct { event: usize, lane: Lane }, copy: Lane };
++
++/// The recording driver: each resolved symbol by handle, each launch into `out`, each stream operation into `ops`.
++pub const Fake = struct {
++    var names: [4096][]const u8 = undefined;
++    var count: usize = 0;
++    pub var out: std.ArrayList(Launch) = .empty;
++    pub var ops: std.ArrayList(Op) = .empty;
++    var gpa: std.mem.Allocator = undefined;
++    var site: []const u8 = "";
++    var layer: i32 = -1;
++    var failed: ?anyerror = null;
++
++    fn reset(a: std.mem.Allocator) void {
++        gpa = a;
++        count = 0;
++        out = .empty;
++        ops = .empty;
++        failed = null;
++    }
++    fn function(f: *abi.Function, _: abi.Module, name: [*:0]const u8) callconv(.c) abi.Result {
++        if (count == names.len) return 1;
++        names[count] = std.mem.span(name);
++        count += 1;
++        f.* = @ptrFromInt(count);
++        return abi.success;
++    }
++    fn attribute(v: *c_int, a: abi.FunctionAttribute, _: abi.Function) callconv(.c) abi.Result {
++        v.* = if (a == .shared_size_bytes) 0 else 1024;
++        return abi.success;
++    }
++    fn setAttribute(_: abi.Function, _: abi.FunctionAttribute, _: c_int) callconv(.c) abi.Result {
++        return abi.success;
++    }
++    fn occupancy(v: *c_int, _: abi.Function, _: c_int, _: usize) callconv(.c) abi.Result {
++        v.* = 1;
++        return abi.success;
++    }
++    pub fn op(x: Op) void {
++        ops.append(gpa, x) catch |e| {
++            failed = e;
++        };
++    }
++    fn put(l: Launch) void {
++        op(.{ .launch = l.lane });
++        out.append(gpa, l) catch |e| {
++            failed = e;
++        };
++    }
++    pub fn lane(s: abi.Stream) Lane {
++        return @fromBackingInt(@intCast(@intFromPtr(s.?)));
++    }
++    /// The by-value structs a row window passes, by a part of the symbols that take one.
++    const structs = .{
++        .{ "8LinTable", dk.dense.LinTable }, .{ "8RotTable", dk.dense.RotTable }, .{ "dsv41_mhc", dk.ops.mhc.Args },     .{ "dsv41_attn", dk.ops.attn.Args },
++        .{ "dsv41_rg", dk.ops.rg.Args },     .{ "dsv41_topk", dk.ops.topk.Args }, .{ "kv_norm_store", dk.kv_glue.Args }, .{ "dsv41_x3ld_epi", dk.exl3.Epi },
++    };
++    /// The values cuda.Args packed (a launch passes its `ptrs`), a struct's by field: its padding is stack noise.
++    fn hashed(kernel: []const u8, params: ?[*]?*anyopaque) u64 {
++        const p: *[cuda.Args.max_args]?*anyopaque = @ptrCast(params orelse return 0);
++        const a: *const cuda.Args = @alignCast(@fieldParentPtr("ptrs", p));
++        var h = std.hash.Wyhash.init(a.count);
++        for (a.offsets[0..a.count], a.sizes[0..a.count]) |from, n| {
++            const v = a.storage[from..][0..n];
++            if (n <= 8) h.update(v) else hashStruct(&h, kernel, v) catch |e| {
++                failed = e;
++            };
++        }
++        return h.final();
++    }
++    fn hashStruct(h: *std.hash.Wyhash, kernel: []const u8, v: []const u8) !void {
++        inline for (structs) |s| {
++            if (v.len == @sizeOf(s[1]) and std.mem.find(u8, kernel, s[0]) != null) return hashValue(h, std.mem.bytesToValue(s[1], v));
++        }
++        return error.UnknownStruct;
++    }
++    fn plain(f: abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint, shared: c_uint, s: abi.Stream, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++        const k = names[@intFromPtr(f.?) - 1];
++        put(.{ .lane = lane(s), .site = site, .layer = layer, .kernel = k, .grid = .{ gx, gy, gz }, .threads = bx * by * bz, .shared = shared, .args = hashed(k, params) });
++        return abi.success;
++    }
++    fn ex(c: *const abi.LaunchConfig, f: abi.Function, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++        var cluster: u32 = 1;
++        for (c.attrs.?[0..c.num_attrs]) |a| if (a.id == .cluster_dimension) {
++            cluster = a.value.cluster_dim.x * a.value.cluster_dim.y * a.value.cluster_dim.z;
++        };
++        const k = names[@intFromPtr(f.?) - 1];
++        put(.{ .lane = lane(c.stream), .site = site, .layer = layer, .kernel = k, .grid = .{ c.grid_x, c.grid_y, c.grid_z }, .threads = c.block_x * c.block_y * c.block_z, .shared = c.shared_bytes, .cluster = cluster, .args = hashed(k, params) });
++        return abi.success;
++    }
++    fn memset(p: abi.DevicePtr, v: c_uint, n: usize, s: abi.Stream) callconv(.c) abi.Result {
++        put(.{ .lane = lane(s), .site = site, .layer = layer, .kernel = "cuMemsetD32Async", .grid = .{ 1, 1, 1 }, .bytes = 4 * n, .args = p ^ v });
++        return abi.success;
++    }
++    pub fn record(e: abi.Event, s: abi.Stream) callconv(.c) abi.Result {
++        op(.{ .record = .{ .event = @intFromPtr(e.?), .lane = lane(s) } });
++        return abi.success;
++    }
++    fn wait(s: abi.Stream, e: abi.Event, _: c_uint) callconv(.c) abi.Result {
++        op(.{ .wait = .{ .event = @intFromPtr(e.?), .lane = lane(s) } });
++        return abi.success;
++    }
++};
++
++/// The knobs of the served engine (the recipe's environment) as it turns them into the emitter's options.
++pub fn served(rank: u32) block.Options {
++    const limit: i64 = 1 << 20;
++    const pages = @divExact(limit, block.Pool.page);
++    return .{
++        .world = 2,
++        .rank = rank,
++        .limit = limit,
++        .rope_rows = limit + 2048,
++        .branches = true,
++        .branch_rows = 64,
++        .mhc_defer = true,
++        .mhc_proj_defer = 14,
++        .mhc_proj_min_rows = 6,
++        .l2pf_budget_o = 16 << 20,
++        .l2pf_budget_f = 11 << 20,
++        .l2pf_budget_x = 16 << 20,
++        .l2pf_budget_head = 16 << 20,
++        .ds_l2pf_mask = 15,
++        .l2pf_f2 = true,
++        .engram_wkv_shard = true,
++        .expert_topp = 0.85,
++        .taps = true,
++        .stream_rb = 2,
++        .index_bound = true,
++        .cuda_fuse_dec = true,
++        .r1 = true,
++        .router_group_rot = true,
++        .x3ld_epi = true,
++        .kv_norm_store = true,
++        .pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages },
++        .index_budget = 64 << 20,
++        .rows = true,
++    };
++}
++
++/// The served checkpoint's widths: the fixture's trellis widths, its float projections (issue #160's five kinds) plain.
++pub fn widths(a: std.mem.Allocator) !block.Widths {
++    var w = try @import("prefill_heads_test.zig").widths(a);
++    var it = w.dense.iterator();
++    while (it.next()) |e| {
++        const k = e.key_ptr.*;
++        for ([_][]const u8{ ".comp_wkv", ".comp_wgate", ".ix_wk", ".engram.wkv" }) |s| {
++            if (std.mem.endsWith(u8, k, s)) e.value_ptr.* = 0;
++        }
++    }
++    return w;
++}
++
++/// The program of `rows` rows whose last position is `last`, as batch_graph.program builds it (one writer or several).
++pub fn program(a: std.mem.Allocator, w: *const block.Widths, o: block.Options, rows: u32, last: u64) ![]const calls.Call {
++    const cfg: Config = .{};
++    const s: graphs.Settings = .{};
++    const start = graphs.emitStart(rows, graphs.bucketOf(last, s.bucket, s.grow), s, @intCast(o.limit));
++    const layers = try a.alloc(u32, cfg.layers);
++    for (layers, 0..) |*l, i| l.* = @intCast(i);
++    const one = try block.emit(a, &cfg, w, o, layers, rows, start, true);
++    return rowmode.transform(a, one, rows, .{ .slots = 6, .rmax = 64, .pts = o.pool.?.pts });
++}
++
++/// A Runner over stand-ins. Triton and cuBLASLt have no host resolver: their calls are recorded by name, in order.
++pub const Rig = struct {
++    driver: cuda.Driver = undefined,
++    kernels: dk.Kernels = undefined,
++    weights: @import("cuda_weights.zig").Weights,
++    runner: run.Runner,
++    sides: [3]run.Runner.Side = undefined,
++    set: cuda.aot.Set = undefined,
++    o: block.Options,
++    rows: u32,
++    from: []const calls.Call,
++    /// `from` with every call issued by name turned into a glue step
++    calls: []calls.Call,
++
++    const ctx: abi.Context = @ptrFromInt(0x7070);
++
++    pub fn init(a: std.mem.Allocator, cs: []const calls.Call, o: block.Options, rows: u32) !*Rig {
++        Fake.reset(a);
++        const g = try a.create(Rig);
++        g.* = .{ .weights = .{ .gpa = a }, .o = o, .rows = rows, .from = cs, .calls = try a.dupe(calls.Call, cs), .runner = undefined };
++        const d = &g.driver;
++        d.func_name = null;
++        d.api.cuModuleGetFunction = Fake.function;
++        d.api.cuFuncGetAttribute = Fake.attribute;
++        d.api.cuFuncSetAttribute = Fake.setAttribute;
++        d.api.cuOccupancyMaxActiveBlocksPerMultiprocessor = Fake.occupancy;
++        d.api.cuLaunchKernel = Fake.plain;
++        d.api.cuLaunchKernelEx = Fake.ex;
++        d.api.cuMemsetD32Async = Fake.memset;
++        d.api.cuEventRecord = Fake.record;
++        d.api.cuStreamWaitEvent = Fake.wait;
++        g.set.variants = &.{};
++        try resolve(&g.kernels, d);
++        g.runner = .{ .gpa = a, .d = d, .stream = stream(d, .main), .kernels = &g.kernels, .triton = &g.set, .weights = &g.weights, .rows = rows, .scratch = .{ .d = d, .ptr = 1 << 44, .len = 64 << 20 } };
++        for (&g.sides, [_]Lane{ .side, .deferred, .prefetch }, 1..) |*x, l, i| x.* = .{ .stream = stream(d, l), .fork = .{ .d = d, .handle = @ptrFromInt(2 * i) }, .join = .{ .d = d, .handle = @ptrFromInt(2 * i + 1) } };
++        g.runner.br = &g.sides[0];
++        g.runner.dfr = &g.sides[1];
++        g.runner.l2pf = &g.sides[2];
++        g.runner.glue = .{ .ctx = g, .run = glue };
++        var next: u64 = 1;
++        for (g.calls) |*c| {
++            for (c.args) |x| try g.address(a, x.arg, &next);
++            if (!c.triton and !std.mem.startsWith(u8, c.name, "tf_dsv41_plain_bf16.")) continue;
++            c.triton = false;
++            c.glue = true;
++            c.name = "glue.named";
++        }
++        return g;
++    }
++
++    /// `issue` with the fake device's limits in force.
++    pub fn within(g: *Rig, comptime issue: fn (*Rig) anyerror!void) !void {
++        const was = cuda.launch.currentContext();
++        try cuda.launch.retainSharedOptin(ctx, 101_376);
++        cuda.launch.setCurrentContext(ctx);
++        defer {
++            cuda.launch.setCurrentContext(was);
++            _ = cuda.launch.releaseSharedOptin(ctx);
++        }
++        try issue(g);
++        if (Fake.failed) |e| return e;
++    }
++
++    fn labelled(g: *Rig) anyerror!void {
++        Fake.layer = -1;
++        for (g.calls, g.from) |*c, *f| {
++            if (layerOf(f.args)) |l| Fake.layer = l;
++            Fake.site = try siteOf(Fake.gpa, f);
++            try g.runner.issue(c);
++        }
++        try g.runner.join();
++    }
++
++    fn stream(d: *const cuda.Driver, l: Lane) cuda.Stream {
++        return .{ .d = d, .handle = @ptrFromInt(@backingInt(l)) };
++    }
++
++    /// Kernels.load's resolves for the served knobs, no image loaded.
++    fn resolve(k: *dk.Kernels, d: *const cuda.Driver) !void {
++        var m: [31]cuda.Module = undefined;
++        for (&m, 1..) |*x, i| x.* = .{ .d = d, .handle = @ptrFromInt(i) };
++        const optin = 101_376;
++        k.* = undefined;
++        k.kv_glue = try dk.kv_glue.Functions.resolve(m[27]);
++        k.exl3 = try dk.exl3.Functions.resolve(m[0], m[1], m[2], m[3], m[19], m[24], m[26], m[28], optin);
++        k.dense = try dk.dense.Functions.resolve(m[4], m[5], m[6]);
++        k.dense.lin2 = try dk.dense.Lin2.resolve(m[30], try dk.dense.lin2ModeWk("1", null, null));
++        k.ops = try dk.ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        k.sms = 48;
++        k.pfd_fp8_scratch = null;
++        k.plain_blas = null;
++        k.rel = null;
++    }
++
++    /// A fake address for every role an argument names: a terabyte each, so 16-byte alignment follows the offset.
++    fn address(g: *Rig, a: std.mem.Allocator, x: calls.Arg, next: *u64) !void {
++        switch (x) {
++            .t, .opaque_table => |y| switch (y.role) {
++                .buf => |b| {
++                    const e = try g.runner.addrs.getOrPut(a, b);
++                    if (!e.found_existing) {
++                        e.value_ptr.* = next.* << 40;
++                        next.* += 1;
++                    }
++                },
++                .weight => |b| {
++                    const e = try g.weights.map.getOrPut(a, b);
++                    if (!e.found_existing) {
++                        e.value_ptr.* = undefined;
++                        e.value_ptr.ptr = next.* << 40;
++                        next.* += 1;
++                    }
++                },
++                .empty => {},
++            },
++            .list => |l| for (l) |y| try g.address(a, y, next),
++            else => {},
++        }
++    }
++
++    fn exchange(r: *run.Runner, bytes: u64) void {
++        const n = @import("tp").mailbox.blocksFor(bytes);
++        Fake.put(.{ .lane = Fake.lane(r.stream.handle), .site = Fake.site, .layer = Fake.layer, .kernel = "tp_roce", .grid = .{ n, 1, 1 }, .threads = 512, .bytes = bytes });
++    }
++
++    /// The row window's glue (batch_graph.glueFn, forward_glue.zig), an exchange as one launch.
++    fn glue(p: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!void {
++        const g: *Rig = @ptrCast(@alignCast(p));
++        const step = c.name["glue.".len..];
++        const k = r.kernels.others(r.stream);
++        const D = 5120;
++        const W = g.o.world;
++        const R: usize = g.rows;
++        const host = 1 << 45; // the forward's own buffers: the send, gate and receive areas
++        if (std.mem.eql(u8, step, "named")) {
++            const f = &g.from[(@intFromPtr(c) - @intFromPtr(g.calls.ptr)) / @sizeOf(calls.Call)];
++            const v: [3]u32 = .{ @intCast(f.grid[0]), @intCast(f.grid[1]), @intCast(f.grid[2]) };
++            var h = std.hash.Wyhash.init(0);
++            hashValue(&h, f.args);
++            return Fake.put(.{ .lane = Fake.lane(r.stream.handle), .site = Fake.site, .layer = Fake.layer, .kernel = f.name, .grid = v, .args = h.final() });
++        }
++        if (try forward_glue.selectionGlue(k, r, c, step)) return;
++        if (std.mem.eql(u8, step, "positions")) return r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(c.args[2].arg.t), 0, R, r.stream.handle), "cuMemsetD32Async");
++        if (std.mem.eql(u8, step, "embed")) {
++            try k.embedSend(host, R, host, 0, 64640, D, host);
++            exchange(r, 2 * R * D);
++            return k.embedSum(try r.tensorAddr(c.args[1].arg.t), W, R, D, try r.tensorAddr(c.args[0].arg.t));
++        }
++        if (std.mem.eql(u8, step, "engram_rows")) {
++            const cols: usize = @intCast(@divExact(c.args[0].arg.t.shape[1], W));
++            try k.engramGate(host, 0, 0, host, 0, host, @intCast(2 * R * cols), 1, true);
++            exchange(r, 2 * R * cols);
++            return k.gatherCols(host, W, R, cols, try r.tensorAddr(c.args[0].arg.t));
++        }
++        if (std.mem.eql(u8, step, "engram_wkv_gather")) {
++            const part = c.args[0].arg.t;
++            const m: usize = @intCast(part.shape[0]);
++            const local: usize = @intCast(part.shape[1]);
++            exchange(r, 2 * m * local);
++            return k.gatherCols(host, W, m, local, try r.tensorAddr(c.args[2].arg.t));
++        }
++        if (std.mem.eql(u8, step, "exchange")) return exchange(r, 2 * forward_glue.numel(c.args[0].arg.t));
++        if (std.mem.eql(u8, step, "kit_weights")) return k.kitWeights(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), forward_glue.numel(c.args[0].arg.t));
++        if (std.mem.eql(u8, step, "kit_logits")) return k.kitLogits(try r.tensorAddr(c.args[0].arg.t), forward_glue.numel(c.args[0].arg.t));
++        std.debug.print("rows plan: no stand-in for glue step {s}\n", .{step});
++        return error.GlueNotBuilt;
++    }
++};
++
++/// Every launch of the window of `rows` rows whose last position is `last`, in the order the Runner issues them.
++pub fn window(a: std.mem.Allocator, w: *const block.Widths, o: block.Options, rows: u32, last: u64) ![]const Launch {
++    const g = try Rig.init(a, try program(a, w, o, rows, last), o, rows);
++    try g.within(Rig.labelled);
++    return Fake.out.items;
++}
++
++/// Every field and element of `x`, floats by their bits.
++fn hashValue(h: *std.hash.Wyhash, x: anytype) void {
++    switch (@typeInfo(@TypeOf(x))) {
++        .@"struct" => inline for (comptime std.meta.fieldNames(@TypeOf(x))) |n| hashValue(h, @field(x, n)),
++        .@"union" => switch (x) {
++            inline else => |v, tag| {
++                h.update(@tagName(tag));
++                hashValue(h, v);
++            },
++        },
++        .array, .pointer => for (x) |y| hashValue(h, y),
++        .void => {},
++        else => h.update(std.mem.asBytes(&x)),
++    }
++}
++
++fn roleOf(x: calls.Arg) ?[]const u8 {
++    return switch (x) {
++        .t, .opaque_table => |y| switch (y.role) {
++            .weight, .buf => |b| b,
++            .empty => null,
++        },
++        .list => |l| for (l) |y| {
++            if (roleOf(y)) |b| if (layerIn(b) != null) break b;
++        } else null,
++        else => null,
++    };
++}
++
++/// "L12.attn.wq_b" and "s.L12.attn.wq_b.lanes" -> 12
++fn layerIn(role: []const u8) ?i32 {
++    const b = if (std.mem.startsWith(u8, role, "s.")) role[2..] else role;
++    if (b.len < 2 or b[0] != 'L' or !std.ascii.isDigit(b[1])) return null;
++    const dot = std.mem.indexOfScalar(u8, b, '.') orelse return null;
++    return std.fmt.parseInt(i32, b[1..dot], 10) catch null;
++}
++
++fn layerOf(args: []const calls.Named) ?i32 {
++    for (args) |x| if (roleOf(x.arg)) |b| if (layerIn(b)) |l| return l;
++    return null;
++}
++
++/// The call's name and the first layer weight it names, the layer left out.
++fn siteOf(a: std.mem.Allocator, c: *const calls.Call) ![]const u8 {
++    for (c.args) |x| if (roleOf(x.arg)) |b| if (layerIn(b) != null) {
++        const s = if (std.mem.startsWith(u8, b, "s.")) b[2..] else b;
++        return std.fmt.allocPrint(a, "{s} {s}", .{ c.name, s[std.mem.indexOfScalar(u8, s, '.').? + 1 ..] });
++    };
++    return a.dupe(u8, c.name);
++}
++
++/// One line a launch: rank|rows|last|seq|lane|layer|site|kernel|grid|threads|shared|cluster|bytes|arguments' hash.
++pub fn main(init: std.process.Init) !void {
++    var out: std.Io.Writer.Allocating = .init(init.gpa);
++    defer out.deinit();
++    for (0..2) |rank| for ([_]u64{ 223, 96_000 }) |last| for (1..7) |rows| {
++        var arena = std.heap.ArenaAllocator.init(init.gpa);
++        defer arena.deinit();
++        const w = try widths(arena.allocator());
++        const ls = try window(arena.allocator(), &w, served(@intCast(rank)), @intCast(rows), last);
++        for (ls, 0..) |l, i| try out.writer.print("{d}|{d}|{d}|{d}|{t}|{d}|{s}|{s}|{d}x{d}x{d}|{d}|{d}|{d}|{d}|{x}\n", .{ rank, rows, last, i, l.lane, l.layer, l.site, l.kernel, l.grid[0], l.grid[1], l.grid[2], l.threads, l.shared, l.cluster, l.bytes, l.args });
++    };
++    try std.Io.File.stdout().writeStreamingAll(init.io, out.written());
++}
+diff --git a/zig/src/families/deepseek_v41/rows_plan_test.zig b/zig/src/families/deepseek_v41/rows_plan_test.zig
+new file mode 100644
+index 00000000..7d46ac5e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/rows_plan_test.zig
+@@ -0,0 +1,252 @@
++//! rows_plan.zig's launch lists compared: row counts, ranks, TF_DSV41_ROUTER_R4_WARPS and a window timed call by call.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const dk = @import("dsv41_kernels");
++const abi = cuda.abi;
++const plan = @import("rows_plan.zig");
++const Fake = plan.Fake;
++const Lane = plan.Lane;
++const Launch = plan.Launch;
++const Rig = plan.Rig;
++const served = plan.served;
++const window = plan.window;
++const t = std.testing;
++const serve_knobs = @import("serve_knobs.zig");
++const router = "tf_dsv41_router_gemv_v2.route ";
++const attention = "tf_dsv41_attn_cuda_v1.attn ";
++
++test "rows plan: windows of 1 to 5 rows are one list of launches on both ranks, the router and attention alone recut" {
++    for ([_]u64{ 223, 96_000 }) |last| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const w = try plan.widths(a);
++        var by: [5][]const Launch = undefined;
++        for (&by, 1..) |*l, rows| {
++            l.* = try window(a, &w, served(0), @intCast(rows), last);
++            const peer = try window(a, &w, served(1), @intCast(rows), last);
++            try t.expectEqual(l.len, peer.len);
++            for (l.*, peer) |x, y| {
++                var same = y;
++                same.args = x.args; // each rank's own offsets
++                try t.expect(x.eql(same));
++            }
++        }
++        var counts: [5][3]usize = @splat(@splat(0)); // routers of 96 blocks, the attentions' cluster sizes, exchange blocks
++        for (by, &counts) |l, *n| {
++            try t.expectEqual(by[0].len, l.len);
++            for (by[0], l) |one, x| {
++                try t.expect(one.at(x));
++                const recut = !std.mem.eql(u8, one.kernel, x.kernel) or one.threads != x.threads or one.cluster != x.cluster;
++                try t.expect(!recut or std.mem.startsWith(u8, x.site, router) or std.mem.startsWith(u8, x.site, attention));
++                if (std.mem.startsWith(u8, x.site, router)) n[0] += @intFromBool(x.grid[0] == 96);
++                if (std.mem.startsWith(u8, x.site, attention)) n[1] += x.cluster;
++                if (std.mem.eql(u8, x.site, "glue.exchange")) n[2] += x.grid[0];
++            }
++        }
++        try t.expectEqual([5][3]usize{ .{ 40, 160, 80 }, .{ 40, 84, 160 }, .{ 40, 40, 160 }, .{ 0, 40, 320 }, .{ 0, 40, 320 } }, counts);
++    }
++}
++
++test "rows plan: TF_DSV41_ROUTER_R4_WARPS recuts the 40 routers of a 4-row window, every other launch and argument stays" {
++    for (0..2) |rank| for (1..7) |rows| {
++        var arena = std.heap.ArenaAllocator.init(t.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        const w = try plan.widths(a);
++        const before = try window(a, &w, served(@intCast(rank)), @intCast(rows), 96_000);
++        for ([_]u8{ 8, 4, 2 }) |warps| {
++            var opt = served(@intCast(rank));
++            opt.router_r4_warps = warps;
++            const after = try window(a, &w, opt, @intCast(rows), 96_000);
++            try t.expectEqual(before.len, after.len);
++            var moved: usize = 0;
++            for (before, after) |x, y| {
++                if (x.eql(y)) continue;
++                moved += 1;
++                var want = x;
++                want.kernel = switch (warps) {
++                    4 => dk.ops.rg.narrowSymbol(4, 4),
++                    2 => dk.ops.rg.narrowSymbol(4, 2),
++                    else => return error.TestUnexpectedResult,
++                };
++                want.grid = .{ 384 / @as(u32, warps), 1, 1 };
++                want.threads = 32 * @as(u32, warps);
++                try t.expect(want.eql(y));
++                try t.expect(std.mem.startsWith(u8, x.site, router));
++            }
++            try t.expectEqual(@as(usize, if (rows == 4 and warps != 8) 40 else 0), moved);
++        }
++    };
++    const FakeEnv = struct {
++        var val: ?[]const u8 = null;
++        fn get(name: []const u8) ?[]const u8 {
++            return if (std.mem.eql(u8, name, "TF_DSV41_ROUTER_R4_WARPS")) val else null;
++        }
++    };
++    for ([_]?[]const u8{ null, "", " ", "0", "8" }) |v| {
++        FakeEnv.val = v;
++        try t.expectEqual(@as(u8, 8), try serve_knobs.routerR4Warps(&FakeEnv.get));
++    }
++    FakeEnv.val = "4";
++    try t.expectEqual(@as(u8, 4), try serve_knobs.routerR4Warps(&FakeEnv.get));
++    FakeEnv.val = "2";
++    try t.expectEqual(@as(u8, 2), try serve_knobs.routerR4Warps(&FakeEnv.get));
++    for ([_][]const u8{ "1", "3", "6", "16", "bad" }) |bad| {
++        FakeEnv.val = bad;
++        try t.expectError(error.InvalidEnvironment, serve_knobs.routerR4Warps(&FakeEnv.get));
++    }
++}
++
++/// The device's clock for a timed window: a millisecond a launch, read by the events the profile makes.
++const Clock = struct {
++    const first = 1000; // the profile's events; the Runner's own forks and joins are below
++    var made: usize = 0;
++    var at: [4096]f32 = undefined;
++    var host: [4096]u8 align(16) = undefined;
++    var copies: i32 = 0;
++
++    fn create(e: *abi.Event, _: c_uint) callconv(.c) abi.Result {
++        e.* = @ptrFromInt(first + made);
++        made += 1;
++        return if (made <= at.len) abi.success else 1;
++    }
++    fn record(e: abi.Event, s: abi.Stream) callconv(.c) abi.Result {
++        const i = @intFromPtr(e.?);
++        if (i >= first) at[i - first] = @floatFromInt(Fake.out.items.len);
++        return Fake.record(e, s);
++    }
++    fn elapsed(ms: *f32, a: abi.Event, b: abi.Event) callconv(.c) abi.Result {
++        ms.* = at[@intFromPtr(b.?) - first] - at[@intFromPtr(a.?) - first];
++        return abi.success;
++    }
++    fn synchronize(_: abi.Stream) callconv(.c) abi.Result {
++        return abi.success;
++    }
++    fn alloc(p: *?*anyopaque, _: usize, _: c_uint) callconv(.c) abi.Result {
++        p.* = &host;
++        return abi.success;
++    }
++    fn free(_: ?*anyopaque) callconv(.c) abi.Result {
++        return abi.success;
++    }
++    fn copy(to: ?*anyopaque, _: abi.DevicePtr, n: usize, s: abi.Stream) callconv(.c) abi.Result {
++        if (n != 4) return 1;
++        copies += 1;
++        @as(*i32, @ptrCast(@alignCast(to.?))).* = copies;
++        Fake.op(.{ .copy = Fake.lane(s) });
++        return abi.success;
++    }
++};
++
++test "rows plan: a timed window makes the same launches on the same streams, each call alone between two events there" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try plan.widths(a);
++    const cs = try plan.program(a, &w, served(0), 3, 96_000);
++    const issue = struct {
++        fn plain(g: *Rig) anyerror!void {
++            try g.runner.window(g.calls);
++        }
++        fn timed(g: *Rig) anyerror!void {
++            try g.runner.timedWindow(g.calls);
++        }
++    };
++    try (try Rig.init(a, cs, served(0), 3)).within(issue.plain);
++    const want = Fake.out.items;
++    const order = Fake.ops.items;
++
++    const g = try Rig.init(a, cs, served(0), 3);
++    g.driver.api.cuEventCreate = Clock.create;
++    g.driver.api.cuEventRecord = Clock.record;
++    g.driver.api.cuEventElapsedTime = Clock.elapsed;
++    g.driver.api.cuStreamSynchronize = Clock.synchronize;
++    g.driver.api.cuMemHostAlloc = Clock.alloc;
++    g.driver.api.cuMemFreeHost = Clock.free;
++    g.driver.api.cuMemcpyDtoHAsync_v2 = Clock.copy;
++    var p: @import("profile.zig").Profile = .{ .gpa = a, .d = &g.driver, .path = "", .rows = .{}, .row_table = .{ .samples_per_row = 3 }, .skip_prefill = true };
++    g.runner.prof = p.timer();
++    // first-mode skip_prefill ignores prefill segments without recording events or touching row_windows/row_table
++    p.beginPrefill();
++    try p.before(g.runner.stream, &g.calls[0]);
++    try p.after(g.runner.stream);
++    try p.end(g.runner.stream);
++    try p.prefillRows(512, 0, false);
++    try t.expectEqual(@as(u64, 0), p.pf.windows);
++    try t.expectEqual(@as(u64, 0), p.pf.rows);
++
++    p.rowWindow(3, 1, 96_000);
++    try g.within(issue.timed);
++    try t.expectEqual(want.len, Fake.out.items.len);
++    for (want, Fake.out.items) |x, y| try t.expect(x.eql(y));
++
++    // without the profile's own events and copies it is the plain window, operation for operation
++    var open: ?Lane = null;
++    var i: usize = 0;
++    for (Fake.ops.items) |x| {
++        switch (x) {
++            .record => |e| if (e.event >= Clock.first) {
++                if (open) |l| try t.expectEqual(l, e.lane);
++                open = if (open == null) e.lane else null;
++                continue;
++            } else try t.expect(open == null),
++            .launch => |l| try t.expectEqual(l, open.?),
++            .wait => try t.expect(open == null),
++            .copy => |l| {
++                try t.expect(open == null and l == .main);
++                continue;
++            },
++        }
++        try t.expectEqual(order[i], x);
++        i += 1;
++    }
++    try t.expectEqual(order.len, i);
++    try t.expectEqual(Lane.main, open.?); // the window's last event
++
++    const l = &p.rows.?;
++    const x = l.windows.items[0];
++    try t.expectEqual(@as(u32, 3), x.rows);
++    try t.expectEqual(@as(u64, 96_000), x.last);
++    try t.expectEqual(want.len * std.time.ns_per_ms, x.span_ns);
++    try t.expectEqual(@as(usize, 40), x.experts.len);
++    for (x.experts, 1..) |n, layer| try t.expectEqual(@as(i32, @intCast(layer)), n);
++    var sum: u64 = 0;
++    for (x.ns) |n| sum += n;
++    try t.expectEqual(x.span_ns, sum);
++    try t.expectEqual(40 * std.time.ns_per_ms, x.ns[l.sites.getIndex("tf_dsv41_router_gemv_v2.route moe.gate").?]);
++
++    // an unarmed eager window (TF_DSV41_GRAPHS=0 non-due) must not copy experts or append to row_windows/row_table
++    const copies_before = Clock.copies;
++    try g.within(issue.timed);
++    try t.expectEqual(copies_before, Clock.copies);
++    try t.expectEqual(@as(usize, 1), l.windows.items.len);
++    try t.expectEqual(@as(u64, 1), p.row_table.?.rows[3].windows);
++
++    // 4-row window with router_r4_warps=4 populates row_windows and row_table step_totals_ms ("3->4") as valid JSON
++    var opt4 = served(0);
++    opt4.router_r4_warps = 4;
++    const cs4 = try plan.program(a, &w, opt4, 4, 96_000);
++    const g4 = try Rig.init(a, cs4, opt4, 4);
++    g4.driver.api.cuEventCreate = Clock.create;
++    g4.driver.api.cuEventRecord = Clock.record;
++    g4.driver.api.cuEventElapsedTime = Clock.elapsed;
++    g4.driver.api.cuStreamSynchronize = Clock.synchronize;
++    g4.driver.api.cuMemHostAlloc = Clock.alloc;
++    g4.driver.api.cuMemFreeHost = Clock.free;
++    g4.driver.api.cuMemcpyDtoHAsync_v2 = Clock.copy;
++    g4.runner.prof = p.timer();
++    p.rowWindow(4, 1, 96_000);
++    try g4.within(issue.timed);
++    try t.expectEqual(@as(usize, 2), l.windows.items.len);
++    try t.expectEqual(@as(u64, 1), p.row_table.?.rows[4].windows);
++    var out_json: std.Io.Writer.Allocating = .init(a);
++    try p.write(&out_json.writer);
++    const parsed = try std.json.parseFromSlice(std.json.Value, a, out_json.written(), .{});
++    const root = parsed.value.object;
++    try t.expectEqual(@as(usize, 2), root.get("row_windows").?.object.get("windows").?.array.items.len);
++    const rt = root.get("row_table").?.object;
++    try t.expectEqual(@as(i64, 3), rt.get("samples_per_row").?.integer);
++    try t.expect(rt.get("step_totals_ms").?.object.get("3->4") != null);
++}
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7fb7c1ff..59826178 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -20,6 +20,8 @@ pub const Timer = struct {
+         prefillRows: *const fn (ptr: *anyopaque, rows: u64, start: u64, tail: bool) anyerror!void,
+         before: *const fn (ptr: *anyopaque, s: cuda.Stream, c: *const calls.Call) anyerror!void,
+         after: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
++        rowWindow: *const fn (ptr: *anyopaque, rows: u32, writers: u32, last: u64) void,
++        experts: *const fn (ptr: *anyopaque, s: cuda.Stream, count: u64) anyerror!void,
+         end: *const fn (ptr: *anyopaque, s: cuda.Stream) anyerror!void,
+         close: *const fn (ptr: *anyopaque, io: std.Io) void,
+     };
+@@ -39,6 +41,12 @@ pub const Timer = struct {
+     pub fn after(t: Timer, s: cuda.Stream) !void {
+         return t.vtable.after(t.ptr, s);
+     }
++    pub fn rowWindow(t: Timer, rows: u32, writers: u32, last: u64) void {
++        t.vtable.rowWindow(t.ptr, rows, writers, last);
++    }
++    pub fn experts(t: Timer, s: cuda.Stream, count: u64) !void {
++        return t.vtable.experts(t.ptr, s, count);
++    }
+     pub fn end(t: Timer, s: cuda.Stream) !void {
+         return t.vtable.end(t.ptr, s);
+     }
+@@ -62,6 +70,8 @@ pub const Runner = struct {
+     glue: ?Glue = null,
+     /// TF_DSV41_PROFILE: the eager decode windows' calls timed (profile.zig's Profile, set at engine open)
+     prof: ?Timer = null,
++    /// `prof` while timedWindow issues: issueOn puts each call between two events of the stream it runs on
++    timing: ?Timer = null,
+     /// TF_DSV41_L2PF (l2pf.zig): L2 prefetch launches on a side stream forked at their site; null: skipped
+     l2pf: ?*Side = null,
+     /// rows of the window being issued (0: unknown): a window wider than `Side.rows` skips every prefetch site
+@@ -321,6 +331,15 @@ pub const Runner = struct {
+     }
+ 
+     fn issueOn(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
++        const t = r.timing orelse return r.launch(stream, c, scratch_buf);
++        try t.before(stream, c);
++        try r.launch(stream, c, scratch_buf);
++        try t.after(stream);
++        // a layer's down launch is the last to read its distinct experts' count: kept before the next router's
++        if (std.mem.eql(u8, c.name, "tf_dsv41_x3ld_epi_v1.down")) if (r.addressOf("s.ex.count")) |n| try t.experts(stream, n);
++    }
++
++    fn launch(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
+         if (c.glue) {
+             const g = r.glue orelse return error.NoGlue;
+             return g.run(g.ctx, r, c);
+@@ -406,11 +425,11 @@ pub const Runner = struct {
+         p.begin();
+         errdefer r.dropForks();
+         const mark = r.markAt(cs);
++        r.timing = p;
++        defer r.timing = null;
+         for (cs, 0..) |*c, i| {
+-            try p.before(r.stream, c);
+             try r.issue(c);
+             if (i == mark) try r.recordMark(c);
+-            try p.after(r.stream);
+         }
+         try r.join();
+         try p.end(r.stream);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 1c2e22ff..67618003 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -355,6 +355,9 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE_FEW")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE_FEW\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ROUTER_ROUND")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_ROUND\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ROUTER_MATCH")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_MATCH\x00");
++        // windows timed one by one, or another router block at 4 rows, measure another table than the served one
++        hashSet(&h, "PROFILE_ROWS=", env.Process.get(.{}, "TF_DSV41_PROFILE_ROWS"), "0", "");
++        hashSet(&h, "ROUTER_R4_WARPS=", env.Process.get(.{}, "TF_DSV41_ROUTER_R4_WARPS"), "8", "0");
+         if (env.Process.get(.{}, "TF_DSV41_MARKOV_SNAKE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("MARKOV_SNAKE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_DRAFT_SPLIT2_R5")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("DRAFT_SPLIT2_R5\x00");
+         if (env.Process.get(.{}, "TF_DSV41_GM_ROT_VEC")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("GM_ROT_VEC\x00");
+@@ -365,6 +368,15 @@ pub const Served = struct {
+         return if (id == 0) 1 else id;
+     }
+ 
++    /// A setting in the calibration's id; unset, blank or its default, the id stays what it was without the setting.
++    fn hashSet(h: *std.crypto.hash.sha2.Sha256, label: []const u8, raw: ?[]const u8, default: []const u8, alt_default: []const u8) void {
++        const v = std.mem.trim(u8, raw orelse return, " \t\r\n");
++        if (v.len == 0 or std.mem.eql(u8, v, default) or (alt_default.len > 0 and std.mem.eql(u8, v, alt_default))) return;
++        h.update(label);
++        h.update(v);
++        h.update("\x00");
++    }
++
+     fn syncStream(ctx: *anyopaque) anyerror!void {
+         const m: *model.Model = @ptrCast(@alignCast(ctx));
+         try m.stream.synchronize();
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index fd1ae663..68e22201 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -235,3 +235,9 @@ pub fn env(name: []const u8) ?[]const u8 {
+ pub fn searchFirst(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_SEARCH_FIRST", get("TF_DSV41_SEARCH_FIRST"), false);
+ }
++
++/// TF_DSV41_ROUTER_R4_WARPS (0 or 8 default, or 4 / 2): narrow_kernel warps a block at 4 rows (the same bits).
++pub fn routerR4Warps(get: Get) !u8 {
++    const w = try @import("sys").environment.value(u32, "TF_DSV41_ROUTER_R4_WARPS", get("TF_DSV41_ROUTER_R4_WARPS"), 8);
++    return if (w == 0) 8 else @intCast(w);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 9956474f..fa462c0c 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -38,6 +38,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
++    f.opts.router_r4_warps = try pk.routerR4Warps(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+     f.opts.cuda_fuse_dec = try cudaFuseDec(&env);
+     // GB10 L2PF knobs: propagate default & per-site budgets, pacing, delay, site mask, late engram .x, and F2 stripes
+@@ -166,6 +167,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     const log = std.log.scoped(.dsv41);
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
++    if (f.opts.router_r4_warps != 8) log.info("router 4-row narrow warps/CTA: {d} (TF_DSV41_ROUTER_R4_WARPS)", .{f.opts.router_r4_warps});
+     log.info("Engram CUDA fuse_dec: {s}", .{if (f.opts.cuda_fuse_dec) "on" else "off"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
+     if (f.opts.short_idx_skip) log.info("short-context indexer skip: visible-prefix iota_vis when end <= ratio * index_topk (TF_DSV41_SHORT_IDX_SKIP)", .{});
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index cb8fb7d1..77f2726b 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -10,6 +10,12 @@ pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ pub fn imageWire(images: bool, bias: bool) [2]i64 {
+     return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
+ }
++
++/// `wire` with TF_DSV41_PROFILE_ROWS code at bit 8 and 8 - TF_DSV41_ROUTER_R4_WARPS at bit 40; unset, `wire` itself.
++pub fn withRows(wire: [2]i64, rows_code: u32, warps: u32) [2]i64 {
++    const w: u32 = if (warps == 0) 8 else warps;
++    return .{ wire[0], wire[1] | @as(i64, rows_code) << 8 | @as(i64, 8 - w) << 40 };
++}
+ const timeout_ns = 5 * std.time.ns_per_s;
+ 
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+@@ -125,3 +131,51 @@ test "session protocol: ranks with different image settings both refuse; the sam
+         for (result) |err| try t.expectEqual(expected, err);
+     }
+ }
++
++/// What two ranks over real plan sockets get from `agree` on their frames.
++fn agreed(mine: [2]i64, other: [2]i64) ![2]?anyerror {
++    const listener = try tp.bootstrap.testListener();
++    defer tp.sock.close(listener.fd);
++    const deadline = tp.sock.nowNs() + timeout_ns;
++    const follower_fd = try tp.sock.connect("localhost", listener.port, deadline);
++    const root_fd = try tp.sock.accept(listener.fd, deadline);
++    var root_fds: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
++    var follower_fds = root_fds;
++    root_fds[1] = root_fd;
++    follower_fds[0] = follower_fd;
++    var root = tp.planlink.PlanLink.init(0, 2, root_fds);
++    defer root.close();
++    var follower = tp.planlink.PlanLink.init(1, 2, follower_fds);
++    defer follower.close();
++    var result: [2]?anyerror = .{ null, null };
++    const thread = try std.Thread.spawn(.{}, run, .{ &follower, other, &result[1] });
++    run(&root, mine, &result[0]);
++    thread.join();
++    return result;
++}
++
++test "session protocol: ranks with different row settings both refuse; unset, the image frame goes out as it was" {
++    const t = std.testing;
++    const pw = @import("profile_windows.zig");
++    const image = imageWire(true, false);
++    try t.expectEqual(image, withRows(image, 0, 8));
++    try t.expectEqual(image, withRows(image, 0, 0));
++    const first3 = (pw.Mode{ .first = 3 }).code();
++    const first5 = (pw.Mode{ .first = 5 }).code();
++    const mine = withRows(image, 1024, 2);
++    try t.expectEqual([2]?anyerror{ null, null }, try agreed(mine, withRows(image, 1024, 2)));
++    try t.expectEqual([2]?anyerror{ null, null }, try agreed(withRows(image, first3, 4), withRows(image, first3, 4)));
++    const refused = [2]?anyerror{ error.SessionProtocolMismatch, error.SessionProtocolMismatch };
++    for ([_][2]i64{
++        image,
++        withRows(image, 1023, 2),
++        withRows(image, first3, 2),
++        withRows(image, first5, 2),
++        withRows(image, 1024, 4),
++        withRows(image, 1024, 8),
++        withRows(image, 0, 2),
++        withRows(imageWire(true, true), 1024, 2),
++    }) |other|
++        try t.expectEqual(refused, try agreed(mine, other));
++    try t.expectEqual(refused, try agreed(withRows(image, first3, 8), withRows(image, first5, 8)));
++}
+diff --git a/zig/src/families/deepseek_v41/state_test.zig b/zig/src/families/deepseek_v41/state_test.zig
+index 4760959b..c2c919e4 100644
+--- a/zig/src/families/deepseek_v41/state_test.zig
++++ b/zig/src/families/deepseek_v41/state_test.zig
+@@ -22,7 +22,10 @@ test {
+     _ = @import("kv_glue_emit_test.zig");
+     _ = @import("pf4k_test.zig");
+     _ = @import("profile_rows.zig");
++    _ = @import("profile_row_table.zig");
++    _ = @import("profile_windows.zig");
+     _ = @import("profile.zig");
++    _ = @import("router_r4_test.zig");
+     _ = @import("pftbo_test.zig");
+     _ = @import("pfovl_test.zig");
+     _ = @import("streamrb_test.zig");
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index f7cce91f..e0de2cea 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -383,10 +383,8 @@ pub fn parse(name: []const u8, raw: ?[]const u8) Error!?u64 {
+     }
+     const text = std.mem.trim(u8, raw_text, r.trim);
+     if (r.first_digit and (text[0] < '0' or text[0] > '9')) return error.InvalidEnvironment;
+-    if (r.kind == .word) {
+-        for (r.words, 0..) |v, i| if (words.equal(r, text, v)) return if (r.word_values.len == 0) i else r.word_values[i];
+-        return r.word_fallback orelse error.InvalidEnvironment;
+-    }
++    if (r.kind == .word) return try words.wordValue(r, text);
++    if (r.kind == .u32 and r.words.len == 1) if (try words.prefixCount(r, text)) |v| return v;
+     if (r.kind == .word_set) return try words.wordSet(r, text);
+     if (r.kind == .pair) {
+         var it = std.mem.tokenizeScalar(u8, text, ',');
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index e41bb29b..a4358921 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -126,7 +126,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_HYBRID_CONTAINS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_SPEC_DRAFT", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+             .{ .name = "TF_DSV41_SPEC_NUCLEUS", .scope = .dsv41, .kind = .toggle, .trim = " \t\r\n", .no_word = false, .yes_word = false, .forms = "0, 1, on, off, true or false (any case)" },
+-            .{ .name = "TF_DSV41_DEPTH", .scope = .dsv41, .kind = .word, .words = &.{ "cost", "static" }, .fold = true, .trim = " \t\r\n", .forms = "cost or static" },
++            .{ .name = "TF_DSV41_DEPTH", .scope = .dsv41, .kind = .word, .words = &.{ "cost", "static", "shuffled" }, .fold = true, .trim = " \t\r\n", .forms = "cost, static or shuffled" },
+             .{ .name = "TF_DSV41_DRAFT_DEPTH", .scope = .dsv41, .kind = .size, .max = 15, .trim = " \t\r\n", .forms = "a whole count 0..15 (default 5 cost / 3 static)" },
+             .{ .name = "TF_DSV41_DEPTH_JOINT", .scope = .dsv41, .kind = .word, .words = &.{ "0", "off", "false", "1", "on", "true", "2" }, .word_values = &.{ 0, 0, 0, 1, 1, 1, 2 }, .fold = true, .trim = " \t\r\n", .forms = "0 or off or false or 1 or on or true or 2" },
+             .{ .name = "TF_DSV41_DEPTH_FAIR", .scope = .dsv41, .kind = .real, .max = 4, .trim = " \t\r\n", .forms = "a finite number from 0 to 4 (default existing fair term)" },
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a4b9cca8..7616ce1b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -109,6 +109,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_WRITE_FEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_ROUND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_MATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ROUTER_R4_WARPS", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 2, 4, 8 }, .forms = "0 (default: 8 warps), 2, 4 or 8 warps a block" },
++    .{ .name = "TF_DSV41_PROFILE_ROWS", .scope = .dsv41, .kind = .u32, .max = 1024, .words = &.{"first"}, .fold = true, .trim = " \t\r\n", .forms = "0 (off), 1..1024 (every n-th window), or first / first:1..64 (first k windows per row count 1..16; needs TF_DSV41_PROFILE)" },
+     .{ .name = "TF_DSV41_MARKOV_SNAKE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_SPLIT2_R5", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_ROT_VEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/platform/environment_words.zig b/zig/src/platform/environment_words.zig
+index b69b4ac8..d364cda3 100644
+--- a/zig/src/platform/environment_words.zig
++++ b/zig/src/platform/environment_words.zig
+@@ -7,6 +7,25 @@ pub fn equal(r: Rule, a: []const u8, b: []const u8) bool {
+     return if (r.fold or r.ignore_case) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
+ }
+ 
++pub fn wordValue(r: Rule, text: []const u8) Error!u64 {
++    for (r.words, 0..) |v, i| if (equal(r, text, v)) return if (r.word_values.len == 0) i else r.word_values[i];
++    return r.word_fallback orelse error.InvalidEnvironment;
++}
++
++/// A `.u32` rule with one word prefix (e.g. "first" or "first:1..64") encodes `(1 << 16) | k`; else null for parseInt.
++pub fn prefixCount(r: Rule, text: []const u8) Error!?u64 {
++    const p = r.words[0];
++    if (equal(r, text, p)) return (1 << 16) | 3;
++    if (text.len > p.len and text[p.len] == ':' and equal(r, text[0..p.len], p)) {
++        const rest = text[p.len + 1 ..];
++        if (rest.len == 0 or rest[0] < '0' or rest[0] > '9') return error.InvalidEnvironment;
++        const k = std.fmt.parseInt(u32, rest, 10) catch return error.InvalidEnvironment;
++        if (k < 1 or k > 64) return error.InvalidEnvironment;
++        return (@as(u64, 1) << 16) | k;
++    }
++    return null;
++}
++
+ pub fn wordSet(r: Rule, text: []const u8) Error!u64 {
+     if (r.set_switch) {
+         if (std.mem.eql(u8, text, "0")) return 0;

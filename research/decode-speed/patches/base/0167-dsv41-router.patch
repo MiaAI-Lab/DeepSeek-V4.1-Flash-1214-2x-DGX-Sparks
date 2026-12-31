@@ -1,0 +1,341 @@
+Subject: [PATCH] dsv41 0167 Group small routes within one warp and tile the 9 to 16 row router
+
+Adapted for the Spark 1214 TP2 recipe. Changes include opt-in dispatch,
+validation and integration with the pinned TensorFold tree.
+
+Sources and design references
+PLI Labs https://github.com/ProprietaryLegal/MegaSpeed-Honeypot-DeepSeek-V4.1-Flash-1214-EXL3-2xDGX-Spark-TP2/blob/e11724004f26c1e15cebb565368796c858b4a8b3/patches/engine/0238-dsv41-0238-tf-dsv41-router-round-the-router-of-a-wri.patch
+PenK1nG v070 (design only) https://github.com/PenK1nG/DeepSeek-V4.1-Flash-1214-2x-DGX-Spark/tree/8cea1487523c793fed6872cadfa13d5be28fc8c2
+
+Controls
+  TF_DSV41_ROUTER_ROUND
+  TF_DSV41_ROUTER_MATCH
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 8307303c..d0f4f02a 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -217,9 +217,22 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+     const int n = a.R * a.slots, GE = a.GE, lane = tid & 31, warp = tid >> 5;
+     for (int e = tid; e < GE; e += T) gc[e] = 0;
+     __syncthreads();
+-    for (int i = tid; i < n; i += T) {
+-        const int e = psh[i];
+-        if (e >= 0 && e < GE) atomicAdd(gc + e, 1);
++    // All lanes of warp zero participate, including masked and padding
++    // lanes. Invalid IDs never update counts or member addresses.
++    const bool small = a.group == 2 && n <= 32;
++    int small_rank = 0;
++    if (small) {
++        if (warp == 0) {
++            const int e = lane < n ? psh[lane] : -1;
++            const unsigned peers = __match_any_sync(0xffffffffu, e);
++            small_rank = __popc(peers & ((1u << lane) - 1u));
++            if (e >= 0 && e < GE && small_rank == 0) gc[e] = __popc(peers);
++        }
++    } else {
++        for (int i = tid; i < n; i += T) {
++            const int e = psh[i];
++            if (e >= 0 && e < GE) atomicAdd(gc + e, 1);
++        }
+     }
+     __syncthreads();
+     const int sh_e = GE - 1;
+@@ -262,8 +275,8 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+     for (int i = tid; i < n; i += T) {               // rank of pick i among its expert's picks: row order
+         const int e = psh[i];
+         if (e < 0 || e >= GE) continue;
+-        int rank = 0;
+-        for (int q = 0; q < i; ++q) rank += psh[q] == e;
++        int rank = small_rank;
++        if (!small) for (int q = 0; q < i; ++q) rank += psh[q] == e;
+         if (rank < a.maxm) a.gmem[(size_t)gpl[e] * a.maxm + rank] = (i / a.slots) * 32 + i % a.slots;
+     }
+     for (int q = tid; q < ntotal * a.maxm; q += T)
+@@ -387,6 +400,7 @@ __global__ void __launch_bounds__(NW * 32) gemv_kernel(const Args a) {
+ }
+ 
+ #include "router_narrow.cuh"
++#include "router_round.cuh"
+ 
+ template <int RT, int NW>
+ cudaError_t launch_narrow(const Args& a, cudaStream_t stream) {
+@@ -559,6 +573,7 @@ template __global__ void dsv41_rg::narrow_kernel<6, 8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::round_kernel<8, 4>(const dsv41_rg::Args);
+ 
+ // 0112 (TF_DSV41_PF_ROUTER_TC): select top-K (and optional prune) from precomputed fp32 logits (1 warp/row, 8 rows/CTA).
+ extern "C" __global__ void __launch_bounds__(256)
+diff --git a/zig/kernels/cuda/deepseek_v41/router_round.cuh b/zig/kernels/cuda/deepseek_v41/router_round.cuh
+new file mode 100644
+index 00000000..f2b857c1
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/router_round.cuh
+@@ -0,0 +1,89 @@
++// router_gemv.cu's kernel for a writing round of 9 to 16 rows (TF_DSV41_ROUTER_ROUND), inside namespace dsv41_rg: narrow_kernel's bytes, sooner.
++#pragma once
++// From 9 rows on narrow_kernel runs blocks of 2 warps that read x through the L1 for every sum, and its last block picks all rows'
++// experts with 2 warps. Here one row tile holds the whole round (a.R <= 2 RW) and a block has 16 warps for 8 experts: two row halves
++// of RW rows read the same gate row, the second from the L1. x is staged in shared memory a chunk ahead, RG rows' chains run side by
++// side, and 16 warps pick 16 rows' experts in one pass. Every logit keeps its 32 chains, their order and the butterfly, so its bytes.
++// For fused rounds only: a.select and a.group set, so a.lg takes sqrt(softplus(logit)) as narrow_kernel leaves it there.
++// the gate through the L1, since both row halves read it; it is the first to leave the L2
++__device__ __forceinline__ uint4 ld_gate(const uint4* p, uint64_t pol) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint4 r;
++    asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(pol));
++    return r;
++#else
++    (void)pol;
++    return __ldg(p);
++#endif
++}
++
++template <int RW, int RG>
++__global__ void __launch_bounds__(512) round_kernel(const Args a) {
++    constexpr int NW = 16, WR = 2, RT = WR * RW, T = NW * 32, PD = 4, XU = RT * CK / 8, XT = (XU + T - 1) / T;
++    union Smem { uint16_t xsh[2][RT][CK]; int tail_sh[GROUP_INTS + NW]; };
++    __shared__ __align__(16) Smem smem;
++    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, r0 = blockIdx.y * RT, nr = min(RT, a.R - r0), rw = warp % WR * RW, e = blockIdx.x * (NW / WR) + warp / WR;
++    const bool live = e < a.E;
++    const uint16_t* wrow = a.w + (size_t)(live ? e : 0) * D + (size_t)lane * 8;
++    const uint64_t pol = tf_common::ld_nc_evict_pol();
++    float bias_warm = 0.0f;
++    if (lane == 0 && live) bias_warm = __ldg(a.bias + e);
++    auto wload = [&](int j, uint4& d) { d = live ? ld_gate(reinterpret_cast<const uint4*>(wrow + (size_t)j * 256), pol) : make_uint4(0u, 0u, 0u, 0u); };
++    auto xload = [&](int c, uint4 (&xr)[XT]) {
++#pragma unroll
++        for (int q = 0; q < XT; ++q) {
++            const int u = tid + T * q, row = u / (CK / 8), col = (u % (CK / 8)) * 8;
++            xr[q] = make_uint4(0u, 0u, 0u, 0u);
++            if (u < XU && row < nr) xr[q] = __ldg(reinterpret_cast<const uint4*>(a.x + (size_t)(r0 + row) * a.xs + c * CK + col));
++        }
++    };
++    auto xstore = [&](int b, const uint4 (&xr)[XT]) {
++#pragma unroll
++        for (int q = 0; q < XT; ++q) {
++            const int u = tid + T * q;
++            if (u < XU) *reinterpret_cast<uint4*>(&smem.xsh[b][u / (CK / 8)][(u % (CK / 8)) * 8]) = xr[q];
++        }
++    };
++    uint4 wr[PD], xr[XT], xq[XT];
++#pragma unroll
++    for (int j = 0; j < PD; ++j) wload(j, wr[j]);
++    float acc[RW];
++#pragma unroll
++    for (int r = 0; r < RW; ++r) acc[r] = 0.0f;
++    xload(0, xr); xload(1, xq); xstore(0, xr); xstore(1, xq);
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < NV; ++j) {
++        const int c = j / JC, jj = j % JC;
++        if (jj == 0 && c + 2 < NC) xload(c + 2, xr);
++        float wf[8];
++        widen8(wr[j % PD], wf);
++        if (j + PD < NV) wload(j + PD, wr[j % PD]);
++#pragma unroll
++        for (int g = 0; g < RW; g += RG) {
++            uint4 xg[RG];
++#pragma unroll
++            for (int r = 0; r < RG; ++r) xg[r] = *reinterpret_cast<const uint4*>(&smem.xsh[c & 1][rw + g + r][(jj * 32 + lane) * 8]);
++#pragma unroll
++            for (int i = 0; i < 8; ++i)
++#pragma unroll
++                for (int r = 0; r < RG; ++r) {
++                    const uint32_t q = i < 2 ? xg[r].x : i < 4 ? xg[r].y : i < 6 ? xg[r].z : xg[r].w;
++                    acc[g + r] = __fmaf_rn(__uint_as_float(i & 1 ? q & 0xffff0000u : q << 16), wf[i], acc[g + r]);
++                }
++        }
++        if (jj == JC - 1 && c + 1 < NC) {
++            __syncthreads();
++            if (c + 2 < NC) xstore(c & 1, xr);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RW; ++r) {
++        float v = acc[r];
++#pragma unroll
++        for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
++        if (lane == r && rw + r < nr && live) a.lg[(size_t)(r0 + rw + r) * a.E + e] = __fsqrt_rn(softplus(v));
++    }
++    tail<NW, true, true>(a, r0, nr, tid, smem.tail_sh);
++    (void)bias_warm;
++}
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+index 39b50c7d..7fcf9393 100644
+--- a/zig/src/core/contract/dsv41_1214_records.zig
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -37,6 +37,7 @@ const entries = [_]Entry{
+     entry("dsv41_attn", "tf_dsv41_attn_wr_rows", 256, 90240, 1, true, 180, 0, 256),
+     entry("dsv41_attn", "tf_dsv41_attn_wr_cl", 256, 90240, 5, true, 168, 0, 256),
+     entry("dsv41_attn", "tf_dsv41_attn_wr_cl_rows", 256, 90240, 5, true, 168, 0, 256),
++    entry("dsv41_router_gemv", "_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE", 512, 0, 1, false, 99, 32896, 512),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+     entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
+diff --git a/zig/src/families/deepseek_v41/catalog.zig b/zig/src/families/deepseek_v41/catalog.zig
+index b71d10bf..2732d73a 100644
+--- a/zig/src/families/deepseek_v41/catalog.zig
++++ b/zig/src/families/deepseek_v41/catalog.zig
+@@ -110,6 +110,7 @@ pub fn collectWithLimit(optin: u32) !void {
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_engram_x8"), 128, 0, 1);
+     @import("catalog_geometry.zig").note(try m[11].function("tf_dsv41_ix_wp"), 64, 0, 1);
+     @import("catalog_geometry.zig").note(try m[25].function("tf_dsv41_top_cached"), 1024, 0, 1);
++    @import("catalog_geometry.zig").note(try m[11].function("_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE"), 512, 0, 1);
+     const kv = try dk.kv_glue.Functions.resolve(m[27]);
+     entries[@intFromPtr(kv.norm_store.handle.?) - 1].threads = 128;
+     var sampling = try dk.sampling.Functions.load(&driver);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 9268338c..1f4bd9bb 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 147, 76, 46, 56 }, counts);
++    try t.expectEqual([4]usize{ 149, 76, 46, 56 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 21524a4e..263b4cf3 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -131,6 +131,11 @@ pub const Kernels = struct {
+         k.dense = try dense.Functions.resolve(k.mods[4], k.mods[5], k.mods[6]);
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
++        k.ops.router_match = try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_MATCH", false);
++        if (try @import("sys").environment.read(bool, "TF_DSV41_ROUTER_ROUND", false)) {
++            k.ops.router_round = try k.mods[11].function(ops.rg.round_symbol);
++            std.log.scoped(.dsv41).info("router round: rounds of 9 to 16 rows take round_kernel, the same bytes (TF_DSV41_ROUTER_ROUND=1)", .{});
++        }
+         if (try attn_wr.knob(env(attn_wr.name))) k.ops.attn_wr = try attn_wr.Set.resolve(m[7], optin);
+         if (try attn_wr.few.knob(env(attn_wr.few.name))) k.ops.attn_few = try attn_wr.few.Set.resolve(m[7], optin);
+         const settings = @import("sys").environment;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 2b0e0efc..d0942671 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -21,6 +21,8 @@ pub const pfd = shapes.pfd;
+ // -- Loaded functions and launches ------------------------------------------------------------------------------
+ 
+ pub const Functions = struct {
++    router_match: bool = false,
++    router_round: ?cuda.Function = null,
+     attn_wr: ?@import("kernels_attn_wr.zig").Set = null,
+     attn_few: ?@import("kernels_attn_wr.zig").few.Set = null,
+     top_cached: ?cuda.Function = null,
+@@ -106,6 +108,8 @@ pub const Functions = struct {
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
+         var f: Functions = undefined;
++        f.router_match = false;
++        f.router_round = null;
+         f.attn_wr = null;
+         f.attn_few = null;
+         f.top_cached = null;
+@@ -722,7 +726,14 @@ pub const Ops = struct {
+             }
+         }
+         var args: cuda.Args = .{};
+-        args.add(a);
++        var routed = a;
++        // The folded tail treats any nonzero group as enabled. Mode 2
++        // permits a single warp to rank the picks for a small group.
++        if (a.group == 1 and o.f.router_match and a.R * a.slots <= 32) routed.group = 2;
++        args.add(routed);
++        if (o.f.router_round) |round| if (rg.roundTakes(a, ew)) {
++            return o.go(round, .{ (E + rg.round_experts - 1) / rg.round_experts, 1, 1 }, rg.round_threads, 0, null, &args);
++        };
+         if (ew == 0) {
+             for (rg.narrow_extra, 0..) |p, ei| {
+                 if (p[0] == rt and p[1] == nw) {
+@@ -1223,3 +1234,22 @@ test "PfdFp8Scratch isolates streams, grows with sync, handles alloc failure, ev
+     try std.testing.expect(p_reopen != p1);
+     try std.testing.expectEqual(@as(usize, 1), ops.live);
+ }
++
++test "router round: only a fused round of 9 to 16 rows over the backbone's experts leaves narrow_kernel" {
++    const round: rg.Args = .{ .R = 9, .E = 384, .K = 6, .slots = 7, .select = 1, .group = 1, .GE = 385 };
++    var a = round;
++    a.R = 1;
++    while (a.R <= 20) : (a.R += 1) {
++        try std.testing.expectEqual(a.R >= 9 and a.R <= 16, rg.roundTakes(a, 0));
++        try std.testing.expect(!rg.roundTakes(a, 2)); // a prompt's launch
++    }
++    a = round;
++    a.group = 0; // a.lg stays the logits there
++    try std.testing.expect(!rg.roundTakes(a, 0));
++    a = round;
++    a.select = 0;
++    try std.testing.expect(!rg.roundTakes(a, 0));
++    a = round;
++    a.E = 128; // the draft's
++    try std.testing.expect(!rg.roundTakes(a, 0));
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index c3f0157f..c7f7647b 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -333,6 +333,18 @@ pub const rg = struct {
+         return std.fmt.comptimePrint("_ZN8dsv41_rg11gemv_kernelILi{d}ELi{d}ELi{d}EEEvNS_4ArgsE", .{ rt, nw, ew });
+     }
+ 
++    /// router_round.cuh's block: the whole round in one row tile, 8 experts, 16 warps.
++    pub const round_rows = 16;
++    pub const round_experts = 8;
++    pub const round_threads = 512;
++    pub const round_symbol: [:0]const u8 = "_ZN8dsv41_rg12round_kernelILi8ELi4EEEvNS_4ArgsE";
++
++    /// The launches TF_DSV41_ROUTER_ROUND takes: a fused round of 9 to 16 rows over the backbone's experts (the draft's 128 fill too
++    /// few blocks). To 8 rows narrow_kernel holds x in shared memory itself and is as fast.
++    pub fn roundTakes(a: Args, ew: u32) bool {
++        return ew == 0 and a.select != 0 and a.group != 0 and a.R > 8 and a.R <= round_rows and a.E > 256;
++    }
++
+     pub fn narrowSymbol(comptime rt: u32, comptime nw: u32) [:0]const u8 {
+         return std.fmt.comptimePrint("_ZN8dsv41_rg13narrow_kernelILi{d}ELi{d}EEEvNS_4ArgsE", .{ rt, nw });
+     }
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 47e15749..f188b27f 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -112,7 +112,7 @@ test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3
+             checked += 1;
+         }
+     }
+-    try t.expectEqual(@as(usize, 95), checked);
++    try t.expectEqual(@as(usize, 96), checked);
+ }
+ 
+ test "DeepSeek bounds: gate/up's forms take the emitted arguments; the fill form gets the down launch's tables and a plane of blocks more" {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index f5ea897f..128f196d 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -349,6 +349,8 @@ pub const Served = struct {
+         if (env.Process.get(.{}, "TF_DSV41_STREAM_DIRECT")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("STREAM_DIRECT\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE\x00");
+         if (env.Process.get(.{}, "TF_DSV41_ATTN_WRITE_FEW")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ATTN_WRITE_FEW\x00");
++        if (env.Process.get(.{}, "TF_DSV41_ROUTER_ROUND")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_ROUND\x00");
++        if (env.Process.get(.{}, "TF_DSV41_ROUTER_MATCH")) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, " \t\r\n"), "1")) h.update("ROUTER_MATCH\x00");
+         var digest: [32]u8 = undefined;
+         h.final(&digest);
+         const id = std.mem.readInt(u64, digest[0..8], .little);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8a1df4c5..701048d5 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -107,6 +107,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_STREAM_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_WRITE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ATTN_WRITE_FEW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ROUTER_ROUND", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ROUTER_MATCH", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_R1", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_PREFETCH_AHEAD", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_KV_NORM_STORE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },

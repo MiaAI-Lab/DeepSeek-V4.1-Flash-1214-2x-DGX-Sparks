@@ -1,0 +1,14 @@
+us a layer, mean of both Sparks; rows               1        2        3        4        5        6
+experts, every row the same 6                   201.5    204.0    206.0    209.5    214.0    216.5
+  Spark 0                                       199.0    203.0    205.0    206.0    214.0    217.0
+  Spark 1                                       204.0    205.0    207.0    213.0    214.0    216.0
+experts, 6 new ones a row                       203.0    416.0    606.5    804.0   1004.5   1199.5
+  Spark 0                                       201.0    414.0    606.0    803.0   1006.0   1194.0
+  Spark 1                                       205.0    418.0    607.0    805.0   1003.0   1205.0
+  MB the row adds                                         50.1     45.7     45.7     47.2     47.2
+  GB/s of those bytes                                    235.4    240.0    231.4    235.3    242.0
+a row at equal bytes, ms over 40 layers                   0.10     0.08     0.14     0.18     0.10
+a grid without R - 1 unused slots, same 6        +0.5     +0.0     +0.0     -2.5     +1.0     +2.5
+a grid without R - 1 unused slots, 6 new         -0.5     -0.5     +1.0     -3.0     +4.0     +0.5
+router launch, probes                           12.31    14.25    14.34    14.35                  
+router launch, probes-worker                    12.31    14.24    14.34    14.34                  

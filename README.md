@@ -377,6 +377,7 @@ zig/Dockerfile               reproducible Zig 0.17.0 + CUDA sm_121 build
 zig/patches-upstream/        patches 0001-0190 applied onto ashhart/TensorFold @ 83b5b7f1
 tools/vision/                DeepSeek-V4.1 ViT+Aligner + PyAV video frame extraction sidecar
 tools/                       bench.py, validate.py, smoke.py, exact.py, needle.py
+research/                    what was measured and tried for speed, with a prompt that lets agents keep it current
 ```
 
 ---

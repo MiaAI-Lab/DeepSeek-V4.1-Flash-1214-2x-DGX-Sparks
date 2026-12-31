@@ -1,0 +1,14 @@
+layer 0 before its attention: 19.82 MB a rank = 0.086 ms; drafter block 0: 16.06 MB = 0.070 ms (computed)
+a record: 32 heads x 512 q + kv + mHC coefficients = 33.9 KB a token a rank; whole vocabulary 4.38 GB
+
+## notes written by models: 280,516 tokens, 140,679 windows
+    2048 tokens,   69 MB a table: whole window / anchor hits: lowest ids 14/49%, ranked on the other text 31/65%, LRU from empty 64/87%, LRU from that ranking 64/87% -> 0.116 / 0.116 ms a round of 0.155
+    4096 tokens,  139 MB a table: whole window / anchor hits: lowest ids 24/60%, ranked on the other text 46/75%, LRU from empty 81/93%, LRU from that ranking 81/94% -> 0.134 / 0.135 ms a round of 0.155
+    8192 tokens,  278 MB a table: whole window / anchor hits: lowest ids 33/68%, ranked on the other text 66/86%, LRU from empty 92/97%, LRU from that ranking 94/98% -> 0.147 / 0.148 ms a round of 0.155
+   16384 tokens,  555 MB a table: whole window / anchor hits: lowest ids 45/76%, ranked on the other text 74/90%, LRU from empty 93/98%, LRU from that ranking 96/99% -> 0.148 / 0.151 ms a round of 0.155
+
+## Zig source: 564,151 tokens, 282,667 windows
+    2048 tokens,   69 MB a table: whole window / anchor hits: lowest ids 22/57%, ranked on the other text 20/52%, LRU from empty 83/96%, LRU from that ranking 83/96% -> 0.138 / 0.138 ms a round of 0.155
+    4096 tokens,  139 MB a table: whole window / anchor hits: lowest ids 34/67%, ranked on the other text 32/64%, LRU from empty 93/98%, LRU from that ranking 93/98% -> 0.148 / 0.149 ms a round of 0.155
+    8192 tokens,  278 MB a table: whole window / anchor hits: lowest ids 46/76%, ranked on the other text 50/77%, LRU from empty 97/99%, LRU from that ranking 98/99% -> 0.152 / 0.154 ms a round of 0.155
+   16384 tokens,  555 MB a table: whole window / anchor hits: lowest ids 58/83%, ranked on the other text 73/90%, LRU from empty 97/99%, LRU from that ranking 99/100% -> 0.152 / 0.154 ms a round of 0.155
