@@ -46,9 +46,23 @@ def sha(path):
 
 
 def put(data, path):
-    with open(path + ".new", "wb") as f:
-        f.write(data)
-    os.replace(path + ".new", path)
+    """Replace `path` in one step that also survives a power loss: the old bytes or the new ones, never a part."""
+    new = path + ".new"
+    try:
+        with open(new, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new, path)
+    except BaseException:
+        if os.path.exists(new):
+            os.remove(new)
+        raise
+    folder = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def read(path):
@@ -213,6 +227,9 @@ def main(argv, compile_cubins=compile_cubins, compare=compare):
     for h in set(state["files"]).union(h for h, _ in found):
         if h in ("", ".", "..") or os.path.basename(h) != h:
             raise ValueError("Invalid AOT cubin identifier")
+    missing = [h for h, _ in found if not os.path.isfile(path(h))]
+    if missing:
+        raise RuntimeError("Missing AOT cubin for " + ", ".join(missing) + ". Nothing was changed; prepare the kernels again")
     # AOT re-enumeration may have dropped old entries. Restore only tracked
     # files still matching our digest. Never overwrite newly compiled Triton.
     back = [h for h in state["files"] if os.path.isfile(path(h)) and ours(h)]

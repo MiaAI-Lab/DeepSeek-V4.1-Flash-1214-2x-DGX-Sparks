@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("swap", ROOT / "tools" / "stream_search" / "swap.py")
@@ -100,6 +101,26 @@ class StreamSearch(unittest.TestCase):
             swap.put = real
         self.assertEqual(self.run_swap("off"), 0)
         self.assertEqual(self.files(), before)
+
+    def test_a_missing_cubin_is_named_and_nothing_changes(self):
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                self.fresh()
+                if installed:
+                    self.run_swap("on")
+                (self.cubins / "many-a.cubin").unlink()
+                before = self.files()
+                with self.assertRaisesRegex(RuntimeError, "Missing AOT cubin for many-a"):
+                    self.run_swap("on", source="newer")
+                self.assertEqual(self.files(), before)
+
+    def test_a_failed_write_keeps_the_old_file_and_leaves_no_part_behind(self):
+        target = self.cubins / "many-a.cubin"
+        before = target.read_text()
+        with unittest.mock.patch.object(swap.os, "fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            swap.put(b"half", str(target))
+        self.assertEqual(target.read_text(), before)
+        self.assertEqual(list(self.cubins.glob("*.new")), [])
 
     def test_a_second_run_does_nothing_and_a_new_source_compares_with_triton_again(self):
         self.run_swap("on")
