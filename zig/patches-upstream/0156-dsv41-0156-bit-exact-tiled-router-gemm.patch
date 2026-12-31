@@ -258,7 +258,7 @@ index f119f45c..bf1c9acf 100644
                      return;
                  }
              }
-+        } else if (!o.f.pf_router_tc and o.f.router_exact and R >= 64 and a.group == 0 and a.xs >= rg.D) {
++        } else if (!o.f.pf_router_tc and o.f.router_exact and R >= 64 and a.group == 0 and a.xs >= rg.D and @mod(a.xs, 8) == 0 and a.x % 16 == 0) { // router_gemm_exact loads 8 values at once
 +            if (o.f.router_gemm_exact) |exact_fn| {
 +                if (a.select == 0 or o.f.router_select_logits != null) {
 +                    var ex_args: cuda.Args = .{};
