@@ -5,8 +5,9 @@ Suites (--suite, comma separated, default prefill,decode,multi,needle):
   prefill  prompts of --prefill-sizes tokens (thinking off, max_tokens 1): TTFT, prefill tok/s = uncached prompt
            tokens / TTFT. Missing per-request cache counts leave prefill throughput unset.
   decode   a short prompt, --decode-tokens tokens out: TTFT and decode tok/s = (completion - 1) / (end - first token).
-  multi    --streams concurrent decode requests released together: each stream's decode tok/s, and the aggregate
-           (all completion tokens / the window from the first token anywhere to the last token anywhere).
+  multi    --streams concurrent decode requests released together. Aggregate uses completion tokens after
+           each stream's first, divided by the first-to-last window across streams. A multi-token reply
+           without a measurable interval leaves the aggregate unset. The mean uses only measured rates.
   needle   a passphrase hidden in prose of --needle-sizes tokens at each --depths: right or wrong, TTFT, prefill tok/s.
 
     python3 -I tools/bench.py --out runs/base.json --label base
@@ -135,6 +136,8 @@ def stream_chat(c: Ctx, messages: list, max_tokens: int, start_gate=None) -> dic
                 if data == "[DONE]":
                     break
                 ev = json.loads(data)
+                if ev.get("error") is not None:
+                    return {"error": "server reported an error in the event stream"}
                 if ev.get("usage"):
                     usage = ev["usage"]
                 if ev.get("tensorfold"):
@@ -225,9 +228,13 @@ def suite_multi(c: Ctx) -> list:
             if ok:
                 window = max(r["t_last"] for r in ok) - min(r["t_first"] for r in ok)
                 total = sum(r["completion_tokens"] for r in ok)
+                rates = [x for x in row["per_stream_decode_tok_s"] if x is not None]
+                # A one-token reply adds no decode tokens. A buffered multi-token reply would
+                # count tokens without observing the time spent generating them.
+                timed = all(r["completion_tokens"] == 1 or r["decode_tok_s"] is not None for r in ok)
                 row.update(completion_tokens=total, window_s=window,
-                           aggregate_tok_s=(total - len(ok)) / window if window > 0 else None,
-                           mean_stream_decode_tok_s=statistics.mean(x for x in row["per_stream_decode_tok_s"] if x))
+                           aggregate_tok_s=(total - len(ok)) / window if rates and timed and window > 0 else None,
+                           mean_stream_decode_tok_s=statistics.mean(rates) if rates else None)
                 row["draft"] = {}
                 for r in ok:
                     for k, v in (r.get("draft") or {}).items():
