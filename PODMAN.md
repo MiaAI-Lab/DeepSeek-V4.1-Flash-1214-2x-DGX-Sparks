@@ -69,8 +69,8 @@ can stay until the podman run has been through a restart; `docker ps` should be 
 ## Checking it
 
 ```sh
-podman ps --format '{{.Names}} {{.Status}}'     # dsv41-1214-exl3-tf, dsv41-vision, both Sparks
-podman inspect -f '{{.State.Running}}' dsv41-1214-exl3-tf
+podman ps --format '{{.Names}} {{.Status}}'     # dsv41-1017-exl3-tf, dsv41-vision, both Sparks
+podman inspect -f '{{.State.Running}}' dsv41-1017-exl3-tf
 podman image inspect -f '{{index .Config.Labels "tf.hash"}}' tensorfold-dsv41:dsv41-mul1-tp2-<hash>
 curl -s localhost:8888/v1/models
 ```

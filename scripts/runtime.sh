@@ -77,4 +77,4 @@ rt_save() {
 # rt_build_net: the extra `build` arguments one runtime needs. Podman's build container has its own network: on a
 # Spark the host resolves through systemd-resolved's 127.0.0.53 stub, which that network cannot reach, so the
 # Dockerfile's first download would fail. Docker's build has the host's network already.
-rt_build_net() { [[ "$CONTAINER_RT" == podman ]] && printf '%s' '--network host'; }
+rt_build_net() { if [[ "$CONTAINER_RT" == podman ]]; then printf '%s' '--network host'; fi; }

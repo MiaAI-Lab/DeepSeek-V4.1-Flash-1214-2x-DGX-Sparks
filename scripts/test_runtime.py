@@ -33,6 +33,7 @@ case "$1" in
   ctr)    ctr version ;;
   save)   rt_save some-image ;;
   build)  printf '[%s]\n' "$(rt_build_net)" ;;
+  build_rc) rt_build_net >/dev/null ;;
 esac
 """
 
@@ -64,6 +65,7 @@ class Runtime(unittest.TestCase):
     def test_builds_use_the_host_network_only_under_podman(self):
         self.assertEqual(self.probe("build", CONTAINER_RT="podman", CONTAINER_RT_SUDO="1"), "[--network host]")
         self.assertEqual(self.probe("build", CONTAINER_RT="docker", CONTAINER_RT_SUDO="0"), "[]")
+        self.probe("build_rc", CONTAINER_RT="docker", CONTAINER_RT_SUDO="0")
 
     def test_a_bad_runtime_is_refused(self):
         code, _, err = bash(PROBE, {"CONTAINER_RT": "containerd", "CONTAINER_RT_SUDO": "0"}, ["words"])

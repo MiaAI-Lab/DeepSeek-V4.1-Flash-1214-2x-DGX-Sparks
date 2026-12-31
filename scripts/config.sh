@@ -89,7 +89,7 @@ image_hash() {
 }
 TAG_BASE="dsv41-mul1-tp2"
 IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
-CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1214-exl3-tf}"
+CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 # The container runtime: docker by default; CONTAINER_RT=podman runs everything through podman instead (the calls are
 # the same). CONTAINER_RT_SUDO=1 runs podman as root (rootful). scripts/runtime.sh has the details and the one command
 # word the scripts use (ctr).
