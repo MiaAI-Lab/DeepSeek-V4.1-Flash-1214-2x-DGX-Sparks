@@ -11,10 +11,10 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0196`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0201`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
-- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 192 CUDA/Zig patches (`zig/patches-upstream/0001`–`0196`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
+- **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 197 CUDA/Zig patches (`zig/patches-upstream/0001`–`0201`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
 - **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving **`~7.8–11.5 GiB` free RAM per Spark after load** (including GPU vision sidecar, with `v1.5.2` memory reclaim defaults).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
@@ -44,6 +44,11 @@ Measured on 2× NVIDIA DGX Spark (`v1.7.0`, `DeepSeek-V4.1-Flash-1214-DERISKED`,
 | **64K** | `65,558` | **3,432.9** | `19.31 s` |
 | **128K** | `131,093` | **3,309.0** | `39.83 s` |
 | **256K** | `262,160` | **3,110.3** | `84.50 s` |
+
+> **Opt-in `PREFILL_FAST=1|2` (`v1.7.2`, patches `0197`–`0201`, by `@totallyareaa`):** On cold 32K–256K prompts on 2× DGX Sparks with zero decode regression:
+> - **`PREFILL_FAST=1`, `PREFILL_PIECES=1` (bit-exact + interactive yield):** `4,121` (32K) / `4,131` (64K) / `4,080` (128K) / `3,969 tok/s` (256K) (`+17%` to `+28%`)
+> - **`PREFILL_FAST=1`, `PREFILL_PIECES=0` (bit-exact, paired segments):** `4,389` (32K) / `4,422` (64K) / `4,403` (128K) / `4,293 tok/s` (256K in `59.6 s`, `+24%` to `+38%`)
+> - **`PREFILL_FAST=2`, `PREFILL_PIECES=0` (FP16 expert intermediate + prefill `EXPERT_TOPP=0.85`):** `4,654` (32K) / `4,852` (64K) / `4,777` (128K) / `4,614 tok/s` (256K in `55.5 s`, `+32%` to `+48%`)
 
 ### Decode — Non-Greedy Prose (`T=1.0`, thinking on) & Additional Workloads
 
@@ -80,7 +85,7 @@ cp scripts/local.sh.example scripts/local.sh
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-./scripts/prepare.sh   # builds Docker image (0001-0196), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
+./scripts/prepare.sh   # builds Docker image (0001-0201), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 
 # Or serve the DERISKED EXL3 variant (reuses the same packed Engram shards):
@@ -234,6 +239,7 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `PF_DENSE_FP8` | `1` | Native `sm_121` FP8 Tensor Core (`QMMA.16832`) EXL3 `mul1` dense prefill |
 | `PF_MOE_FP8` | `0` | Opt-in native `sm_89+`/`sm_121` FP8 Tensor Core (`QMMA.16832`) routed MoE EXL3 prefill (`0129`, `TF_DSV41_PF_MOE_FP8`, all 7 widths `K2 ∈ {3,4,5,6,7,8,10}`; requires `GM_V2 != 0`) |
 | `PF_MOE_BF16_Y`, `PF_ROUTER_TC`, `PF_WS_KEEP` | `0`, `0`, `0` | Opt-in prefill follow-ups (`0130`): BF16 routed `down2` output + `combine_add_bf16`, cuBLASLt BF16→FP32 Tensor Core prefill MoE router, and persistent 4K workspace retention (`PF_WS_FLOOR_GIB` guard) |
+| `PREFILL_FAST` | `0` | Opt-in faster prefill (patches `0197`–`0201`, PR [#380](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/380) by `@totallyareaa`). `1`: bit-exact row-half splitting (`PF_SPLIT=2`), zero-copy RoCE swap (`PF_SWAP=1`), paired segments sharing one routed-expert weight pass (`PF_PAIR=1`), 16-thread bulk Engram reads (`ENGRAM_BULK=16`), and wider prefill kernels (`+17%`–`+38%` on 32K–256K cold prefill). `2`: also keeps paired expert intermediates in FP16 (`PF_Y16=1`) and applies `EXPERT_TOPP=0.85` in prefill (`PF_TOPP=0.85`, `+32%`–`+48%`, up to `4,852 tok/s` at 64K / `4,614 tok/s` at 256K; replies can differ slightly). Set `PREFILL_PIECES=0` for full paired-segment speed or keep `PREFILL_PIECES=1` so active decode streams continue during long prompts. Incompatible with `PF_4K`, `PF_TBO`, `PF_OVERLAP`, `PF_OVERLAP_SITE`, `PF_MOE_FP8`, `PF_ROUTER_TC`, `PF_ROUTER_SPLIT`, `PF_SEARCH_SPLIT`, `ENGRAM_WKV_FP8`, `ENGRAM_ASYNC`, `PREFETCH_LATE`, `GM_GU2` |
 | `ENGRAM_WKV_FP8`, `CUDA_FUSE_DEC` | `0`, `1` | Opt-in `0132` / `0139` FP8 E4M3 `engram.wkv` (`ENGRAM_WKV_FP8=1` for `2×` decode, `-157 MB/rank`; same values as BF16 except about 6 per million, replies not bit-identical; default `0` keeps BF16) and bit-exact native CUDA `dsv41_engram_fuse_dec` (`7.6×`, default `1`, set `0` for Triton `_fuse_dec`) |
 | `PREFETCH_LATE` | unset (`0`) | `1`: the Engram rows of a prompt's next piece are asked for behind the running piece's launches instead of in front of them (`0140`), so the GPU does not wait for that while a prompt is read beside a reply being written; same bits |
 | `GM_AHEAD` | unset (`0`) | `1`: the expert kernels that read a prompt fetch their weights into the GPU's L2 4 (gate/up) and 8 (down) stages ahead (`0141`, needs `GM_V3=1`); about 20 % less time a layer's experts at 2,048 rows, same bits |

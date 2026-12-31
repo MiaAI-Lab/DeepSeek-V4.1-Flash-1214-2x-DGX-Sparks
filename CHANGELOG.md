@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-31 (v1.7.2)
+
+Opt-in `PREFILL_FAST=1|2` prefill engine stack (PR [#380](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/pull/380) by `@totallyareaa`, rebased onto `v1.7.1` as `zig/patches-upstream/0197`–`0201`, 197 total patches onto `ashhart/TensorFold @ 83b5b7f1`), live-verified end-to-end on `spark7 + spark8` (`DERISKED=1` over NFSv4.2, dual-rail 200 GbE RoCEv2).
+
+- **Engine Patches (`0197`–`0201`, opt-in `PREFILL_FAST=0|1|2`, default `0`):**
+  - **`0197` (`PF_COMPACT`):** Compact routed-expert `x3gm3` kernels for 5- and 6-bit prefill weights.
+  - **`0198` (`fabric` zero-copy pair exchange `tp/swap.zig`):** Pinned RDMA swap slots (`80 MiB/rank`) overlapping partial exchanges behind producers over RoCEv2.
+  - **`0199` (`ENGRAM_BULK=16`):** 16-thread Engram bulk read-ahead pool coexisting beside `io_uring`.
+  - **`0200` (`PF_SPLIT=2`, `PF_SWAP=1`, `PF_PAIR=1`, `PF_EARLY=2`, `PF_GROUP=15`, `PF_RING=3`, `PF_CSA=1`, `PF_ROUTER=1`, `PF_IX=1`):** Splits row-wise prefill work across both Sparks, pairs consecutive 2,048-row encoder segments to share one routed-expert weight pass without a 4K workspace, and adds wider fused prefill kernels (`csa_pf`, `ix_pf`, `router_wide`, `pfdense_ring`, `qnorm`).
+  - **`0201` (`PREFILL_FAST=2`: `PF_Y16=1`, `PF_TOPP=0.85`):** Optional level 2 storing paired routed-expert intermediates in FP16 (also saving `~400 MiB/rank`) and applying `EXPERT_TOPP=0.85` pruning during prefill.
+- **Recipe Wiring & Unit Tests (`scripts/config.sh`, `scripts/test_prefill_fast.py`, `README.md`):**
+  - Exposes `PREFILL_FAST=0|1|2` (default `0`, adding zero changes when off), fail-fast incompatibility checks against `PF_4K`, `PF_TBO`, `PF_OVERLAP`, `PF_OVERLAP_SITE`, `PF_MOE_FP8`, `PF_ROUTER_TC`, `PF_ROUTER_SPLIT`, `PF_SEARCH_SPLIT`, `ENGRAM_WKV_FP8`, `ENGRAM_ASYNC`, `PREFETCH_LATE`, `GM_GU2`, and `NCCL_BUFFSIZE=1048576` trim when enabled.
+  - Passes `zig build test-dsv41-env-host` (`{ 155, 85, 49, 58 }` rules) and `scripts/test_prefill_fast.py` (`4/4`).
+- **Live Verification (`spark7 + spark8`, cold prefill vs `v1.7.0`/`v1.7.1`, zero decode regression):**
+  - **`PREFILL_FAST=1`, `PREFILL_PIECES=1` (bit-exact + interactive yield):** `4,121` (32K, `+16.8%`) / `4,131` (64K, `+20.3%`) / `4,080` (128K, `+23.3%`) / `3,969 tok/s` (256K, `+27.6%`); `smoke`, `toolcheck`, `anthropiccheck`, `vision_order` (`22/22`), `prefill_yield_check` (`1.13 s` short reply during 70K prompt), `128K` needle (`4,277 tok/s`, `CORRECT`), `195K` concurrent needle (`CORRECT`), and `smoothness.py` (`steady_c4`, `interrupted_c2`, `tool_stream`, `0` errors) all PASS.
+  - **`PREFILL_FAST=1`, `PREFILL_PIECES=0` (bit-exact, paired segments):** `3,571` (4K) / `3,951` (8K) / `4,276` (16K) / `4,389` (32K, `+24.4%`) / `4,422` (64K, `+28.8%`) / `4,403` (128K, `+33.1%`) / `4,293 tok/s` (256K in `59.6 s`, `+38.0%`); C=1 Prose `66.6 tok/s`, Code `89.3–90.7 tok/s`; `gb10_health.py --worker spark8` **PASS** (`Δpswpout=0`, `Δxid=0`, `5.48 / 7.83 GiB` avail).
+  - **`PREFILL_FAST=2`, `PREFILL_PIECES=0` (opt-in FP16 intermediate + prefill `EXPERT_TOPP=0.85`):** `3,573` (4K) / `4,242` (8K) / `4,598` (16K) / `4,654` (32K, `+31.9%`) / `4,852` (64K, `+41.3%`) / `4,777` (128K, `+44.4%`) / `4,614 tok/s` (256K in `55.5 s`, `+48.3%`); fresh `140K` needle `4,946 tok/s` (`CORRECT`); `smoke` & `toolcheck` OK; C=1 Prose `66.1 tok/s`, Code `87.6–89.9 tok/s`; `gb10_health.py --worker spark8` **PASS** (`Δpswpout=0`, `Δxid=0`, `5.90 / 8.06 GiB` avail).
+
 ## 2026-12-31 (v1.7.1)
 
 Bugfix, tool-calling, safety, and decode-perf follow-up (`zig/patches-upstream/0191`–`0196`, 192 total patches onto `ashhart/TensorFold @ 83b5b7f1`), live-verified on `spark7 + spark8`.

@@ -1,0 +1,716 @@
+From 4eaeca567c0819494212b8727080e342a869b8eb Mon Sep 17 00:00:00 2001
+From: zurih <zurih@spark7.local>
+Date: Thu, 31 Dec 2026 20:20:52 +0200
+Subject: [PATCH] dsv41: 0201 optional prefill FP16 expert intermediate and
+ pruning (PR #380 0141)
+
+---
+ zig/kernels/cuda/deepseek_v41/prefill_glue.cu |  34 +++++
+ zig/kernels/cuda/exl3_block/x3gm3.cu          |  62 +++++++++-
+ zig/src/cuda/exl3_block_exl3.zig              |  25 ++++
+ zig/src/cuda/exl3_block_x3gm.zig              |   7 ++
+ zig/src/families/deepseek_v41/block.zig       |   6 +
+ .../deepseek_v41/block_prefill_moe.zig        |  24 ++--
+ .../deepseek_v41/block_prefill_pair.zig       |   3 +-
+ .../deepseek_v41/catalog_geometry.zig         |   2 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ .../deepseek_v41/forward_prefill_glue.zig     |   1 +
+ zig/src/families/deepseek_v41/gm2pf.zig       |   8 +-
+ .../deepseek_v41/kernels_glue_ops.zig         |  17 +++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   4 +-
+ .../deepseek_v41/kernels_replay_experts.zig   |  16 ++-
+ zig/src/families/deepseek_v41/pfpair_test.zig | 116 ++++++++++++++++++
+ zig/src/families/deepseek_v41/serve_knobs.zig |  10 ++
+ .../deepseek_v41/serve_knobs_apply.zig        |  10 ++
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 18 files changed, 331 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+index 4ad758d8c..69fde8c1e 100644
+--- a/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/prefill_glue.cu
+@@ -129,6 +129,40 @@ __global__ void __launch_bounds__(256) gm_picks_kernel(const int* __restrict__ p
+     }
+ }
+ 
++// TF_DSV41_PF_TOPP: gm_picks_kernel after decode's top-p prune of a row's experts (router_gemv.cu's prune_row at min_w 0,
++// orig 0, dup 0: the same operations in the same order). A dropped pick becomes `drop` (past the table: no expert runs it), weight 0.
++extern "C" __global__ void __launch_bounds__(256) dsv41_gm_picks_prune(const int* __restrict__ pick, const float* __restrict__ wts, int ld,
++                                                                       int topk, int n, int* __restrict__ pk, float* __restrict__ w6,
++                                                                       float topp, float scale, int min_k, int drop) {
++    constexpr int KMAX = 8;
++    if (topk > KMAX) __trap();
++    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
++        const float* w = wts + i * ld;
++        float f[KMAX], excl[KMAX], total = 0.f, acc = 0.f, ks = 0.f;
++        int rank[KMAX], nk = 0;
++        bool keep[KMAX];
++        for (int j = 0; j < topk; ++j) total = __fadd_rn(total, w[j]);
++        for (int j = 0; j < topk; ++j) f[j] = __fdiv_rn(w[j], total);
++        for (int j = 0; j < topk; ++j) {
++            rank[j] = 0;
++            for (int k = 0; k < topk; ++k) rank[j] += (f[k] > f[j]) || (f[k] == f[j] && k < j);
++        }
++        for (int r = 0; r < topk; ++r)
++            for (int j = 0; j < topk; ++j)
++                if (rank[j] == r) { excl[j] = acc; acc = __fadd_rn(acc, f[j]); }
++        for (int j = 0; j < topk; ++j) {
++            keep[j] = excl[j] < topp || rank[j] < min_k;
++            nk += keep[j];
++            ks = __fadd_rn(ks, keep[j] ? w[j] : 0.f);
++        }
++        for (int j = 0; j < topk; ++j) {
++            const float v = nk >= topk ? w[j] : keep[j] ? __fmul_rn(scale, __fdiv_rn(w[j], ks)) : 0.f;
++            pk[i * topk + j] = keep[j] ? pick[i * ld + j] : drop;
++            w6[i * topk + j] = __half2float(__float2half(v));
++        }
++    }
++}
++
+ __global__ void __launch_bounds__(256) width_mask_kernel(const int* __restrict__ pick, long long P,
+                                                          const int* __restrict__ k2tab, int E, int k2,
+                                                          int* __restrict__ out) {
+diff --git a/zig/kernels/cuda/exl3_block/x3gm3.cu b/zig/kernels/cuda/exl3_block/x3gm3.cu
+index 14cc11ebd..6fa02755d 100644
+--- a/zig/kernels/cuda/exl3_block/x3gm3.cu
++++ b/zig/kernels/cuda/exl3_block/x3gm3.cu
+@@ -2,6 +2,7 @@
+ 
+ #define DSV41_X3GM_NO_INSTANCES
+ #include "x3gm.cu"
++#include <cuda_bf16.h>
+ 
+ namespace dsv41_x3gm {  // each element: one mma chain over ascending k from +0.0, gm_kernel's epilogue: v2's bits
+ 
+@@ -105,7 +106,7 @@ __device__ __forceinline__ void kloop3(float (&acc)[MTL][NG][4], const unsigned
+ }
+ 
+ // gm2_item at LEAN's decode, `side` run inside its k loop
+-template <int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR, int LEAN, bool DIRECT = false, typename SideFn>
++template <int MATS, int XM, int K2, int MTL, int NG, int KS, int NSA, int NGR, int LEAN, bool DIRECT = false, bool Y16 = false, typename SideFn>
+ __device__ __forceinline__ void gm3_item(const Args& a, unsigned char* smem, const int* rows_sh, int e, int cnt,
+                                          int nb, SideFn&& side) {
+     using C = Cfg<MATS, XM, K2, MTL, NG, KS, NSA, NGR>;
+@@ -241,7 +242,12 @@ __device__ __forceinline__ void gm3_item(const Args& a, unsigned char* smem, con
+                 o.y = v[1] * HAD * __half2float(a.sv0[col + 1]);
+                 o.z = v[2] * HAD * __half2float(a.sv0[col + 2]);
+                 o.w = v[3] * HAD * __half2float(a.sv0[col + 3]);
+-                *reinterpret_cast<float4*>(a.y + (size_t)row * N + nb * 128 + c0) = o;
++                if constexpr (Y16) {  // TF_DSV41_PF_Y16: rounded to fp16, capped at its largest value
++                    auto h = [](float x) { return __float2half_rn(fminf(fmaxf(x, -65504.f), 65504.f)); };
++                    half2* q = reinterpret_cast<half2*>(reinterpret_cast<half*>(a.y) + (size_t)row * N + nb * 128 + c0);
++                    q[0] = __halves2half2(h(o.x), h(o.y));
++                    q[1] = __halves2half2(h(o.z), h(o.w));
++                } else *reinterpret_cast<float4*>(a.y + (size_t)row * N + nb * 128 + c0) = o;
+             }
+         }
+     }
+@@ -441,7 +447,7 @@ __device__ __forceinline__ Turn in_turn(int item, int passes, int T) {
+     const int first = item / (Q * T) * Q, t = item - first * T, w = min(Q, passes - first);
+     return {first + t % w, t / w};
+ }
+-template<int MATS, int Q>
++template<int MATS, int Q, bool Y16 = false>
+ __device__ __forceinline__ void compact(const Args& a, unsigned char* smem) {
+     constexpr int blocks = MATS == 2 ? 9 : 40;
+     constexpr int bytes = MATS == 2 ? 45056 : 28160;
+@@ -480,7 +486,7 @@ __device__ __forceinline__ void compact(const Args& a, unsigned char* smem) {
+             constexpr int stages = MATS == 2 ? 4 : 5;                          \
+             using Tile = Cfg<MATS, MATS, WIDTH, 2, 8, 2, stages, 4>;          \
+             static_assert(Tile::SMEM <= bytes && Tile::THREADS == MATS * 128); \
+-            gm3_item<MATS, MATS, WIDTH, 2, 8, 2, stages, 4, 2>(               \
++            gm3_item<MATS, MATS, WIDTH, 2, 8, 2, stages, 4, 2, false, Y16>(   \
+                 a, smem, rows[cur], expert, count, nb, none);                       \
+             break;                                                             \
+         }
+@@ -503,6 +509,54 @@ extern "C" __global__ void __launch_bounds__(128, 3) dsv41_compact_down(const ds
+     extern __shared__ __align__(16) unsigned char smem[];
+     dsv41_x3gm::compact<1, 16>(a, smem);
+ }
++// TF_DSV41_PF_Y16: dsv41_compact_down with its outputs in fp16, and exl3_experts.cu's combine_add_kernel reading them
++extern "C" __global__ void __launch_bounds__(128, 3) dsv41_compact_down_y16(const dsv41_x3gm::Args a) {
++    extern __shared__ __align__(16) unsigned char smem[];
++    dsv41_x3gm::compact<1, 16, true>(a, smem);
++}
++extern "C" __global__ void dsv41_combine_add_y16(const half* __restrict__ y, const float* __restrict__ wts,
++                                                 const float* __restrict__ sy, __nv_bfloat16* __restrict__ out, int D, int slots) {
++    const int r = blockIdx.x, d = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
++    if (d >= D) return;
++    float s[4] = {};
++    for (int k = 0; k < slots; ++k) {
++        const float w = wts[r * slots + k];
++        const uint2 v = *reinterpret_cast<const uint2*>(y + ((size_t)r * slots + k) * D + d);
++        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&v.x)), b = __half22float2(*reinterpret_cast<const half2*>(&v.y));
++        // a pruned expert (TF_DSV41_PF_TOPP) wrote no output: its garbage is loaded but not summed. A select, not a branch:
++        // a branch issues the slots' loads one after the other
++        const bool on = w != 0.f;
++        s[0] = on ? fmaf(w, a.x, s[0]) : s[0];
++        s[1] = on ? fmaf(w, a.y, s[1]) : s[1];
++        s[2] = on ? fmaf(w, b.x, s[2]) : s[2];
++        s[3] = on ? fmaf(w, b.y, s[3]) : s[3];
++    }
++    const float4 q = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
++    __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
++    o[0] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(s[0], q.x)), __float2bfloat16_rn(__fadd_rn(s[1], q.y)));
++    o[1] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(s[2], q.z)), __float2bfloat16_rn(__fadd_rn(s[3], q.w)));
++}
++// TF_DSV41_PF_TOPP with fp32 outputs: exl3_experts.cu's combine_add_kernel, leaving out the experts pruning dropped (weight 0,
++// their outputs never written)
++extern "C" __global__ void dsv41_combine_add_prune(const float* __restrict__ y, const float* __restrict__ wts,
++                                                   const float* __restrict__ sy, __nv_bfloat16* __restrict__ out, int D, int slots) {
++    const int r = blockIdx.x, d = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
++    if (d >= D) return;
++    float s[4] = {};
++    for (int k = 0; k < slots; ++k) {
++        const float w = wts[r * slots + k];
++        const float4 v = *reinterpret_cast<const float4*>(y + ((size_t)r * slots + k) * D + d);
++        const bool on = w != 0.f;
++        s[0] = on ? fmaf(w, v.x, s[0]) : s[0];
++        s[1] = on ? fmaf(w, v.y, s[1]) : s[1];
++        s[2] = on ? fmaf(w, v.z, s[2]) : s[2];
++        s[3] = on ? fmaf(w, v.w, s[3]) : s[3];
++    }
++    const float4 q = *reinterpret_cast<const float4*>(sy + (size_t)r * D + d);
++    __nv_bfloat162* o = reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * D + d);
++    o[0] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(s[0], q.x)), __float2bfloat16_rn(__fadd_rn(s[1], q.y)));
++    o[1] = __halves2bfloat162(__float2bfloat16_rn(__fadd_rn(s[2], q.z)), __float2bfloat16_rn(__fadd_rn(s[3], q.w)));
++}
+ 
+ // Rotate and gate/up in one ticketed launch (TF_DSV41_PF_RING bit 1). A pass's rotated inputs live in a ring of [2, 64, K]
+ // tiles instead of two [P, K] arrays; same arithmetic and chains as rot_kernel then dsv41_compact_gate: the same bits.
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 0b0796ebc..1de41dd8f 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -156,6 +156,9 @@ pub const Functions = struct {
+     gm2_gu2: Gm,
+     compact_gate: Gm,
+     compact_down: Gm,
++    compact_down_y16: Gm,
++    combine_add_y16: cuda.Function,
++    combine_add_prune: cuda.Function,
+     ring_gate: Gm,
+     gm3: [v3_variants.len]Gm,
+     epi: [3][epi_pds.len][ranges.len]cuda.Function, // [EpiKind][pd - 1][range]
+@@ -207,6 +210,9 @@ pub const Functions = struct {
+         f.compact_gate = try gmResolve(x3gm3, "dsv41_compact_gate", .{ .threads = 256, .smem = 45056 }, optin);
+         f.ring_gate = try gmResolve(x3gm3, "dsv41_ring_gate", .{ .threads = 256, .smem = 45056 }, optin);
+         f.compact_down = try gmResolve(x3gm3, "dsv41_compact_down", .{ .threads = 128, .smem = 28160 }, optin);
++        f.compact_down_y16 = try gmResolve(x3gm3, "dsv41_compact_down_y16", .{ .threads = 128, .smem = 28160 }, optin);
++        f.combine_add_y16 = try x3gm3.function("dsv41_combine_add_y16");
++        f.combine_add_prune = try x3gm3.function("dsv41_combine_add_prune");
+         f.gm2_gu2 = try gmResolve(x3gm3, gm2GuSymbol(2, gu2_cfg), gm2Shape(2, 2, gu_tiles[gu2_cfg]), optin);
+         inline for (v3_variants, 0..) |v, i| f.gm3[i] = try gmResolve(x3gm3, gm3Symbol(v), gm2Shape(v.mats, v.xm, v.t), optin);
+         f.gm_plan = try x3gm_plan.function("_ZN15dsv41_x3gm_plan11plan_kernelEPKiiiiPiS2_S2_S2_S2_");
+@@ -461,6 +467,24 @@ pub const Ops = struct {
+         try go(o.f.combine_add, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
+     }
+ 
++    /// combineAdd over fp16 `y` (gm3DownY16's).
++    pub fn combineAddY16(o: Ops, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
++        if (D % 4 != 0) return error.Shape;
++        var a: cuda.Args = .{};
++        for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
++        for ([_]usize{ D, slots }) |v| a.add(int(v));
++        try go(o.f.combine_add_y16, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
++    }
++
++    /// combineAdd without the experts pruning dropped (weight 0, outputs never written).
++    pub fn combineAddPrune(o: Ops, y: u64, wts: u64, sy: u64, out: u64, rows: usize, D: usize, slots: usize) !void {
++        if (D % 4 != 0) return error.Shape;
++        var a: cuda.Args = .{};
++        for ([_]u64{ y, wts, sy, out }) |v| a.add(v);
++        for ([_]usize{ D, slots }) |v| a.add(int(v));
++        try go(o.f.combine_add_prune, o.s, .{ rows, (D / 4 + 255) / 256, 1 }, 256, 0, false, &a);
++    }
++
+     /// exl3x_down_combine_cuda: down_epilogue then combine in one launch, same bits; `out_bf16`: bf16 out (RNE).
+     pub fn downCombine(o: Ops, z: u64, pick: u64, svh_d: u64, y: u64, wts: u64, out: u64, rows: usize, P: usize, D: usize, SK: usize, slots: usize, E: usize, out_bf16: bool) !void {
+         if (slots > 32) return error.Shape;
+@@ -489,6 +513,7 @@ pub const Ops = struct {
+     pub const gm3Gateup = gmk.gm3Gateup;
+     pub const gmRingGate = gmk.gmRingGate;
+     pub const gm3Down = gmk.gm3Down;
++    pub const gm3DownY16 = gmk.gm3DownY16;
+     pub const gmPlan = gmk.gmPlan;
+     pub const gmDequant = gmk.gmDequant;
+     pub const gmRotFp8 = gmk.gmRotFp8;
+diff --git a/zig/src/cuda/exl3_block_x3gm.zig b/zig/src/cuda/exl3_block_x3gm.zig
+index fae92f162..f5e2b7caf 100644
+--- a/zig/src/cuda/exl3_block_x3gm.zig
++++ b/zig/src/cuda/exl3_block_x3gm.zig
+@@ -365,6 +365,13 @@ pub fn gm3Down(o: Ops, v: usize, compact: bool, xd: u64, td: u64, k2e: u64, orde
+     try o.gmLaunch(if (use_compact) o.f.compact_down else o.f.gm3[v], a, use_ticket);
+ }
+ 
++/// gm3Down's compact launch with fp16 outputs `y` (TF_DSV41_PF_Y16): widths 5 and 6, tables, a ticket.
++pub fn gm3DownY16(o: Ops, xd: u64, td: u64, k2e: u64, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64, ticket: u64, svh_d: u64, y: u64, K: usize, N: usize) !void {
++    if (K != 1152 or N != 5120 or ticket == 0) return error.Unsupported;
++    const a: GmArgs = .{ .x0 = xd, .x1 = xd, .k2e = k2e, .order = order, .pe = pe, .poff = poff, .pcnt = pcnt, .npass = npass, .ticket = ticket, .sv0 = svh_d, .y = y, .tp0 = td, .tp1 = td, .K = int(K), .N = int(N) };
++    try o.gmLaunch(o.f.compact_down_y16, a, true);
++}
++
+ /// x3gm.plan on the device (x3gm_plan.cu): order [pairs], pe / poff / pcnt [planPasses], npass [1] in `bm` members.
+ pub fn gmPlan(o: Ops, pick: u64, pairs: usize, E: usize, bm: usize, order: u64, pe: u64, poff: u64, pcnt: u64, npass: u64) !void {
+     if (E < 1 or E >= plan_max_experts or bm < 1 or pairs < 1) return error.Shape;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index cb95f194e..c19fdb9c2 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -130,6 +130,12 @@ pub const Options = struct {
+     /// TF_DSV41_PF_PAIR: two consecutive encoder segments as one program on one stream, the routed experts of a layer once
+     /// over both (block_prefill_pair.zig)
+     pf_pair: bool = false,
++    /// TF_DSV41_PF_Y16: a pair's routed experts leave their outputs in fp16 instead of fp32 (NOT the same bits: rounded
++    /// before the sum), so half the bytes go to memory and back; single segments and decode keep fp32 (needs pf_pair)
++    pf_y16: bool = false,
++    /// TF_DSV41_PF_TOPP: prefill drops a row's low-weight experts as decode does under TF_DSV41_EXPERT_TOPP (at least 3 stay,
++    /// the rest reweighted); 0: every routed expert runs. NOT the same outputs
++    pf_topp: f64 = 0.0,
+     /// inside such a program: the part these calls belong to
+     pair: enum { none, a, b, joint } = .none,
+     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 147406bcf..304001e51 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -120,7 +120,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+     const pk = try e.view(.{ .buf = "L.gm.pick" }, .i32, &.{ n, topk }, &.{ rs, 1 }, 0);
+     const w6 = try e.view(.{ .buf = "L.gm.wts" }, .f32, &.{ n, topk }, &.{ rs, 1 }, 0);
+     const own: Seg.Half = if (s.half != null and n == seg_rows) s.half.? else .{ .lo = 0, .n = n };
+-    const half: pf_split.Part = if (own.n == n) pf_split.routerPart(e, n) else .{ .lo = 0, .n = n, .cut = 0 };
++    const half: pf_split.Part = if (own.n == n and !gm2pf.prunes(e, P)) pf_split.routerPart(e, n) else .{ .lo = 0, .n = n, .cut = 0 };
+     if (half.cut > 0) try routeHalf(e, L, bias, n, half, x, pk, w6) else {
+         const pick = try e.buf("L.pick", .{}, .i32, &.{ n, slots });
+         const wts = try e.buf("L.wts", .{}, .f32, &.{ n, slots });
+@@ -146,14 +146,13 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             try s.gatherHalf(wts, .f32, slots);
+             if (!beside) try s.gatherHalf(x, .bf16, D);
+         }
+-        try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
++        if (gm2pf.prunes(e, P)) try e.glue("gm_picks", &.{ pick, wts, pk, w6, .{ .f = e.o.pf_topp }, .{ .f = E.dec(e.cfg.routed_scale) }, .{ .i = ex.count } }) else try e.glue("gm_picks", &.{ pick, wts, pk, w6 });
+     }
+     // TF_DSV41_PF_PAIR: the pair's one call over both segments' rows fills these outputs (emitPair)
+     const y = if (e.o.pair != .none) blk: {
+         try (e.marks orelse return error.Unsupported).append(e.a, e.out.items.len);
+-        break :blk try e.view(.{ .buf = "s.ex.z" }, .f32, &.{ P, D }, &.{ D, 1 }, 0);
++        break :blk try e.view(.{ .buf = "s.ex.z" }, if (y16(e)) .f16 else .f32, &.{ P, D }, &.{ D, 1 }, 0);
+     } else try experts(e, L, n, x, pk, again);
+-    const use_bf16_y = y.t.dt == .bf16;
+     const pre = try e.fmt("L{d}.moe", .{L});
+     const lim: f64 = E.dec(e.cfg.swiglu_limit);
+     // the shared expert per row piece (PF_OVERLAP); combine_add adds it when D % 4 == 0
+@@ -167,7 +166,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         const u = try e.buf("L.sh.u", .{}, .f32, &.{ n, I });
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+         const w2 = try e.fmt("{s}.w2", .{sh});
+-        const can_fuse = routed == null and !use_bf16_y and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2;
++        const can_fuse = routed == null and y.t.dt == .f32 and e.o.pf_topp == 0.0 and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2;
+         var sy_opt: ?Arg = null;
+         const gath = try s.recv("moe");
+         const dst_buf = if (direct) gath else part;
+@@ -230,7 +229,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+                 if (i == 1) try s.ringPeer("moe");
+                 try finishMoeOutput(e, null, try rowsOf(e, y, y.t.dt, p.lo * topk, p.n * topk, D), try rowsOf(e, w6, .f32, p.lo, p.n, topk), try rowsOf(e, sy, .f32, p.lo, p.n, D), p.out, p.n, D, topk);
+             }
+-        } else if (routed == null and !use_bf16_y and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2 and n >= 128 and n <= 2048 and
++        } else if (routed == null and y.t.dt == .f32 and e.o.pf_topp == 0.0 and !e.o.pf4k and !e.o.pf_tbo and e.o.world == 2 and n >= 128 and n <= 2048 and
+             try s.projCombine(w2, act, I, D, y, w6, out_k1, topk))
+         {
+             // 0170: fused shared-expert w2 FP8 GEMM + routed FP32 combine_add -> out_k1 (BF16); L.sh.y eliminated.
+@@ -266,13 +265,15 @@ pub fn experts(e: *E, L: u32, n: i64, x: Arg, pk: Arg, again: bool) !Arg {
+     const xg = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, 0);
+     const xu = try e.view(.{ .buf = "s.ex.z" }, .f16, &.{ P, D }, &.{ D, 1 }, P * D * 2);
+     const xd = try e.view(.{ .buf = "s.ex.xg" }, .f16, &.{ P, I }, &.{ I, 1 }, 0);
+-    // a pair reads its outputs back as fp32 views (moeRows), so its joint call keeps fp32
++    // a pair's parts read the outputs back in the type its joint call left (moeRows): fp32, or fp16 with TF_DSV41_PF_Y16
+     const use_bf16_y = e.o.pf_moe_bf16_y and e.o.pair == .none and e.o.gm_v2 != .off and e.cfg.shared_experts > 0 and @rem(D, 4) == 0 and P >= 64 and (I & 63) == 0 and (D & 127) == 0;
+-    const y_dtype: calls.Dt = if (use_bf16_y) .bf16 else .f32;
++    const y_dtype: calls.Dt = if (y16(e)) .f16 else if (use_bf16_y) .bf16 else .f32;
+     const y = try e.view(.{ .buf = "s.ex.z" }, y_dtype, &.{ P, D }, &.{ D, 1 }, 0);
+     const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
+     const lim: f64 = E.dec(e.cfg.swiglu_limit);
+     const routed_x: gm2pf.Routed = .{ .L = L, .pre = pre, .P = P, .Et = Et, .D = D, .I = I, .pk = pk, .xg = xg, .xu = xu, .xd = xd, .y = y, .ticket = ticket, .limit = lim, .widths = widths, .x = x, .topk = topk, .most = if (e.o.pair == .joint) 2 * gm2pf.segment_pairs else gm2pf.segment_pairs };
++    if (y16(e) and !gm2pf.compactOK(routed_x, 1)) return error.Unsupported; // the fp16 store is the compact down's
++    if (gm2pf.prunes(e, P) and !gm2pf.ringOn(e, routed_x)) return error.Unsupported; // rot_kernel would read a dropped pick
+     // TF_DSV41_PF_RING: the ring gate rotates its own inputs
+     if (!gm2pf.ringOn(e, routed_x)) try e.ext("tf_dsv41_x3gm_v1.rot", &.{
+         x,           .{ .i = D }, pk,          try e.weight("{s}.w1.suh", .{pre}, .f16, &.{ Et, D }), try e.weight("{s}.w3.suh", .{pre}, .f16, &.{ Et, D }),
+@@ -326,6 +327,11 @@ pub fn experts(e: *E, L: u32, n: i64, x: Arg, pk: Arg, again: bool) !Arg {
+     return y;
+ }
+ 
++/// TF_DSV41_PF_Y16: whether this part of a pair leaves / reads the routed experts' outputs in fp16.
++fn y16(e: *const E) bool {
++    return e.o.pf_y16 and e.o.pair != .none;
++}
++
+ /// Pre-combine routed experts when shared experts are disabled or `D % 4 != 0`.
+ pub fn prepareRouted(e: *E, y: Arg, w6: Arg, n: i64, D: i64, topk: i64) !?Arg {
+     if (e.cfg.shared_experts > 0 and @rem(D, 4) == 0) return null;
+@@ -340,6 +346,8 @@ pub fn finishMoeOutput(e: *E, routed: ?Arg, y: Arg, w6: Arg, sy: Arg, part: Arg,
+         try e.glue("moe_sum", &.{ rbuf, sy, part });
+         return;
+     }
++    // TF_DSV41_PF_TOPP: a dropped expert's outputs were never written, so a kernel of its own leaves them out
++    if (y.t.dt == .f32 and e.o.pf_topp > 0.0) return e.ext("tensorfold_exl3_experts_v1.combine_add", &.{ y, w6, sy, part, .{ .i = rows }, .{ .i = D }, .{ .i = topk }, .{ .b = true } });
+     try e.ext("tensorfold_exl3_experts_v1.combine_add", &.{ y, w6, sy, part, .{ .i = rows }, .{ .i = D }, .{ .i = topk } });
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/block_prefill_pair.zig b/zig/src/families/deepseek_v41/block_prefill_pair.zig
+index 610e0e469..ddc199c68 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_pair.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_pair.zig
+@@ -33,7 +33,7 @@ fn second(a: std.mem.Allocator, x: Arg, na: i64, D: i64, topk: i64) !Arg {
+             } else if (eql(u8, r, "L.gm.pick") or eql(u8, r, "L.gm.wts")) {
+                 u.offset += na * topk * 4;
+             } else if (eql(u8, r, "s.ex.z")) {
+-                u.offset += na * topk * D * 4;
++                u.offset += na * topk * D * @as(i64, if (t.dt == .f16) 2 else 4);
+             } else if (!ownsRole(r)) {
+                 return x;
+             } else u.role = .{ .buf = try emit.ownRole(a, r, "b~") };
+@@ -71,6 +71,7 @@ fn carry(a: std.mem.Allocator, L: u32, na: i64, head_dim: i64) !calls.Call {
+ /// at a time.
+ pub fn emitPair(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, na: i64, nb: i64, start: i64) ![]calls.Call {
+     if (!o.pf_pair or o.pair != .none or layers.len < 2 or na < nb or nb < pair_min or na > o.prefill_rows) return error.Unsupported;
++    if (o.pf_y16 and (cfg.shared_experts == 0 or @mod(cfg.hidden, 4) != 0)) return error.Unsupported; // the fused sum alone reads fp16
+     if (o.image_rows != 0 or o.image_keep or o.trace or o.format == .release_fp8) return error.Unsupported;
+     if (o.gm_v2 != .one or o.gm_gu2 or o.pf_tbo or o.pf4k or o.pf_overlap > 0) return error.Unsupported;
+     if (o.pool) |pl| if (pl.split) return error.Unsupported; // split KV's exchanges: one segment a run
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 3802a74c9..08869546c 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -97,6 +97,8 @@ pub fn experts(f: dk.exl3.Functions) void {
+     note(f.down_epilogue, 32, 0, 1);
+     note(f.combine, 256, 0, 1);
+     note(f.combine_add, 256, 0, 1);
++    note(f.combine_add_y16, 256, 0, 1);
++    note(f.combine_add_prune, 256, 0, 1);
+     for (f.down_combine) |fun| note(fun, 1024, 0, 1); // Ops permits up to 32 routed slots.
+     for (f.gm_dequant) |fun| note(fun, 32, 0, 1);
+     for (f.gm_rot) |row| for (row) |fun| note(fun, 256, 0, 1);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 4b174191e..0670b0aa5 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 154, 85, 48, 58 }, counts);
++    try t.expectEqual([4]usize{ 155, 85, 49, 58 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index dc95f5fd0..30001d69d 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -239,6 +239,7 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+     }
+     if (eql(u8, step, "gm_picks")) {
+         const pick = x[0].arg.t;
++        if (x.len == 7) return k.gmPicksPrune(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), x[4].arg.f, x[5].arg.f, @intCast(x[6].arg.i));
+         return k.gmPicks(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t));
+     }
+     if (eql(u8, step, "gm_ticket")) {
+diff --git a/zig/src/families/deepseek_v41/gm2pf.zig b/zig/src/families/deepseek_v41/gm2pf.zig
+index a978587a7..a8f1bcef7 100644
+--- a/zig/src/families/deepseek_v41/gm2pf.zig
++++ b/zig/src/families/deepseek_v41/gm2pf.zig
+@@ -40,7 +40,7 @@ pub fn shortRows() i64 {
+     return std.fmt.parseInt(i64, std.mem.span(v), 10) catch 2048;
+ }
+ 
+-fn compactOK(r: Routed, projection: usize) bool {
++pub fn compactOK(r: Routed, projection: usize) bool {
+     if (!compactOn()) return false;
+     const widths = r.widths orelse return false;
+     const supported: u32 = (1 << 5) | (1 << 6);
+@@ -110,6 +110,12 @@ pub fn ringOn(e: *const E, r: Routed) bool {
+     return ringBits() & 1 != 0 and e.o.gm_v2 == .one and r.P >= 6 * 512 and compactOK(r, 0) and !gu2On(e, r);
+ }
+ 
++/// TF_DSV41_PF_TOPP: whether a call over `P` picks may hold dropped ones (= Et). Only the ring gate may: it rotates a pass's
++/// members; rot_kernel rotates every pick and would read past the expert table. `experts` refuses the rest.
++pub fn prunes(e: *const E, P: i64) bool {
++    return e.o.pf_topp > 0.0 and ringBits() & 1 != 0 and e.o.gm_v2 == .one and P >= 6 * 512;
++}
++
+ pub const ring_slots: i64 = 16; // exl3_block_x3gm.ring_slots (separate build module)
+ 
+ /// Rotation and gate / up in one launch; the ring is the head of the rotated inputs' scratch.
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 351d5cadd..91e1422b3 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -550,6 +550,23 @@ pub fn gmPicks(o: Ops, pick: u64, wts: u64, ld: usize, routed: usize, n: usize,
+     try o.pfGo(.gm_picks, n * routed, &a);
+ }
+ 
++/// `gmPicks` after decode's top-p prune (min_k 3): a dropped pick becomes `Et`, its weight 0 (TF_DSV41_PF_TOPP).
++pub fn gmPicksPrune(o: Ops, pick: u64, wts: u64, ld: usize, routed: usize, n: usize, pk: u64, w6: u64, topp: f64, scale: f64, Et: usize) !void {
++    if (routed > 8) return error.Shape;
++    if (n * routed == 0) return;
++    var a: cuda.Args = .{};
++    a.add(pick);
++    a.add(wts);
++    for ([_]usize{ ld, routed, n }) |v| a.add(@as(c_int, @intCast(v)));
++    a.add(pk);
++    a.add(w6);
++    a.add(@as(f32, @floatCast(topp)));
++    a.add(@as(f32, @floatCast(scale)));
++    a.add(@as(c_int, 3));
++    a.add(@as(c_int, @intCast(Et)));
++    try o.pfGo(.gm_picks_prune, n, &a);
++}
++
+ /// One width's picks: out[p] = k2tab[pick[p]] == k2 ? pick[p] : E (the input of gmPlan).
+ pub fn widthMask(o: Ops, pick: u64, P: usize, k2tab: u64, E: usize, k2: u32, out: u64) !void {
+     if (P == 0) return;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index cfb815986..75bf8c2d8 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -473,8 +473,9 @@ pub const pfglue = struct {
+         "_ZN12dsv41_pfglue19f64_bf16_f32_kernelEPKdPfx",
+         "_ZN12dsv41_pfglue16widen_cat_kernelEPKtS1_iiPf",
+         "_ZN12dsv41_pfglue16ring_copy_kernelEPKhiPhixxx",
++        "dsv41_gm_picks_prune",
+     };
+-    pub const Kind = enum(u3) { top_positions, cand_keys, counts, gm_picks, width_mask, f64_bf16_f32, widen_cat, ring_copy };
++    pub const Kind = enum(u4) { top_positions, cand_keys, counts, gm_picks, width_mask, f64_bf16_f32, widen_cat, ring_copy, gm_picks_prune };
+     /// index.top_positions' largest `count` (TOPK 512, TOPK_BLOCKS 2,048)
+     pub const max_count = 2048;
+ };
+@@ -1287,6 +1288,7 @@ pub const Ops = struct {
+     pub const candKeys = glue_ops.candKeys;
+     pub const visibleCounts = glue_ops.visibleCounts;
+     pub const gmPicks = glue_ops.gmPicks;
++    pub const gmPicksPrune = glue_ops.gmPicksPrune;
+     pub const widthMask = glue_ops.widthMask;
+     pub const f64Bf16F32 = glue_ops.f64Bf16F32;
+     pub const widenCat = glue_ops.widenCat;
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index f84a4f887..cf02aad96 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -230,12 +230,20 @@ pub fn expertsExt(o: exl3.Ops, func: []const u8, args: []const Arg, kwargs: []co
+         return true;
+     }
+     if (is(func, "combine_add")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "y", "wts", "sy", "out", "rows", "D", "slots" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "y", "wts", "sy", "out", "rows", "D", "slots", "pruned" } };
+         const y_t = try c.tensor(0);
+         if (y_t.dtype == .bf16) {
+             try o.gmCombineAddBf16(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+             return true;
+         }
++        if (y_t.dtype == .f16) {
++            try o.combineAddY16(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
++            return true;
++        }
++        if (try c.boolean(7, false)) {
++            try o.combineAddPrune(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
++            return true;
++        }
+         try o.combineAdd(y_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.usz(4), try c.usz(5), try c.usz(6));
+         return true;
+     }
+@@ -411,7 +419,11 @@ pub fn x3gmExt(o: exl3.Ops, scratch: ?*ops.PfdFp8Scratch, func: []const u8, args
+         const raw_cfg = try c.usz(13);
+         const compact = raw_cfg == 1214; // gm2pf.compact_cfg (separate build module)
+         const cfg: usize = if (compact) 0 else raw_cfg;
+-        if (gmV3Enabled()) {
++        if (y_t.dtype == .f16) {
++            // TF_DSV41_PF_Y16: fp16 outputs, the compact launch alone
++            if (!compact or !gmV3Enabled() or !try c.boolean(14, true) or !try c.boolean(15, false)) return error.WrongArgument;
++            try o.gm3DownY16(xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), y_t.ptr, K, N);
++        } else if (gmV3Enabled()) {
+             try o.gm3Down(gm_v3_pick.dn, compact, xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, try c.boolean(14, true), try c.boolean(15, false));
+         } else {
+             try o.gm2Down(xd_t.ptr, try c.ptr(1), try c.ptr(2), try c.ptr(3), try c.ptr(4), try c.ptr(5), try c.ptr(6), try c.ptr(7), try c.ptr(8), try c.ptr(9), try c.ptr(10), K, N, cfg, try c.boolean(14, true), try c.boolean(15, false));
+diff --git a/zig/src/families/deepseek_v41/pfpair_test.zig b/zig/src/families/deepseek_v41/pfpair_test.zig
+index 7699c592c..03d6be53d 100644
+--- a/zig/src/families/deepseek_v41/pfpair_test.zig
++++ b/zig/src/families/deepseek_v41/pfpair_test.zig
+@@ -308,3 +308,119 @@ test "TF_DSV41_PF_PAIR: refused where a segment's rows would not be the ones it
+     o.pf_pair = false;
+     try testing.expectError(error.Unsupported, bp.emitPair(s.a, &s.cfg, &s.w, o, s.layers, 2048, 2048, 0));
+ }
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++
++test "TF_DSV41_PF_Y16: a pair's expert outputs in fp16, written once and read where they were written; no other call changes" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var s = try Setup.init(a);
++    _ = setenv("TF_DSV41_PF_COMPACT", "1", 1);
++    defer _ = unsetenv("TF_DSV41_PF_COMPACT");
++    try testing.expectError(error.Unsupported, bp.emitPair(a, &s.cfg, &s.w, y16: {
++        var o = s.options(cases[0]);
++        o.pf_y16 = true;
++        break :y16 o;
++    }, s.layers, 2048, 2048, 0)); // the fixture's widths: no kernel that stores fp16
++    for (0..s.cfg.layers) |L| try s.w.gm.put(a, @intCast(L), .{ 1 << 5 | 1 << 6, 1 << 5 | 1 << 6 }); // the served pack's
++    const D: i64 = s.cfg.hidden;
++    const topk: i64 = s.cfg.expertsOf(0).topk;
++    for (cases) |c| {
++        var o = s.options(c);
++        const off = try bp.emitPair(a, &s.cfg, &s.w, o, s.layers, c.na, c.nb, c.start);
++        const lone = try bp.emitReplay(a, &s.cfg, &s.w, o, s.layers, c.na, c.start, .encoder);
++        o.pf_y16 = true;
++        const on = try bp.emitPair(a, &s.cfg, &s.w, o, s.layers, c.na, c.nb, c.start);
++        // a segment alone keeps fp32
++        try testing.expectEqualDeep(lone, try bp.emitReplay(a, &s.cfg, &s.w, o, s.layers, c.na, c.start, .encoder));
++        try testing.expectEqual(off.len, on.len);
++        const all = (c.na + c.nb) * topk; // pairs of a joint call
++        var written: usize = 0;
++        var read: i64 = 0;
++        for (off, on) |x, y| {
++            const down = eql(u8, x.name, "tf_dsv41_x3gm_v1.down2");
++            const sum = eql(u8, x.name, "tensorfold_exl3_experts_v1.combine_add");
++            if (!down and !sum) {
++                try testing.expectEqualDeep(x, y);
++                continue;
++            }
++            const at: usize = if (down) 10 else 0;
++            for (x.args, y.args, 0..) |v, w, i| if (i != at) try testing.expectEqualDeep(v, w);
++            const v = x.args[at].arg.t;
++            const w = y.args[at].arg.t;
++            try testing.expectEqualStrings("s.ex.z", w.role.buf);
++            try testing.expect(v.dt == .f32 and w.dt == .f16);
++            try testing.expectEqualSlices(i64, v.shape, w.shape);
++            try testing.expectEqualSlices(i64, v.stride, w.stride);
++            try testing.expectEqual(@divExact(v.offset, 2), w.offset);
++            if (down) {
++                try testing.expectEqual(@as(i64, 0), w.offset);
++                try testing.expectEqual(all, w.shape[0]);
++                if (written > 0) try testing.expectEqual(all, read); // the layer before: every pair summed once
++                written += 1;
++                read = 0;
++            } else {
++                // B's sums read past A's pairs
++                const first = @divExact(w.offset, D * 2);
++                try testing.expect(if (y.second) first >= c.na * topk else first < c.na * topk);
++                try testing.expect(first + w.shape[0] <= all);
++                read += w.shape[0];
++            }
++        }
++        try testing.expectEqual(all, read);
++        try testing.expectEqual(s.layers.len - 1, written);
++    }
++}
++
++test "TF_DSV41_PF_TOPP: only the pick copies and the sums that read them change, on the ring gate's path alone" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var s = try Setup.init(a);
++    _ = setenv("TF_DSV41_PF_COMPACT", "1", 1);
++    defer _ = unsetenv("TF_DSV41_PF_COMPACT");
++    for (0..s.cfg.layers) |L| try s.w.gm.put(a, @intCast(L), .{ 1 << 5 | 1 << 6, 1 << 5 | 1 << 6 }); // the served pack's
++    const Et: i64 = s.cfg.expertsOf(0).count;
++    for ([_]bool{ false, true }) |ring| {
++        if (ring) _ = setenv("TF_DSV41_PF_RING", "3", 1) else _ = unsetenv("TF_DSV41_PF_RING");
++        defer _ = unsetenv("TF_DSV41_PF_RING");
++        for (cases) |c| {
++            var o = s.options(c);
++            const off = try bp.emitPair(a, &s.cfg, &s.w, o, s.layers, c.na, c.nb, c.start);
++            o.pf_topp = 0.85;
++            const on = try bp.emitPair(a, &s.cfg, &s.w, o, s.layers, c.na, c.nb, c.start);
++            try testing.expectEqual(off.len, on.len);
++            var picks: usize = 0;
++            var sums: usize = 0; // told that dropped experts wrote nothing
++            for (off, on) |x, y| {
++                if (eql(u8, x.name, "tensorfold_exl3_experts_v1.combine_add")) {
++                    try testing.expectEqual(@as(usize, 8), y.args.len);
++                    for (x.args, y.args[0..7]) |v, w| try testing.expectEqualDeep(v, w);
++                    try testing.expect(y.args[7].arg.b);
++                    sums += 1;
++                    continue;
++                }
++                if (!ring or !eql(u8, x.name, "glue.gm_picks")) {
++                    try testing.expectEqualDeep(x, y);
++                    continue;
++                }
++                picks += 1;
++                try testing.expectEqual(@as(usize, 7), y.args.len);
++                for (x.args, y.args[0..4]) |v, w| try testing.expectEqualDeep(v, w);
++                try testing.expectEqual(@as(f64, 0.85), y.args[4].arg.f);
++                try testing.expectEqual(Et, y.args[6].arg.i);
++            }
++            try testing.expect(sums >= s.layers.len);
++            if (ring) try testing.expect(picks >= s.layers.len); // at least one segment a layer
++        }
++        // a segment of its own too short for the ring gate rotates every pick: none may be dropped
++        var o = s.options(cases[0]);
++        const off = try bp.emitReplay(a, &s.cfg, &s.w, o, s.layers, 256, 0, .encoder);
++        o.pf_topp = 0.85;
++        const on = try bp.emitReplay(a, &s.cfg, &s.w, o, s.layers, 256, 0, .encoder);
++        try testing.expectEqual(off.len, on.len);
++        for (off, on) |x, y| if (!eql(u8, x.name, "tensorfold_exl3_experts_v1.combine_add")) try testing.expectEqualDeep(x, y);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 83f49245b..1d0e10a47 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -89,6 +89,16 @@ pub fn pfPair(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PF_PAIR", get("TF_DSV41_PF_PAIR"), false);
+ }
+ 
++/// TF_DSV41_PF_TOPP (unset / 0: off, else up to 1): block.Options.pf_topp.
++pub fn pfTopp(get: Get) !f64 {
++    return @import("sys").environment.value(f64, "TF_DSV41_PF_TOPP", get("TF_DSV41_PF_TOPP"), 0.0);
++}
++
++/// TF_DSV41_PF_Y16: block.Options.pf_y16.
++pub fn pfY16(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_PF_Y16", get("TF_DSV41_PF_Y16"), false);
++}
++
+ /// TF_DSV41_PF_EARLY (0 / 1 / 2): forward_prefill.State.early, and at 2 .first_reads.
+ pub fn pfEarly(get: Get) !u8 {
+     return @import("sys").environment.value(u8, "TF_DSV41_PF_EARLY", get("TF_DSV41_PF_EARLY"), 0);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 8a26c8e9b..9f9af37ec 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -150,6 +150,16 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     if (f.opts.pf_split > 0) std.log.scoped(.dsv41).info("prefill split: row-wise encoder work on half of a segment's rows a rank", .{});
+     f.opts.gm_gu2 = try gmGu2(&env);
+     f.opts.pf_pair = try pk.pfPair(&env);
++    f.opts.pf_y16 = try pk.pfY16(&env);
++    f.opts.pf_topp = try pk.pfTopp(&env);
++    if (f.opts.pf_topp > 0 and (@import("gm2pf.zig").ringBits() & 1 == 0 or f.opts.gm_v2 != .one or @import("gm2pf.zig").shortRows() > 512)) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_TOPP needs TF_DSV41_PF_RING bit 1, TF_DSV41_GM_V2=1 and TF_DSV41_PF_SHORT of at most 512", .{});
++        return error.BadKnob;
++    }
++    if (f.opts.pf_y16 and !f.opts.pf_pair) {
++        std.log.scoped(.dsv41).err("TF_DSV41_PF_Y16 needs TF_DSV41_PF_PAIR=1", .{});
++        return error.BadKnob;
++    }
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index d4fe427a6..e75a6ad34 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -71,6 +71,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PF_SWAP", .scope = .dsv41, .kind = .flag, .forms = "0 (a split segment's partials swapped by NCCL) or 1 (through pinned slots over RDMA, behind their producers; needs TF_DSV41_PF_SPLIT and TF_COMM_BACKEND=roce)" },
+     .{ .name = "TF_DSV41_PF_IX", .scope = .dsv41, .kind = .flag, .forms = "0 (the Triton streaming index top-k) or 1 (ix_pf.cuh; TF_DSV41_STREAM_RB 2)" },
+     .{ .name = "TF_DSV41_PF_PAIR", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (a prompt's encoder segments two at a time, their routed experts in one call; needs TF_DSV41_PREFILL=replay, TF_DSV41_GM_V2=1 and TF_DSV41_PF_COMPACT=1)" },
++    .{ .name = "TF_DSV41_PF_Y16", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (a pair of prefill segments keeps its routed experts' outputs in fp16, not fp32: other rounding; needs TF_DSV41_PF_PAIR)" },
++    .{ .name = "TF_DSV41_PF_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (off) or up to 1: prefill drops a row's low-weight experts as TF_DSV41_EXPERT_TOPP does in decode (other outputs)" },
+     .{ .name = "TF_DSV41_PF_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (a full prefill segment's routed experts of 5 and 6 bits through the compact kernels; needs TF_DSV41_GM_V2=1)" },
+     .{ .name = "TF_DSV41_PF_DENSE_NARROW", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (the fused dense prefill GEMM's configuration 8 for launches of few blocks)" },
+     .{ .name = "TF_DSV41_PF_SHORT", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2048, .forms = "1 to 2048: the fewest rows of a prefill segment that run the compact expert kernels (default 2048; needs TF_DSV41_PF_COMPACT)" },
+-- 
+2.43.0
+
