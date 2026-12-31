@@ -324,6 +324,7 @@ done
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
 check_session_disk_knobs
+check_search_knobs
 check_prepared_knobs
 check_bus_knobs
 check_prompt_split_knobs

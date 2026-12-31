@@ -633,6 +633,8 @@ dsv41_engine_env() {
   [[ -z "$L2PF_O_NO_IX" ]] || _out+=("TF_DSV41_L2PF_O_NO_IX=$L2PF_O_NO_IX")
   [[ -z "$L2PF_F2" ]] || _out+=("TF_DSV41_L2PF_F2=$L2PF_F2")
   [[ -z "$L2PF_O_MB" ]] || _out+=("TF_DSV41_L2PF_O_MB=$L2PF_O_MB")
+  [[ -z "${L2PF_O_LATE:-${TF_DSV41_L2PF_O_LATE:-}}" ]] || _out+=("TF_DSV41_L2PF_O_LATE=${L2PF_O_LATE:-$TF_DSV41_L2PF_O_LATE}")
+  [[ -z "${REINDEX_FIRST:-${TF_DSV41_REINDEX_FIRST:-}}" ]] || _out+=("TF_DSV41_REINDEX_FIRST=${REINDEX_FIRST:-$TF_DSV41_REINDEX_FIRST}")
   [[ -z "$L2PF_F_MB" ]] || _out+=("TF_DSV41_L2PF_F_MB=$L2PF_F_MB")
   [[ -z "$L2PF_X_MB" ]] || _out+=("TF_DSV41_L2PF_X_MB=$L2PF_X_MB")
   [[ -z "$L2PF_HEAD_MB" ]] || _out+=("TF_DSV41_L2PF_HEAD_MB=$L2PF_HEAD_MB")
@@ -802,6 +804,13 @@ check_bus_knobs() {
   local pieces="${BUS_PIECES:-${TF_DSV41_BUS_PIECES:-0}}" lead="${BUS_LEAD_US:-${TF_DSV41_BUS_LEAD_US:-12}}"
   [[ "$pieces" =~ ^(0|[1-9][0-9]?)$ ]] && (( pieces <= 64 )) || die "BUS_PIECES must be an integer from 0 to 64, not $pieces"
   [[ "$lead" =~ ^(0|[1-9][0-9]?)$ ]] && (( lead <= 63 )) || die "BUS_LEAD_US must be an integer from 0 to 63, not $lead"
+}
+
+check_search_knobs() {
+  [[ "${L2PF_O_LATE:-${TF_DSV41_L2PF_O_LATE:-0}}" =~ ^(0|1|off|full|reindex|all|beside)$ ]] || \
+    die "L2PF_O_LATE must be 0, 1, off, full, reindex, all or beside, not ${L2PF_O_LATE:-$TF_DSV41_L2PF_O_LATE}"
+  [[ "${REINDEX_FIRST:-${TF_DSV41_REINDEX_FIRST:-0}}" =~ ^(0|1|off|side|main)$ ]] || \
+    die "REINDEX_FIRST must be 0, 1, off, side or main, not ${REINDEX_FIRST:-$TF_DSV41_REINDEX_FIRST}"
 }
 
 check_prepared_knobs() {

@@ -808,6 +808,37 @@ class PreparedState(ScriptTest):
 
 
 
+class SearchOrder(StartRestart):
+    """L2PF_O_LATE and REINDEX_FIRST forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+
+    def test_unset_set_wrong_and_both_containers(self):
+        run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
+        for name, words, bad_values in [
+            ("L2PF_O_LATE", ("1", "full", "reindex", "all", "beside", "off"), ("2", "on", "side", "1 ")),
+            ("REINDEX_FIRST", ("1", "side", "main", "off"), ("2", "on", "full", "-1")),
+        ]:
+            engine = f"TF_DSV41_{name}"
+            for extra, want in [
+                ({}, []),
+                ({name: ""}, []),
+                *[({name: word}, [f"{engine}={word}"]) for word in words],
+                ({engine: "1"}, [f"{engine}=1"]),
+                ({engine: "1", name: "0"}, [f"{engine}=0"]),
+            ]:
+                with self.subTest(extra=extra):
+                    code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual([x for x in out.splitlines() if x.startswith(engine + "=")], want)
+            code, out = self.run_script(["start.sh"], {**run, name: "1"})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"{engine}=1"), 2, out)
+            for bad in bad_values:
+                with self.subTest(name=name, bad=bad):
+                    code, out = self.run_script(["start.sh"], {**run, name: bad})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn(f"{name} must be", out)
+
+
 class ResidentLimit(ScriptTest):
     """SESSION_RESIDENT_GIB forwards when set and validates finite non-negative range before restart."""
 
