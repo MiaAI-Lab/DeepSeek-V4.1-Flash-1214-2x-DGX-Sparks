@@ -1,0 +1,207 @@
+From 8506734f424465bf5751f9717fa100bbd2f655f4 Mon Sep 17 00:00:00 2001
+From: Maksim Kleshchenok <5641375+gulldan@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:49:10 +0000
+Subject: [PATCH] server: 0212 TENSORFOLD_TOOL_NONE_NOTE=1 ends a tool_choice
+ none conversation with a sentence (#336)
+
+---
+ zig/src/server/anthropic.zig          |  2 +-
+ zig/src/server/deepseek_chat_test.zig | 77 +++++++++++++++++++++++++++
+ zig/src/server/openai.zig             |  3 +-
+ zig/src/server/tokens.zig             |  2 +-
+ zig/src/server/tool_none_note.zig     | 55 +++++++++++++++++++
+ 5 files changed, 136 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/server/tool_none_note.zig
+
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index 3c731b01..d0d96f37 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -58,7 +58,7 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors
+     if (chat.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try rendered.put(cx.a, "hidden_tools", h);
+     cx.template_fields = .{ .object = rendered };
+     const tools = try tool_specs.rendered(cx, chat.get("tools"), chat.get("tool_choice"));
+-    const normalized = try messages_mod.normalizeWith(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.media());
++    const normalized = try messages_mod.normalizeWith(cx, try @import("tool_none_note.zig").apply(cx, chat.get("messages"), chat.get("tools"), chat.get("tool_choice")), "system", srv.needs_user_after_tool, srv.media());
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, chat.get("tools"), srv.text.deferred_native);
+     const explicit_off = client_thinking and !(thinking.enable orelse true);
+     const effort = srv.effortFor(thinking.effort);
+diff --git a/zig/src/server/deepseek_chat_test.zig b/zig/src/server/deepseek_chat_test.zig
+index 2dd50df4..095b300f 100644
+--- a/zig/src/server/deepseek_chat_test.zig
++++ b/zig/src/server/deepseek_chat_test.zig
+@@ -308,6 +308,83 @@ test "DeepSeek chat: explicit thinking off is the encoder's own switch, publishe
+     try t.expectEqualSlices(u32, off, script.seen);
+ }
+ 
++fn parsed(a: std.mem.Allocator, text: []const u8) !json.Value {
++    return switch (try json.parseText(a, text)) {
++        .ok => |v| v,
++        else => error.BadJson,
++    };
++}
++
++test "DeepSeek chat: TENSORFOLD_TOOL_NONE_NOTE ends the submitted prompt with the note under tool_choice none only" {
++    const note = @import("tool_none_note.zig");
++    const env = @import("sys").env;
++    defer _ = env.unsetenv("TENSORFOLD_TOOL_NONE_NOTE");
++    const tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}]";
++    const none = tools ++ ",\"tool_choice\":\"none\"";
++    const call = "{\"role\":\"user\",\"content\":\"H\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"R\"}";
++    const Case = struct { set: [:0]const u8, messages: []const u8, rest: []const u8, same: ?[]const u8 };
++    for ([_]Case{
++        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":\"H\"}", .rest = none, .same = "{\"role\":\"user\",\"content\":\"H\\n\\n" ++ note.note ++ "\"}" },
++        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":\"\"}", .rest = none, .same = "{\"role\":\"user\",\"content\":\"" ++ note.note ++ "\"}" },
++        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"H\"}]}", .rest = none, .same = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"H\"},{\"type\":\"text\",\"text\":\"\\n\\n" ++ note.note ++ "\"}]}" },
++        .{ .set = "1", .messages = call, .rest = none, .same = call ++ ",{\"role\":\"user\",\"content\":\"" ++ note.note ++ "\"}" },
++        .{ .set = "0", .messages = call, .rest = none, .same = null },
++        .{ .set = "1", .messages = call, .rest = tools, .same = null },
++        .{ .set = "1", .messages = call, .rest = ",\"tool_choice\":\"none\"", .same = null },
++    }) |case| {
++        var seen: [2][]const u32 = undefined;
++        for (&seen, [_][]const u8{ case.messages, case.same orelse case.messages }, 0..) |*ids, messages, i| {
++            _ = env.setenv("TENSORFOLD_TOOL_NONE_NOTE", if (i == 0) case.set else "0", 1);
++            var arena: std.heap.ArenaAllocator = .init(t.allocator);
++            defer arena.deinit();
++            const a = arena.allocator();
++            var tmp = try fixture(a, "deepseek_v41");
++            defer tmp.deinit();
++            var problem: []const u8 = "";
++            const hf = try HfText.load(a, t.io, tmp.path, null, a, &problem);
++            defer hf.deinit();
++            var script: Script = .{};
++            const srv = try @import("server.zig").Server.init(a, t.io, script.engine(), hf.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++            defer srv.deinit();
++            var reply: Reply = .{};
++            var conn = try @import("http_conn.zig").Conn.init(a, -1, "fixture");
++            defer conn.deinit();
++            const body = try parsed(a, try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"max_tokens\":1,\"messages\":[{s}]{s}}}", .{ messages, case.rest }));
++            var cx: @import("errors.zig").Cx = .{ .a = a };
++            const counted = try @import("tokens.zig").messageIds(srv, &cx, body);
++            @import("openai.zig").run(srv, a, reply.out(), .{ .conn = &conn }, true, body);
++            try t.expectEqual(@as(u16, 200), reply.code);
++            try t.expectEqualSlices(u32, script.seen, counted);
++            ids.* = try t.allocator.dupe(u32, script.seen);
++        }
++        defer for (seen) |ids| t.allocator.free(ids);
++        try t.expectEqualSlices(u32, seen[1], seen[0]);
++    }
++}
++
++test "TENSORFOLD_TOOL_NONE_NOTE: assistant and system endings stay, the request's own values are not changed, bad values are refused" {
++    const note = @import("tool_none_note.zig");
++    const env = @import("sys").env;
++    defer _ = env.unsetenv("TENSORFOLD_TOOL_NONE_NOTE");
++    var arena: std.heap.ArenaAllocator = .init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: @import("errors.zig").Cx = .{ .a = a };
++    const tools = try parsed(a, "[{\"name\":\"f\"}]");
++    const none: json.Value = .{ .string = "none" };
++    _ = env.setenv("TENSORFOLD_TOOL_NONE_NOTE", "1", 1);
++    for ([_][]const u8{ "assistant", "system" }) |role| {
++        const m = try parsed(a, try std.fmt.allocPrint(a, "[{{\"role\":\"{s}\",\"content\":\"A\"}}]", .{role}));
++        try t.expectEqual(m.array.ptr, (try note.apply(&cx, m, tools, none)).?.array.ptr);
++    }
++    const m = try parsed(a, "[{\"role\":\"user\",\"content\":\"A\"}]");
++    try t.expect(std.mem.endsWith(u8, (try note.apply(&cx, m, tools, none)).?.array[0].get("content").?.string, note.note));
++    try t.expectEqualStrings("A", m.array[0].get("content").?.string);
++    _ = env.setenv("TENSORFOLD_TOOL_NONE_NOTE", "yes", 1);
++    try t.expectError(error.Refused, note.apply(&cx, m, tools, none));
++    try t.expectEqual(m.array.ptr, (try note.apply(&cx, m, tools, .{ .string = "auto" })).?.array.ptr);
++}
++
+ test "DeepSeek chat: tool-only Jinja metadata does not replace the native encoder" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index d5a1f280..b9eb23a8 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -135,7 +135,8 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
+     if (is_chat) {
+         const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v)) orelse body.get("messages") else body.get("messages");
+-        input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
++        const noted = try @import("tool_none_note.zig").apply(cx, raw_msgs, body.get("tools"), body.get("tool_choice"));
++        input.messages = try messages.normalizeWith(cx, noted, "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
+         const req_tools = body.get("tools");
+         const req_choice = body.get("tool_choice");
+diff --git a/zig/src/server/tokens.zig b/zig/src/server/tokens.zig
+index 769e7528..40ba3873 100644
+--- a/zig/src/server/tokens.zig
++++ b/zig/src/server/tokens.zig
+@@ -26,7 +26,7 @@ fn flag(cx: *Cx, body: Value, name: []const u8, default: bool) errors.Refused!bo
+ /// The ids a body renders to, with main's named effort and media expansion preserved.
+ pub fn messageIds(srv: *Server, cx: *Cx, body: Value) errors.Refused![]const u32 {
+     const generation = try flag(cx, body, "add_generation_prompt", true);
+-    const normalized = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
++    const normalized = try messages.normalizeWith(cx, try @import("tool_none_note.zig").apply(cx, body.get("messages"), body.get("tools"), body.get("tool_choice")), "system", srv.needs_user_after_tool, srv.media());
+     const msgs = try @import("deferred_tools.zig").resolve(cx, normalized, body.get("tools"), srv.text.deferred_native);
+     const tools = tool_specs.rendered(cx, body.get("tools"), body.get("tool_choice")) catch |e| switch (e) {
+         error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
+diff --git a/zig/src/server/tool_none_note.zig b/zig/src/server/tool_none_note.zig
+new file mode 100644
+index 00000000..50af34fd
+--- /dev/null
++++ b/zig/src/server/tool_none_note.zig
+@@ -0,0 +1,55 @@
++//! TENSORFOLD_TOOL_NONE_NOTE=1: a sentence at the end of the conversation when tool_choice "none" keeps the tools in the prompt.
++//! Without it a model that wants another call writes only the call, which is taken out, and the reply is empty.
++const std = @import("std");
++const json = @import("json");
++const errors = @import("errors.zig");
++const tool_specs = @import("tool_specs.zig");
++const Value = json.Value;
++const Cx = errors.Cx;
++
++pub const note = "(Tool calls are switched off for this answer. Reply in plain text now. If a tool would be needed, say in one sentence that it cannot be used.)";
++
++pub fn enabled() !bool {
++    const v = std.mem.trim(u8, std.mem.span(std.c.getenv("TENSORFOLD_TOOL_NONE_NOTE") orelse return false), " ");
++    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
++    if (std.mem.eql(u8, v, "1")) return true;
++    return error.InvalidEnvironment;
++}
++
++/// `messages` with the note after everything the client sent, so the cached prefix stays valid. The request's own values are
++/// not changed. A conversation that ends with an assistant turn (a prefill) or a system message is left as it is.
++pub fn apply(cx: *Cx, messages: ?Value, tools: ?Value, choice: ?Value) errors.Refused!?Value {
++    if (!tool_specs.choiceDisables(choice)) return messages;
++    if (!(enabled() catch return cx.fail(.server, "invalid TENSORFOLD_TOOL_NONE_NOTE: expected 0 or 1", .{}))) return messages;
++    if (tools == null or tools.? != .array or tools.?.array.len == 0) return messages;
++    const list = messages orelse return messages;
++    if (list != .array or list.array.len == 0) return messages;
++    const last = list.array[list.array.len - 1];
++    const role = last.get("role") orelse return messages;
++    if (role != .string) return messages;
++    const user = std.mem.eql(u8, role.string, "user");
++    if (!user and !std.mem.eql(u8, role.string, "tool")) return messages;
++    const content: ?Value = if (user) last.get("content") else null;
++    if (content != null and content.? == .string) {
++        const turn = try json.copyObject(cx.a, last.object);
++        try turn.put(cx.a, "content", .{ .string = if (content.?.string.len == 0) note else try std.fmt.allocPrint(cx.a, "{s}\n\n{s}", .{ content.?.string, note }) });
++        const out = try cx.a.dupe(Value, list.array);
++        out[out.len - 1] = .{ .object = turn };
++        return .{ .array = out };
++    }
++    if (content != null and content.? == .array) {
++        const part = try json.newObject(cx.a);
++        try part.put(cx.a, "type", .{ .string = "text" });
++        try part.put(cx.a, "text", .{ .string = "\n\n" ++ note });
++        const turn = try json.copyObject(cx.a, last.object);
++        try turn.put(cx.a, "content", .{ .array = try std.mem.concat(cx.a, Value, &.{ content.?.array, &.{.{ .object = part }} }) });
++        const out = try cx.a.dupe(Value, list.array);
++        out[out.len - 1] = .{ .object = turn };
++        return .{ .array = out };
++    }
++    if (user) return messages; // no usable content: normalization refuses or renders it as before
++    const turn = try json.newObject(cx.a);
++    try turn.put(cx.a, "role", .{ .string = "user" });
++    try turn.put(cx.a, "content", .{ .string = note });
++    return .{ .array = try std.mem.concat(cx.a, Value, &.{ list.array, &.{.{ .object = turn }} }) };
++}
+-- 
+2.56.1
+

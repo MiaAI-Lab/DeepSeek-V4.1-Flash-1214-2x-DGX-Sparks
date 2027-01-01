@@ -1580,6 +1580,7 @@ class ToolGrammarAndSampling(StartRestart):
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
         self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=0", out)
+        self.assertIn("TENSORFOLD_TOOL_NONE_NOTE=0", out)
         self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out)
         for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
             self.assertNotIn(flag, out)
@@ -1625,10 +1626,11 @@ class ToolGrammarAndSampling(StartRestart):
 
         code3, out3 = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
-            "TENSORFOLD_TOOL_NONE_GRAMMAR": "0", "TOOL_NONE_GRAMMAR": "1",
+            "TENSORFOLD_TOOL_NONE_GRAMMAR": "0", "TOOL_NONE_GRAMMAR": "1", "TOOL_NONE_NOTE": "1",
         })
         self.assertEqual(code3, 0, out3)
         self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=1", out3)
+        self.assertIn("TENSORFOLD_TOOL_NONE_NOTE=1", out3)
 
     def test_invalid_tool_grammar_or_sampling_stops_nothing(self):
         for h in ["head", "w1"]:
@@ -1636,6 +1638,7 @@ class ToolGrammarAndSampling(StartRestart):
         for extra, msg in [
             ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
             ({"TOOL_NONE_GRAMMAR": "2"}, "TOOL_NONE_GRAMMAR must be 0 or 1"),
+            ({"TOOL_NONE_NOTE": "2"}, "TOOL_NONE_NOTE must be 0 or 1"),
             ({"TOOL_NAME_ALIAS": "2"}, "TOOL_NAME_ALIAS must be 0 or 1"),
             ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
             ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),

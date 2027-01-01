@@ -132,6 +132,9 @@ GRAMMAR="${GRAMMAR:-1}"
 TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 # 0 (default): strip suppressed DSML post-hoc; 1: pass TENSORFOLD_TOOL_NONE_GRAMMAR=1 to block DSML during decode under tool_choice="none" (#336)
 TOOL_NONE_GRAMMAR="${TOOL_NONE_GRAMMAR:-${TENSORFOLD_TOOL_NONE_GRAMMAR:-${TF_DSV41_TOOL_NONE_GRAMMAR:-0}}}"
+# 1: under tool_choice="none" with tools, end the conversation with a sentence that says so (patch 0212), so that a model that
+# wants another call answers in text. 0 (default): the prompt is as the client sent it, and such a reply can be empty (#336).
+TOOL_NONE_NOTE="${TOOL_NONE_NOTE:-${TENSORFOLD_TOOL_NONE_NOTE:-0}}"
 # 0 (default): leave unoffered DSML tool invokes unaliased (#372); 1: pass TENSORFOLD_TOOL_NAME_ALIAS=1 to map unique <prefix>_<name> or synonym matches whose schema fits (#297)
 TOOL_NAME_ALIAS="${TOOL_NAME_ALIAS:-${TENSORFOLD_TOOL_NAME_ALIAS:-0}}"
 SESSIONS="${SESSIONS:-1}"
@@ -498,6 +501,7 @@ dsv41_engine_env() {
     "TF_DSV41_GRAMMAR=$GRAMMAR"
     "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
     "TENSORFOLD_TOOL_NONE_GRAMMAR=$TOOL_NONE_GRAMMAR"
+    "TENSORFOLD_TOOL_NONE_NOTE=$TOOL_NONE_NOTE"
     "TENSORFOLD_TOOL_NAME_ALIAS=$TOOL_NAME_ALIAS"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
