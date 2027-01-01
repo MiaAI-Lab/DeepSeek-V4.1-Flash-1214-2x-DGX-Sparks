@@ -1,16 +1,16 @@
-From 11565d95b7fc5e135c6519c57d2df349f1bbe61a Mon Sep 17 00:00:00 2001
+From 8506734f424465bf5751f9717fa100bbd2f655f4 Mon Sep 17 00:00:00 2001
 From: Maksim Kleshchenok <5641375+gulldan@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 02:49:10 +0000
-Subject: [PATCH] server: 0211 TENSORFOLD_TOOL_NONE_NOTE=1 ends a tool_choice
+Subject: [PATCH] server: 0212 TENSORFOLD_TOOL_NONE_NOTE=1 ends a tool_choice
  none conversation with a sentence (#336)
 
 ---
  zig/src/server/anthropic.zig          |  2 +-
- zig/src/server/deepseek_chat_test.zig | 76 +++++++++++++++++++++++++++
+ zig/src/server/deepseek_chat_test.zig | 77 +++++++++++++++++++++++++++
  zig/src/server/openai.zig             |  3 +-
  zig/src/server/tokens.zig             |  2 +-
  zig/src/server/tool_none_note.zig     | 55 +++++++++++++++++++
- 5 files changed, 135 insertions(+), 3 deletions(-)
+ 5 files changed, 136 insertions(+), 3 deletions(-)
  create mode 100644 zig/src/server/tool_none_note.zig
 
 diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
@@ -27,10 +27,10 @@ index 3c731b01..d0d96f37 100644
      const explicit_off = client_thinking and !(thinking.enable orelse true);
      const effort = srv.effortFor(thinking.effort);
 diff --git a/zig/src/server/deepseek_chat_test.zig b/zig/src/server/deepseek_chat_test.zig
-index 2dd50df4..e9fceeee 100644
+index 2dd50df4..095b300f 100644
 --- a/zig/src/server/deepseek_chat_test.zig
 +++ b/zig/src/server/deepseek_chat_test.zig
-@@ -308,6 +308,82 @@ test "DeepSeek chat: explicit thinking off is the encoder's own switch, publishe
+@@ -308,6 +308,83 @@ test "DeepSeek chat: explicit thinking off is the encoder's own switch, publishe
      try t.expectEqualSlices(u32, off, script.seen);
  }
  
@@ -51,6 +51,7 @@ index 2dd50df4..e9fceeee 100644
 +    const Case = struct { set: [:0]const u8, messages: []const u8, rest: []const u8, same: ?[]const u8 };
 +    for ([_]Case{
 +        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":\"H\"}", .rest = none, .same = "{\"role\":\"user\",\"content\":\"H\\n\\n" ++ note.note ++ "\"}" },
++        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":\"\"}", .rest = none, .same = "{\"role\":\"user\",\"content\":\"" ++ note.note ++ "\"}" },
 +        .{ .set = "1", .messages = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"H\"}]}", .rest = none, .same = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"H\"},{\"type\":\"text\",\"text\":\"\\n\\n" ++ note.note ++ "\"}]}" },
 +        .{ .set = "1", .messages = call, .rest = none, .same = call ++ ",{\"role\":\"user\",\"content\":\"" ++ note.note ++ "\"}" },
 +        .{ .set = "0", .messages = call, .rest = none, .same = null },
@@ -142,7 +143,7 @@ index 769e7528..40ba3873 100644
          error.Refused => return cx.refuse(cx.message), // a ValueError here is a RequestError
 diff --git a/zig/src/server/tool_none_note.zig b/zig/src/server/tool_none_note.zig
 new file mode 100644
-index 00000000..6f9ce56f
+index 00000000..50af34fd
 --- /dev/null
 +++ b/zig/src/server/tool_none_note.zig
 @@ -0,0 +1,55 @@
@@ -180,7 +181,7 @@ index 00000000..6f9ce56f
 +    const content: ?Value = if (user) last.get("content") else null;
 +    if (content != null and content.? == .string) {
 +        const turn = try json.copyObject(cx.a, last.object);
-+        try turn.put(cx.a, "content", .{ .string = try std.fmt.allocPrint(cx.a, "{s}\n\n{s}", .{ content.?.string, note }) });
++        try turn.put(cx.a, "content", .{ .string = if (content.?.string.len == 0) note else try std.fmt.allocPrint(cx.a, "{s}\n\n{s}", .{ content.?.string, note }) });
 +        const out = try cx.a.dupe(Value, list.array);
 +        out[out.len - 1] = .{ .object = turn };
 +        return .{ .array = out };
@@ -202,5 +203,5 @@ index 00000000..6f9ce56f
 +    return .{ .array = try std.mem.concat(cx.a, Value, &.{ list.array, &.{.{ .object = turn }} }) };
 +}
 -- 
-2.43.0
+2.56.1
 
