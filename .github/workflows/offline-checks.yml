@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   offline-tests:
     runs-on: ubuntu-latest
@@ -28,6 +32,21 @@ jobs:
         run: python3 -IB scripts/test_scripts.py
       - name: Offline tool tests
         run: python3 -B -m unittest discover -s tools -p 'test_*.py'
+      - name: Other offline test suites
+        run: |
+          # scripts/test_ablit_stock_dtypes.py needs torch; tools/vision/test_image_processor.py needs numpy.
+          for f in scripts/test_*.py; do
+            case "$f" in
+              scripts/test_scripts.py|scripts/test_ablit_stock_dtypes.py) continue ;;
+            esac
+            python3 -B "$f"
+          done
+          for f in tools/vision/test_*.py; do
+            case "$f" in
+              tools/vision/test_image_processor.py) continue ;;
+            esac
+            python3 -B "$f"
+          done
 
   patch-stack:
     runs-on: ubuntu-latest
@@ -36,6 +55,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: The upstream patch stack applies to the pinned TensorFold ref
         run: |
+          dup=$(ls zig/patches-upstream/*.patch | sed -E 's#.*/([0-9]{4})-.*#\1#' | sort | uniq -d)
+          if [ -n "$dup" ]; then
+            echo "duplicate patch prefixes: $dup"
+            exit 1
+          fi
           source scripts/config.sh
           git init -q engine
           git -C engine remote add origin "$TF_REPO"
