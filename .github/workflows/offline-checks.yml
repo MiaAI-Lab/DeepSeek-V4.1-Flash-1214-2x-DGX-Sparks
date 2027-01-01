@@ -1,0 +1,49 @@
+name: offline-checks
+
+# The repository's tests run without a Spark, GPU, Docker or network: scripts/test_scripts.py fakes ssh/docker/curl
+# and tools/test_*.py mock their HTTP/transport layers. This keeps every pull request checked before it reaches a
+# live pair. Real launches and measurements still happen on the Sparks (README Testing).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: |
+          for f in start.sh stop.sh scripts/*.sh; do
+            bash -n "$f"
+          done
+      - name: Python syntax
+        run: python3 -m py_compile scripts/*.py tools/*.py
+      - name: Offline script tests
+        run: python3 -IB scripts/test_scripts.py
+      - name: Offline tool tests
+        run: python3 -B -m unittest discover -s tools -p 'test_*.py'
+
+  patch-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: The upstream patch stack applies to the pinned TensorFold ref
+        run: |
+          source scripts/config.sh
+          git init -q engine
+          git -C engine remote add origin "$TF_REPO"
+          git -C engine fetch -q --depth 1 origin "$TF_REF"
+          git -C engine checkout -q --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = "$TF_REF"
+          for patch in zig/patches-upstream/*.patch; do
+            git -C engine apply --check "$patch"
+            git -C engine apply "$patch"
+          done
+          echo "applied $(ls zig/patches-upstream/*.patch | wc -l) patches onto ${TF_REF:0:12}"
