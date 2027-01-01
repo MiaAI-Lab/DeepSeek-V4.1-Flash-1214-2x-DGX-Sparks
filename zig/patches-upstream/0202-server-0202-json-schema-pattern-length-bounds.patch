@@ -1,0 +1,1299 @@
+From 5022a3975a5a0514cff733b4a543aa41750b4ce6 Mon Sep 17 00:00:00 2001
+From: plotarmordev <plotarmordev@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:27:11 +0800
+Subject: [PATCH] server: 0202 intersect JSON Schema string pattern with
+ minLength and maxLength
+
+In xgrammar v0.2.8, JSONSchemaConverter::GenerateString and XMLToolCallingConverter::GenerateString return immediately when spec.pattern is set, ignoring spec.min_length and spec.max_length (xgrammar issue #749). As a result, any JSON Schema string property that specifies both pattern and minLength/maxLength can emit strings shorter than minLength or longer than maxLength.
+
+Compile xgrammar's json_schema_converter.cc unmodified through zig/src/grammar/tf_json_schema.cc and override JSONSchemaToGrammar so both CompileJSONSchema and CompileStructuralTag enforce combined pattern and Unicode code-point length bounds:
+- Fast O(1) path for single-codepoint-atom quantified patterns (e.g. ^[^\n]+$, ^[a-z]*$, ^\S{1,N}$) that intersects bounds directly and emits a single Repeat rule without unrolling.
+- General CodepointDFA product intersection for arbitrary regex patterns (multi-atom, alternations, unanchored search patterns, non-ASCII literals) that collapses UTF-8 byte transitions into Unicode scalar steps, uses Repeat for single-entry pure self-loops and a shared O(maxLength) suffix chain with an overflow-safe cumulative rule cap for multi-entry pure self-loops, handles empty intersections cleanly via Unsatisfiable(), and fails closed cleanly above the DFA/product state caps.
+---
+ zig/build/grammar.zig                         |   3 +-
+ zig/src/grammar/tf_json_schema.cc             | 865 ++++++++++++++++++
+ zig/src/server/tool_grammar_xgrammar_test.zig | 362 +++++++-
+ 3 files changed, 1226 insertions(+), 4 deletions(-)
+ create mode 100644 zig/src/grammar/tf_json_schema.cc
+
+diff --git a/zig/build/grammar.zig b/zig/build/grammar.zig
+index bf0dd6b9..69512ad2 100644
+--- a/zig/build/grammar.zig
++++ b/zig/build/grammar.zig
+@@ -114,6 +114,7 @@ pub fn library(b: *std.Build, target: std.Build.ResolvedTarget, dir: []const u8)
+     mod.addIncludePath(root.path(b, "3rdparty/dlpack/include"));
+     mod.addIncludePath(root.path(b, "cpp"));
+     mod.addCSourceFiles(.{ .root = root, .files = sources(b, dir), .flags = &flags });
++    mod.addCSourceFile(.{ .file = b.path("zig/src/grammar/tf_json_schema.cc"), .flags = &flags });
+     mod.addCSourceFile(.{ .file = b.path("zig/src/grammar/tf_grammar.cc"), .flags = &flags });
+     mod.addCSourceFile(.{ .file = b.path("zig/src/grammar/tf_budget.cc"), .flags = &flags });
+     return b.addLibrary(.{ .name = "tfgrammar", .linkage = .dynamic, .root_module = mod });
+@@ -145,7 +146,7 @@ fn sources(b: *std.Build, dir: []const u8) []const []const u8 {
+     var walk = cpp.walk(b.allocator) catch @panic("OOM");
+     defer walk.deinit();
+     while (walk.next(io) catch null) |e| {
+-        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".cc") or std.mem.startsWith(u8, e.path, "tvm_ffi")) continue;
++        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".cc") or std.mem.startsWith(u8, e.path, "tvm_ffi") or std.mem.eql(u8, e.path, "json_schema_converter.cc")) continue;
+         out.append(b.allocator, b.pathJoin(&.{ "cpp", e.path })) catch @panic("OOM");
+     }
+     std.mem.sort([]const u8, out.items, {}, struct {
+diff --git a/zig/src/grammar/tf_json_schema.cc b/zig/src/grammar/tf_json_schema.cc
+new file mode 100644
+index 00000000..846cd648
+--- /dev/null
++++ b/zig/src/grammar/tf_json_schema.cc
+@@ -0,0 +1,865 @@
++// Intersect JSON Schema string `pattern` with `minLength` / `maxLength` Unicode code-point bounds.
++// Compiles xgrammar's json_schema_converter.cc unmodified in this translation unit and overrides
++// JSONSchemaToGrammar so both CompileJSONSchema and CompileStructuralTag enforce combined bounds.
++#define JSONSchemaToGrammar XGrammarJSONSchemaToGrammar
++#include "json_schema_converter.cc"
++#undef JSONSchemaToGrammar
++
++#include <queue>
++
++namespace xgrammar {
++namespace {
++
++constexpr int kMaxPatternDFAStates = 2048;
++constexpr int kMaxLengthProductStates = 4096;
++
++struct CodepointTransition {
++  int min;
++  int max;
++  int target;
++};
++
++using CodepointTransitions = std::vector<CodepointTransition>;
++
++CodepointTransitions MergeCodepointTransitions(CodepointTransitions ranges) {
++  std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
++    return std::tie(a.target, a.min, a.max) < std::tie(b.target, b.min, b.max);
++  });
++  CodepointTransitions merged;
++  for (const auto& range : ranges) {
++    if (!merged.empty() && merged.back().target == range.target &&
++        range.min <= merged.back().max + 1) {
++      merged.back().max = std::max(merged.back().max, range.max);
++    } else {
++      merged.push_back(range);
++    }
++  }
++  return merged;
++}
++
++void AppendUTF8Ranges(
++    CodepointTransitions* out, int min_bits, int max_bits, int shift, const CodepointTransition& suf
++) {
++  if (suf.min == 0 && suf.max == (1 << shift) - 1) {
++    out->push_back({min_bits << shift, (max_bits << shift) | suf.max, suf.target});
++  } else {
++    for (int prefix = min_bits; prefix <= max_bits; ++prefix) {
++      out->push_back(
++          {(prefix << shift) | suf.min, (prefix << shift) | suf.max, suf.target}
++      );
++    }
++  }
++}
++
++// Push a validated Unicode scalar range, splitting out UTF-16 surrogates (0xD800..0xDFFF).
++void PushValidScalarRange(CodepointTransitions* out, int lo, int hi, int target) {
++  if (lo > hi) return;
++  constexpr int kSurrogateMin = 0xD800;
++  constexpr int kSurrogateMax = 0xDFFF;
++  if (hi < kSurrogateMin || lo > kSurrogateMax) {
++    out->push_back({lo, hi, target});
++    return;
++  }
++  if (lo < kSurrogateMin) {
++    out->push_back({lo, kSurrogateMin - 1, target});
++  }
++  if (hi > kSurrogateMax) {
++    out->push_back({kSurrogateMax + 1, hi, target});
++  }
++}
++
++// Collapse a byte-level DFA (over canonical UTF-8) into a codepoint-step DFA where every
++// transition consumes exactly one Unicode scalar value.
++struct CodepointDFA {
++  struct Edge {
++    int target;
++    std::vector<GrammarBuilder::CharacterClassElement> ranges;
++  };
++  int start = 0;
++  std::vector<bool> is_end;
++  std::vector<std::vector<Edge>> edges;
++  std::vector<bool> is_pure_loop;
++
++  int NumStates() const { return static_cast<int>(edges.size()); }
++};
++
++CodepointDFA BuildCodepointDFA(const FSMWithStartEnd& dfa) {
++  const int n = dfa.NumStates();
++  std::vector<std::vector<int>> preds(n);
++  for (int s = 0; s < n; ++s) {
++    for (const auto& e : dfa.GetFsm().GetEdges(s)) {
++      if (e.IsCharRange()) {
++        preds[e.target].push_back(s);
++      }
++    }
++  }
++  std::vector<bool> byte_productive(n, false);
++  std::vector<int> work(dfa.GetEnds().begin(), dfa.GetEnds().end());
++  for (int s : work) byte_productive[s] = true;
++  for (size_t i = 0; i < work.size(); ++i) {
++    for (int p : preds[work[i]]) {
++      if (!byte_productive[p]) {
++        byte_productive[p] = true;
++        work.push_back(p);
++      }
++    }
++  }
++
++  CodepointDFA out;
++  if (n == 0 || !byte_productive[dfa.GetStart()]) {
++    return out;
++  }
++
++  std::map<std::pair<int, int>, CodepointTransitions> suffix_cache;
++  std::function<const CodepointTransitions&(int, int)> suffix_ranges =
++      [&](int state, int remaining) -> const CodepointTransitions& {
++    auto [it, inserted] =
++        suffix_cache.emplace(std::make_pair(state, remaining), CodepointTransitions{});
++    if (!inserted) return it->second;
++    CodepointTransitions ranges;
++    if (remaining == 0) {
++      ranges.push_back({0, 0, state});
++    } else {
++      for (const auto& edge : dfa.GetFsm().GetEdges(state)) {
++        if (!edge.IsCharRange() || !byte_productive[edge.target]) continue;
++        int lo = std::max<int>(edge.min, 0x80);
++        int hi = std::min<int>(edge.max, 0xBF);
++        if (lo > hi) continue;
++        for (const auto& suf : suffix_ranges(edge.target, remaining - 1)) {
++          AppendUTF8Ranges(&ranges, lo & 0x3F, hi & 0x3F, 6 * (remaining - 1), suf);
++        }
++      }
++    }
++    it->second = MergeCodepointTransitions(std::move(ranges));
++    return it->second;
++  };
++
++  std::unordered_map<int, int> byte_to_cp;
++  std::vector<int> cp_to_byte;
++  auto intern = [&](int byte_state) -> int {
++    auto [it, inserted] = byte_to_cp.emplace(byte_state, static_cast<int>(cp_to_byte.size()));
++    if (inserted) {
++      cp_to_byte.push_back(byte_state);
++      out.is_end.push_back(dfa.IsEndState(byte_state));
++      out.edges.emplace_back();
++    }
++    return it->second;
++  };
++
++  out.start = intern(dfa.GetStart());
++  for (size_t idx = 0; idx < cp_to_byte.size(); ++idx) {
++    int bstate = cp_to_byte[idx];
++    CodepointTransitions ranges;
++    for (const auto& edge : dfa.GetFsm().GetEdges(bstate)) {
++      if (!edge.IsCharRange() || !byte_productive[edge.target]) continue;
++      if (edge.min < 128) {
++        ranges.push_back({edge.min, std::min<int>(edge.max, 127), edge.target});
++      }
++      const int leading_min[] = {0, 0xC2, 0xE0, 0xF0};
++      const int leading_max[] = {0, 0xDF, 0xEF, 0xF4};
++      const int cp_min[] = {0, 0x80, 0x800, 0x10000};
++      const int cp_max[] = {0, 0x7FF, 0xFFFF, 0x10FFFF};
++      for (int rem = 1; rem <= 3; ++rem) {
++        int lo = std::max<int>(edge.min, leading_min[rem]);
++        int hi = std::min<int>(edge.max, leading_max[rem]);
++        if (lo > hi) continue;
++        int mask = (1 << (6 - rem)) - 1;
++        CodepointTransitions decoded;
++        for (const auto& suf : suffix_ranges(edge.target, rem)) {
++          AppendUTF8Ranges(&decoded, lo & mask, hi & mask, 6 * rem, suf);
++        }
++        for (auto r : decoded) {
++          r.min = std::max(r.min, cp_min[rem]);
++          r.max = std::min(r.max, cp_max[rem]);
++          PushValidScalarRange(&ranges, r.min, r.max, r.target);
++        }
++      }
++    }
++    std::map<int, std::vector<GrammarBuilder::CharacterClassElement>> grouped;
++    for (const auto& r : MergeCodepointTransitions(std::move(ranges))) {
++      int target_cp = intern(r.target);
++      grouped[target_cp].push_back({r.min, r.max});
++    }
++    for (auto& [target_cp, elems] : grouped) {
++      out.edges[idx].push_back({target_cp, std::move(elems)});
++    }
++  }
++
++  // Prune states that cannot reach any accepting state via valid codepoints.
++  const int m = out.NumStates();
++  std::vector<std::vector<int>> cp_preds(m);
++  for (int q = 0; q < m; ++q) {
++    for (const auto& e : out.edges[q]) {
++      cp_preds[e.target].push_back(q);
++    }
++  }
++  std::vector<bool> cp_prod(m, false);
++  std::vector<int> cp_work;
++  for (int q = 0; q < m; ++q) {
++    if (out.is_end[q]) {
++      cp_prod[q] = true;
++      cp_work.push_back(q);
++    }
++  }
++  for (size_t i = 0; i < cp_work.size(); ++i) {
++    for (int p : cp_preds[cp_work[i]]) {
++      if (!cp_prod[p]) {
++        cp_prod[p] = true;
++        cp_work.push_back(p);
++      }
++    }
++  }
++  if (!cp_prod[out.start]) {
++    return CodepointDFA{};
++  }
++  for (int q = 0; q < m; ++q) {
++    auto& ev = out.edges[q];
++    ev.erase(
++        std::remove_if(ev.begin(), ev.end(), [&](const auto& e) { return !cp_prod[e.target]; }),
++        ev.end()
++    );
++  }
++
++  out.is_pure_loop.assign(m, false);
++  for (int q = 0; q < m; ++q) {
++    if (!out.is_end[q]) continue;
++    if (out.edges[q].empty() || (out.edges[q].size() == 1 && out.edges[q][0].target == q)) {
++      out.is_pure_loop[q] = true;
++    }
++  }
++  return out;
++}
++
++bool IsHexDigit(char c) {
++  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
++}
++
++// Parse a single-codepoint-atom quantified pattern of the form `^<atom><quantifier>$` (with optional
++// outer anchors). Returns false for any multi-atom, grouped, flag-prefixed, or ambiguous pattern so
++// those fall through to the general CodepointDFA intersection.
++bool ParseSingleAtomQuantifier(
++    const std::string& raw, std::string* atom_out, int* p_min_out, int* p_max_out
++) {
++  if (raw.size() >= 2 && raw[0] == '(' && raw[1] == '?') {
++    return false;
++  }
++  size_t begin = 0;
++  size_t end = raw.size();
++  if (begin < end && raw[begin] == '^') ++begin;
++  if (end > begin && raw[end - 1] == '$') {
++    size_t slashes = 0;
++    for (size_t i = end - 1; i > begin && raw[i - 1] == '\\'; --i) ++slashes;
++    if ((slashes % 2) == 0) --end;
++  }
++  if (begin >= end) return false;
++
++  // Parse one single-codepoint atom at raw[begin..atom_end).
++  size_t pos = begin;
++  if (raw[pos] == '.') {
++    ++pos;
++  } else if (raw[pos] == '[') {
++    ++pos;
++    if (pos < end && raw[pos] == '^') ++pos;
++    size_t content_start = pos;
++    bool closed = false;
++    while (pos < end) {
++      if (raw[pos] == '\\') {
++        if (pos + 1 >= end) return false;
++        pos += 2;
++        continue;
++      }
++      if (raw[pos] == ']') {
++        if (pos == content_start) return false;
++        ++pos;
++        closed = true;
++        break;
++      }
++      ++pos;
++    }
++    if (!closed) return false;
++  } else if (raw[pos] == '\\') {
++    if (pos + 1 >= end) return false;
++    char esc = raw[pos + 1];
++    switch (esc) {
++      case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
++      case 'n': case 't': case 'r': case 'f': case 'v': case 'a':
++      case 'e': case '0':
++        pos += 2;
++        break;
++      case 'x':
++        if (pos + 3 >= end || !IsHexDigit(raw[pos + 2]) || !IsHexDigit(raw[pos + 3])) return false;
++        pos += 4;
++        break;
++      case 'u':
++        if (pos + 2 < end && raw[pos + 2] == '{') {
++          size_t close = raw.find('}', pos + 3);
++          if (close == std::string::npos || close >= end || close == pos + 3 || close > pos + 9) {
++            return false;
++          }
++          for (size_t i = pos + 3; i < close; ++i) {
++            if (!IsHexDigit(raw[i])) return false;
++          }
++          pos = close + 1;
++        } else {
++          if (pos + 5 >= end) return false;
++          for (size_t i = pos + 2; i < pos + 6; ++i) {
++            if (!IsHexDigit(raw[i])) return false;
++          }
++          pos += 6;
++        }
++        break;
++      default:
++        if (static_cast<unsigned char>(esc) >= 0x80 ||
++            std::isalnum(static_cast<unsigned char>(esc))) {
++          return false;
++        }
++        pos += 2;
++        break;
++    }
++  } else {
++    unsigned char ch = static_cast<unsigned char>(raw[pos]);
++    if (ch == '^' || ch == '$' || ch == '*' || ch == '+' || ch == '?' ||
++        ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' ||
++        ch == '}' || ch == '|' || ch == '\\') {
++      return false;
++    }
++    if (ch < 0x80) {
++      ++pos;
++    } else {
++      size_t seq_len = (ch & 0xE0) == 0xC0 ? 2 : (ch & 0xF0) == 0xE0 ? 3 : (ch & 0xF8) == 0xF0 ? 4 : 0;
++      if (seq_len == 0 || pos + seq_len > end) return false;
++      for (size_t k = 1; k < seq_len; ++k) {
++        if ((static_cast<unsigned char>(raw[pos + k]) & 0xC0) != 0x80) return false;
++      }
++      pos += seq_len;
++    }
++  }
++
++  std::string atom = raw.substr(begin, pos - begin);
++  int p_min = 1;
++  int p_max = 1;
++  if (pos < end) {
++    char q = raw[pos];
++    if (q == '?') {
++      p_min = 0;
++      p_max = 1;
++      ++pos;
++    } else if (q == '*') {
++      p_min = 0;
++      p_max = -1;
++      ++pos;
++    } else if (q == '+' ) {
++      p_min = 1;
++      p_max = -1;
++      ++pos;
++    } else if (q == '{') {
++      ++pos;
++      auto parse_num = [&](int* out_val) -> bool {
++        size_t start = pos;
++        int64_t val = 0;
++        while (pos < end && raw[pos] >= '0' && raw[pos] <= '9') {
++          val = val * 10 + (raw[pos] - '0');
++          if (val > std::numeric_limits<int32_t>::max()) return false;
++          ++pos;
++        }
++        if (pos == start) return false;
++        *out_val = static_cast<int>(val);
++        return true;
++      };
++      if (!parse_num(&p_min)) return false;
++      if (pos < end && raw[pos] == '}') {
++        p_max = p_min;
++        ++pos;
++      } else if (pos < end && raw[pos] == ',') {
++        ++pos;
++        if (pos < end && raw[pos] == '}') {
++          p_max = -1;
++          ++pos;
++        } else {
++          if (!parse_num(&p_max) || pos >= end || raw[pos] != '}') return false;
++          if (p_min > p_max) return false;
++          ++pos;
++        }
++      } else {
++        return false;
++      }
++    } else {
++      return false;
++    }
++    if (pos < end && raw[pos] == '?') ++pos;  // non-greedy modifier
++  }
++  if (pos != end) return false;
++
++  *atom_out = std::move(atom);
++  *p_min_out = p_min;
++  *p_max_out = p_max;
++  return true;
++}
++
++template <typename Base>
++class BoundedStringConverter : public Base {
++ public:
++  using Base::Base;
++
++ protected:
++  int32_t EmitBoundedPattern(
++      const StringSpec& spec, const std::string& rule_name, bool json_string, bool close_quote
++  ) {
++    const int min_len = std::max(0, spec.min_length);
++    const int max_len = spec.max_length;
++    if (min_len == 0 && max_len == -1) {
++      return -1;
++    }
++    if (max_len != -1 && min_len > max_len) {
++      return this->Unsatisfiable();
++    }
++
++    const std::string& pat = *spec.pattern;
++
++    // Fast O(1) path for single-codepoint-atom quantifiers (e.g. ^[^\n]+$, ^[a-z]*$, ^\S{1,50000}$):
++    // intersects repetition bounds directly and delegates to Repeat so large maxLength uses
++    // xgrammar's runtime counter without unrolling.
++    std::string atom;
++    int p_min = 0;
++    int p_max = -1;
++    if (ParseSingleAtomQuantifier(pat, &atom, &p_min, &p_max)) {
++      auto atom_fsm_res = GrammarFSMBuilder::Regex(atom, json_string);
++      if (atom_fsm_res.IsOk()) {
++        int eff_min = std::max(p_min, min_len);
++        int eff_max = (p_max == -1) ? max_len
++                                    : (max_len == -1 ? p_max : std::min(p_max, max_len));
++        if (eff_max != -1 && eff_min > eff_max) {
++          return this->Unsatisfiable();
++        }
++        if (eff_max == 0) {
++          return close_quote ? this->ByteString("\"\"") : this->Empty();
++        }
++        auto dfa_res = std::move(atom_fsm_res).Unwrap().ToDFA(kMaxPatternDFAStates);
++        if (dfa_res.IsOk()) {
++          CodepointDFA cp_dfa = BuildCodepointDFA(std::move(dfa_res).Unwrap());
++          std::vector<GrammarBuilder::CharacterClassElement> ranges;
++          if (cp_dfa.NumStates() > 0) {
++            for (const auto& edge : cp_dfa.edges[cp_dfa.start]) {
++              if (cp_dfa.is_end[edge.target]) {
++                ranges.insert(ranges.end(), edge.ranges.begin(), edge.ranges.end());
++              }
++            }
++          }
++          if (ranges.empty()) {
++            return eff_min == 0 ? (close_quote ? this->ByteString("\"\"") : this->Empty())
++                                : this->Unsatisfiable();
++          }
++          std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
++            return std::tie(a.lower, a.upper) < std::tie(b.lower, b.upper);
++          });
++          std::vector<GrammarBuilder::CharacterClassElement> merged;
++          for (const auto& r : ranges) {
++            if (!merged.empty() && r.lower <= merged.back().upper + 1) {
++              merged.back().upper = std::max(merged.back().upper, r.upper);
++            } else {
++              merged.push_back(r);
++            }
++          }
++          int32_t char_expr = this->builder_.AddCharacterClass(merged);
++          int32_t body = this->Repeat(rule_name + "_characters", char_expr, eff_min, eff_max);
++          return close_quote ? this->Sequence({this->ByteString("\""), body, this->ByteString("\"")})
++                             : body;
++        }
++      }
++    }
++
++    // General path: build the pattern DFA, collapse UTF-8 transitions into codepoint steps,
++    // and intersect with [min_len, max_len].
++    auto fsm_res = GrammarFSMBuilder::Regex(pat, json_string);
++    if (fsm_res.IsErr()) {
++      return -1;
++    }
++    auto dfa_res = std::move(fsm_res).Unwrap().ToDFA(kMaxPatternDFAStates);
++    if (dfa_res.IsErr()) {
++      XGRAMMAR_LOG(FATAL) << "pattern combined with minLength/maxLength exceeds DFA state limit ("
++                          << kMaxPatternDFAStates << "): " << std::move(dfa_res).UnwrapErr().what();
++    }
++    auto dfa = std::move(dfa_res).Unwrap();
++    auto min_res = dfa.MinimizeDFA(kMaxPatternDFAStates);
++    if (min_res.IsOk()) {
++      dfa = std::move(min_res).Unwrap();
++    }
++
++    CodepointDFA cp_dfa = BuildCodepointDFA(dfa);
++    if (cp_dfa.NumStates() == 0) {
++      return this->Unsatisfiable();
++    }
++
++    // Product state space: (cp_state, length_so_far).
++    // When max_len == -1, length saturates at min_len; pure accepting self-loops stop expanding
++    // and emit a single Repeat rule.
++    struct NodeKey {
++      int q;
++      int len;
++      bool operator<(const NodeKey& o) const { return std::tie(q, len) < std::tie(o.q, o.len); }
++    };
++    struct ProductEdge {
++      int target;
++      const std::vector<GrammarBuilder::CharacterClassElement>* ranges;
++    };
++
++    std::map<NodeKey, int> node_ids;
++    std::vector<NodeKey> nodes;
++    std::vector<std::vector<ProductEdge>> adj;
++    std::vector<bool> direct_accept;
++
++    auto intern = [&](int q, int len) -> int {
++      NodeKey key{q, len};
++      auto [it, inserted] = node_ids.emplace(key, static_cast<int>(nodes.size()));
++      if (inserted) {
++        if (static_cast<int>(nodes.size()) >= kMaxLengthProductStates) {
++          XGRAMMAR_LOG(FATAL) << "pattern combined with minLength/maxLength exceeds state limit ("
++                              << kMaxLengthProductStates << ")";
++        }
++        nodes.push_back(key);
++        adj.emplace_back();
++        direct_accept.push_back(false);
++      }
++      return it->second;
++    };
++
++    const int start_id = intern(cp_dfa.start, 0);
++    for (size_t u = 0; u < nodes.size(); ++u) {
++      const int q = nodes[u].q;
++      const int len = nodes[u].len;
++
++      if (cp_dfa.is_pure_loop[q]) {
++        const bool has_loop = !cp_dfa.edges[q].empty();
++        if (has_loop) {
++          // Since min_len <= max_len (or unbounded) and len <= max_len, Repeat(req_min, req_max)
++          // is always satisfiable.
++          direct_accept[u] = true;
++        } else if (len >= min_len) {
++          direct_accept[u] = true;
++        }
++        continue;
++      }
++
++      if (cp_dfa.is_end[q] && len >= min_len) {
++        direct_accept[u] = true;
++      }
++      if (max_len != -1 && len >= max_len) {
++        continue;
++      }
++      const int next_len = (max_len == -1) ? std::min(len + 1, min_len) : (len + 1);
++      for (const auto& edge : cp_dfa.edges[q]) {
++        int v = intern(edge.target, next_len);
++        adj[u].push_back({v, &edge.ranges});
++      }
++    }
++
++    // Backward reachability from accepting product states.
++    const int num_nodes = static_cast<int>(nodes.size());
++    std::vector<std::vector<int>> rev(num_nodes);
++    for (int u = 0; u < num_nodes; ++u) {
++      for (const auto& e : adj[u]) {
++        rev[e.target].push_back(u);
++      }
++    }
++    std::vector<bool> prod(num_nodes, false);
++    std::vector<int> work;
++    for (int u = 0; u < num_nodes; ++u) {
++      if (direct_accept[u]) {
++        prod[u] = true;
++        work.push_back(u);
++      }
++    }
++    for (size_t i = 0; i < work.size(); ++i) {
++      for (int p : rev[work[i]]) {
++        if (!prod[p]) {
++          prod[p] = true;
++          work.push_back(p);
++        }
++      }
++    }
++    if (!prod[start_id]) {
++      return this->Unsatisfiable();
++    }
++
++    // Count distinct entry lengths per pure-self-loop CpDFA state.
++    // Single-entry pure loops use Repeat (O(1) rules even for huge max_len).
++    // Multi-entry pure loops share one O(max_len) suffix chain instead of emitting N separate
++    // Repeat(0, k) rules (which RepetitionRangeExpander would otherwise expand in O(N^2)).
++    std::vector<int> loop_entry_count(cp_dfa.NumStates(), 0);
++    std::vector<int> loop_min_entry_len(cp_dfa.NumStates(), std::numeric_limits<int>::max());
++    for (int u = 0; u < num_nodes; ++u) {
++      if (!prod[u]) continue;
++      const int q = nodes[u].q;
++      if (cp_dfa.is_pure_loop[q] && !cp_dfa.edges[q].empty()) {
++        loop_entry_count[q] += 1;
++        loop_min_entry_len[q] = std::min(loop_min_entry_len[q], nodes[u].len);
++      }
++    }
++
++    constexpr int64_t kMaxTotalRules = static_cast<int64_t>(kMaxLengthProductStates) * 2;
++    int64_t total_rules = static_cast<int64_t>(num_nodes);
++    std::vector<int32_t> loop_char_rules(cp_dfa.NumStates(), -1);
++    std::vector<std::map<int, int32_t>> loop_chain_rules(cp_dfa.NumStates());
++    for (int q = 0; q < cp_dfa.NumStates(); ++q) {
++      if (!cp_dfa.is_pure_loop[q] || cp_dfa.edges[q].empty() || loop_entry_count[q] == 0) continue;
++      const auto& ranges = cp_dfa.edges[q][0].ranges;
++      if (loop_entry_count[q] == 1) {
++        loop_char_rules[q] = this->builder_.AddRuleWithHint(
++            rule_name + "_loop_char", this->builder_.AddCharacterClass(ranges)
++        );
++      } else if (max_len == -1) {
++        // Shared chain from loop_min_entry_len[q] up to min_len, ending in CharacterClassStar.
++        const int base_len = std::max(loop_min_entry_len[q], 0);
++        const int64_t chain_len =
++            static_cast<int64_t>(min_len) - static_cast<int64_t>(base_len) + 1;
++        if (chain_len <= 0 || chain_len > kMaxTotalRules - total_rules) {
++          XGRAMMAR_LOG(FATAL) << "pattern combined with minLength/maxLength exceeds state limit ("
++                              << kMaxLengthProductStates << ")";
++        }
++        total_rules += chain_len;
++        int32_t star_expr = this->Repeat(
++            rule_name + "_characters", this->builder_.AddCharacterClass(ranges), 0, -1
++        );
++        int32_t end_body = close_quote ? this->Sequence({star_expr, this->ByteString("\"")})
++                                       : star_expr;
++        int32_t next_rule = this->builder_.AddRuleWithHint(rule_name + "_loop_tail", end_body);
++        loop_chain_rules[q][min_len] = next_rule;
++        for (int len = min_len - 1; len >= base_len; --len) {
++          int32_t step = this->Sequence(
++              {this->builder_.AddCharacterClass(ranges), this->RuleRef(next_rule)}
++          );
++          next_rule = this->builder_.AddRuleWithHint(rule_name + "_loop_tail", step);
++          loop_chain_rules[q][len] = next_rule;
++        }
++      } else {
++        // Shared bounded suffix chain from max_len down to loop_min_entry_len[q].
++        const int base_len = loop_min_entry_len[q];
++        const int64_t chain_len =
++            static_cast<int64_t>(max_len) - static_cast<int64_t>(base_len) + 1;
++        if (chain_len <= 0 || chain_len > kMaxTotalRules - total_rules) {
++          XGRAMMAR_LOG(FATAL) << "pattern combined with minLength/maxLength exceeds state limit ("
++                              << kMaxLengthProductStates << ")";
++        }
++        total_rules += chain_len;
++        int32_t next_rule = this->builder_.AddRuleWithHint(
++            rule_name + "_loop_tail", close_quote ? this->ByteString("\"") : this->Empty()
++        );
++        loop_chain_rules[q][max_len] = next_rule;
++        for (int len = max_len - 1; len >= base_len; --len) {
++          int32_t step = this->Sequence(
++              {this->builder_.AddCharacterClass(ranges), this->RuleRef(next_rule)}
++          );
++          int32_t body = (len >= min_len)
++                             ? this->Choice(
++                                   {close_quote ? this->ByteString("\"") : this->Empty(), step}
++                               )
++                             : step;
++          next_rule = this->builder_.AddRuleWithHint(rule_name + "_loop_tail", body);
++          loop_chain_rules[q][len] = next_rule;
++        }
++      }
++    }
++
++    std::vector<int32_t> rules(num_nodes, -1);
++    for (int u = 0; u < num_nodes; ++u) {
++      if (prod[u] && !cp_dfa.is_pure_loop[nodes[u].q]) {
++        rules[u] = this->builder_.AddEmptyRuleWithHint(rule_name + "_len");
++      }
++    }
++
++    auto pure_loop_expr = [&](int u) -> int32_t {
++      const int q = nodes[u].q;
++      const int len = nodes[u].len;
++      const int req_min = std::max(0, min_len - len);
++      const int req_max = (max_len == -1) ? -1 : (max_len - len);
++      if (cp_dfa.edges[q].empty() || req_max == 0) {
++        return close_quote ? this->ByteString("\"") : this->Empty();
++      }
++      if (loop_entry_count[q] > 1) {
++        const int key_len = (max_len == -1) ? std::min(len, min_len) : len;
++        return this->RuleRef(loop_chain_rules[q].at(key_len));
++      }
++      int32_t rep = this->Repeat(
++          rule_name + "_characters", this->RuleRef(loop_char_rules[q]), req_min, req_max
++      );
++      return close_quote ? this->Sequence({rep, this->ByteString("\"")}) : rep;
++    };
++
++    for (int u = 0; u < num_nodes; ++u) {
++      if (!prod[u] || cp_dfa.is_pure_loop[nodes[u].q]) continue;
++      std::vector<int32_t> choices;
++      if (direct_accept[u]) {
++        choices.push_back(close_quote ? this->ByteString("\"") : this->Empty());
++      }
++      for (const auto& e : adj[u]) {
++        if (!prod[e.target]) continue;
++        int32_t ch = this->builder_.AddCharacterClass(*e.ranges);
++        if (cp_dfa.is_pure_loop[nodes[e.target].q]) {
++          const int tq = nodes[e.target].q;
++          const int tlen = nodes[e.target].len;
++          const int req_min = std::max(0, min_len - tlen);
++          const int req_max = (max_len == -1) ? -1 : (max_len - tlen);
++          if (cp_dfa.edges[tq].empty() || req_max == 0) {
++            choices.push_back(
++                close_quote ? this->Sequence({ch, this->ByteString("\"")}) : ch
++            );
++          } else if (loop_entry_count[tq] > 1) {
++            const int key_len = (max_len == -1) ? std::min(tlen, min_len) : tlen;
++            choices.push_back(
++                this->Sequence({ch, this->RuleRef(loop_chain_rules[tq].at(key_len))})
++            );
++          } else {
++            int32_t rep = this->Repeat(
++                rule_name + "_characters", this->RuleRef(loop_char_rules[tq]), req_min, req_max
++            );
++            choices.push_back(
++                close_quote ? this->Sequence({ch, rep, this->ByteString("\"")})
++                            : this->Sequence({ch, rep})
++            );
++          }
++        } else {
++          choices.push_back(this->Sequence({ch, this->RuleRef(rules[e.target])}));
++        }
++      }
++      if (choices.empty()) {
++        choices.push_back(this->Unsatisfiable());
++      }
++      this->builder_.UpdateRuleBody(rules[u], this->Choice(choices));
++    }
++
++    int32_t body = cp_dfa.is_pure_loop[nodes[start_id].q] ? pure_loop_expr(start_id)
++                                                          : this->RuleRef(rules[start_id]);
++    return close_quote ? this->Sequence({this->ByteString("\""), body}) : body;
++  }
++};
++
++class BoundedJSONSchemaConverter : public BoundedStringConverter<JSONSchemaConverter> {
++ public:
++  using BoundedStringConverter<JSONSchemaConverter>::BoundedStringConverter;
++
++ protected:
++  int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override {
++    if (spec.format.has_value() && IsBuiltinFormat(*spec.format)) {
++      return JSONSchemaConverter::GenerateString(spec, rule_name);
++    }
++    if (spec.pattern.has_value() && (spec.min_length != 0 || spec.max_length != -1)) {
++      int32_t bounded = EmitBoundedPattern(spec, rule_name, /*json_string=*/true, /*close_quote=*/true);
++      if (bounded != -1) return bounded;
++    }
++    return JSONSchemaConverter::GenerateString(spec, rule_name);
++  }
++};
++
++class BoundedXMLToolCallingConverter : public BoundedStringConverter<XMLToolCallingConverter> {
++ public:
++  using BoundedStringConverter<XMLToolCallingConverter>::BoundedStringConverter;
++
++ protected:
++  int32_t GenerateString(const StringSpec& spec, const std::string& rule_name) override {
++    if (spec.format.has_value() && IsBuiltinFormat(*spec.format)) {
++      return XMLToolCallingConverter::GenerateString(spec, rule_name);
++    }
++    if (spec.pattern.has_value() && (spec.min_length != 0 || spec.max_length != -1)) {
++      const bool is_json = this->nested_object_level_ > 1;
++      int32_t bounded = EmitBoundedPattern(spec, rule_name, /*json_string=*/is_json, /*close_quote=*/is_json);
++      if (bounded != -1) return bounded;
++    }
++    return XMLToolCallingConverter::GenerateString(spec, rule_name);
++  }
++};
++
++}  // namespace
++
++Grammar JSONSchemaToGrammar(
++    const std::string& schema,
++    bool any_whitespace,
++    std::optional<int> indent,
++    std::optional<std::pair<std::string, std::string>> separators,
++    bool strict_mode,
++    std::optional<int> max_whitespace_cnt,
++    bool any_order,
++    JSONFormat json_format,
++    std::vector<std::string> excludes
++) {
++  picojson::value schema_value;
++  std::string error = ParseJSON(schema_value, schema);
++  XGRAMMAR_CHECK(error.empty()) << "Failed to parse JSON: " << error
++                                << ". The JSON string is:" << schema;
++  SchemaParser parser(schema_value, {strict_mode, json_format});
++  auto spec_result = parser.Parse(schema_value, "root");
++  if (spec_result.IsErr()) {
++    XGRAMMAR_LOG(FATAL) << std::move(spec_result).UnwrapErr().what();
++  }
++  auto spec = std::move(spec_result).Unwrap();
++  auto ref_resolver = [&parser](const std::string& uri, const std::string& rule_name_hint) {
++    auto result = parser.ResolveRef(uri, rule_name_hint);
++    if (result.IsErr()) {
++      XGRAMMAR_LOG(FATAL) << std::move(result).UnwrapErr().what();
++    }
++    return std::move(result).Unwrap();
++  };
++
++  switch (json_format) {
++    case JSONFormat::kJSON: {
++      BoundedJSONSchemaConverter converter(
++          indent,
++          std::move(separators),
++          any_whitespace,
++          max_whitespace_cnt,
++          std::move(ref_resolver),
++          any_order,
++          std::move(excludes)
++      );
++      return converter.Convert(spec);
++    }
++    case JSONFormat::kQwenXML:
++    case JSONFormat::kMiniMaxXML:
++    case JSONFormat::kDeepSeekXML:
++    case JSONFormat::kDeepSeekV41XML:
++    case JSONFormat::kGlmXML:
++    case JSONFormat::kKimiK3XML: {
++      BoundedXMLToolCallingConverter converter(
++          indent,
++          std::move(separators),
++          any_whitespace,
++          max_whitespace_cnt,
++          std::move(ref_resolver),
++          json_format,
++          any_order,
++          std::move(excludes)
++      );
++      return converter.Convert(spec);
++    }
++    case JSONFormat::kMiniMaxM3XML: {
++      XGRAMMAR_CHECK(excludes.empty())
++          << "JSONSchemaFormat.excludes is not supported for minimax_m3_xml";
++      MiniMaxM3XMLToolCallingConverter converter(
++          indent,
++          std::move(separators),
++          any_whitespace,
++          max_whitespace_cnt,
++          std::move(ref_resolver),
++          any_order
++      );
++      return converter.Convert(spec);
++    }
++    case JSONFormat::kCohereXML: {
++      XGRAMMAR_CHECK(excludes.empty())
++          << "JSONSchemaFormat.excludes is not supported for cohere_xml";
++      CohereXMLToolCallingConverter converter(
++          indent,
++          std::move(separators),
++          any_whitespace,
++          max_whitespace_cnt,
++          std::move(ref_resolver),
++          any_order
++      );
++      return converter.Convert(spec);
++    }
++    default:
++      XGRAMMAR_LOG(FATAL) << "Invalid JSON format: " << static_cast<int>(json_format);
++  }
++  XGRAMMAR_UNREACHABLE();
++}
++
++}  // namespace xgrammar
+diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
+index 734901ce..a2d458a0 100644
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -16,15 +16,18 @@ const ascii = blk: {
+ /// Tokens across a structural tag's edges: text into a begin, the begin into JSON, JSON into the end, the end out.
+ const straddles = [_][]const u8{ "ng <wea", "ther>{\"ci", "ty\":\"Oslo\"}</wea", "ther> ok" };
+ 
+-/// The stop token, printable ASCII, blanks and DSML's fullwidth bar (a reply a character a token), then `straddles`.
++const unicode_chars = [_][]const u8{ "é", "你", "好", "世", "界", "😀" };
++
++/// The stop token, printable ASCII, blanks, DSML's fullwidth bar, multi-byte UTF-8 chars, then `straddles`.
+ const vocab = blk: {
+-    var v: [ascii.len + 4 + straddles.len][]const u8 = undefined;
++    var v: [ascii.len + 4 + unicode_chars.len + straddles.len][]const u8 = undefined;
+     v[0] = "<eos>";
+     for (v[1 .. ascii.len + 1], 0..) |*t, i| t.* = ascii[i..][0..1];
+     v[ascii.len + 1] = "\n";
+     v[ascii.len + 2] = "\t";
+     v[ascii.len + 3] = "｜";
+-    for (v[ascii.len + 4 ..], straddles) |*t, s| t.* = s;
++    for (v[ascii.len + 4 .. ascii.len + 4 + unicode_chars.len], unicode_chars) |*t, u| t.* = u;
++    for (v[ascii.len + 4 + unicode_chars.len ..], straddles) |*t, s| t.* = s;
+     break :blk v;
+ };
+ const words = (vocab.len + 31) / 32;
+@@ -652,6 +655,359 @@ test "auto tools through xgrammar: DeepSeek native <｜DSML｜ calls> and <｜DS
+     }
+ }
+ 
++fn compileNormalizedJsonSchema(a: std.mem.Allocator, l: Lib, raw_schema: []const u8, err: *[512]u8) !?*anyopaque {
++    const schema_normalize = @import("schema_normalize.zig");
++    const parsed = (try json.parse(a, raw_schema)).ok;
++    const norm = try schema_normalize.normalizeSchema(a, parsed);
++    const text = try json.stringify(a, norm, .{ .ascii = false });
++    err.* = @splat(0);
++    return l.f.compile(l.h, @backingInt(lanes.grammar.Kind.json_schema), text.ptr, text.len, err, err.len);
++}
++
++test "json_schema intersects pattern with minLength and maxLength across code points and regex shapes" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const l = try Lib.open(a);
++    defer l.f.close(l.h);
++    var err: [512]u8 = @splat(0);
++
++    // 1. Single-atom pattern + maxLength: ^[^\n]+$ with maxLength: 10
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[^\\n]+$","maxLength":10}}}
++        , &err)) orelse {
++            std.debug.print("compile case 1: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, "{\"s\":\"a\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"0123456789\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"01234567890\"}"));
++    }
++
++    // 2. Single-atom pattern + minLength: ^[a-z]*$ with minLength: 3
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[a-z]*$","minLength":3}}}
++        , &err)) orelse {
++            std.debug.print("compile case 2: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"a\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"ab\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"abc\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"abcdefg\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"abc1\"}"));
++    }
++
++    // 3. Multi-byte UTF-8 (2-byte Latin, 3-byte CJK, 4-byte emoji) counts Unicode code points, not bytes
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[^\\n]+$","minLength":2,"maxLength":4}}}
++        , &err)) orelse {
++            std.debug.print("compile case 3: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        // 1 code point (3 or 4 UTF-8 bytes) must be rejected by minLength: 2
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"你\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"😀\"}"));
++        // 2..4 code points (6..12 UTF-8 bytes) must be accepted
++        try std.testing.expect(try l.admits(g, "{\"s\":\"你好\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"你好世界\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"aé你😀\"}"));
++        // 5 code points must be rejected by maxLength: 4
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"你好世界!\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"aé你😀x\"}"));
++    }
++
++    // 4. General multi-atom DFA: ^[a-z]+-[0-9]+$ with minLength: 5, maxLength: 7
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[a-z]+-[0-9]+$","minLength":5,"maxLength":7}}}
++        , &err)) orelse {
++            std.debug.print("compile case 4: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"a-1\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"ab-1\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"ab-12\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"a-123\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"abc-123\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"abcd-123\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"abcde\"}"));
++    }
++
++    // 5. Alternation/group DFA: ^(?:foo|bar)+$ with minLength: 6, maxLength: 9
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^(?:foo|bar)+$","minLength":6,"maxLength":9}}}
++        , &err)) orelse {
++            std.debug.print("compile case 5: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"foo\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"foobar\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"foobarfoo\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"foobarfoobar\"}"));
++    }
++
++    // 6. Unanchored search pattern (\S -> ^.*(?:\S).*$) + minLength/maxLength + multi-byte UTF-8
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"\\S","minLength":2,"maxLength":4}}}
++        , &err)) orelse {
++            std.debug.print("compile case 6: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"a\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"   \"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"你\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\" a\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"你好\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\" 你😀\"}"));
++        try std.testing.expect(try l.admits(g, "{\"s\":\"你好世界\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"你好世界!\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"s\":\"abcde\"}"));
++    }
++
++    // 7. Prefix + wildcard pure-self-loop tail compression + optional suffix pruning
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["d","p"],"properties":{"d":{"type":"string","pattern":"^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2})?$","maxLength":10},"p":{"type":"string","pattern":"^id_.*$","minLength":5,"maxLength":7}}}
++        , &err)) orelse {
++            std.debug.print("compile case 7: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, "{\"d\":\"2027-01-01\",\"p\":\"id_ab\"}"));
++        try std.testing.expect(try l.admits(g, "{\"d\":\"2027-01-01\",\"p\":\"id_你好世界\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"d\":\"2027-01-01T12:30\",\"p\":\"id_ab\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"d\":\"2027-01-01\",\"p\":\"id_a\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"d\":\"2027-01-01\",\"p\":\"id_abcde\"}"));
++    }
++
++    // 8. Large maxLength compiles quickly without blowup (single-atom Repeat + unanchored \S + huge pattern bound)
++    {
++        const t0 = now();
++        const g1 = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[^\\n]+$","minLength":1,"maxLength":1200}}}
++        , &err)) orelse {
++            std.debug.print("compile large 1200: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g1);
++        const dt1 = now() - t0;
++        try std.testing.expect(dt1 < 1000);
++        const ok1200 = try std.fmt.allocPrint(a, "{{\"s\":\"{s}\"}}", .{try a.alloc(u8, 1200)});
++        @memset(@constCast(ok1200[6 .. 6 + 1200]), 0x61);
++        try std.testing.expect(try l.admits(g1, ok1200));
++        const bad1201 = try std.fmt.allocPrint(a, "{{\"s\":\"{s}\"}}", .{try a.alloc(u8, 1201)});
++        @memset(@constCast(bad1201[6 .. 6 + 1201]), 0x61);
++        try std.testing.expect(!try l.admits(g1, bad1201));
++
++        const t1 = now();
++        const g2 = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[a-z]{1,50000}$","maxLength":240}}}
++        , &err)) orelse {
++            std.debug.print("compile huge pattern bound: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g2);
++        try std.testing.expect(now() - t1 < 1000);
++        try std.testing.expect(try l.admits(g2, "{\"s\":\"abc\"}"));
++
++        const t2 = now();
++        const g3 = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"\\S","minLength":1,"maxLength":240}}}
++        , &err)) orelse {
++            std.debug.print("compile unanchored 240: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g3);
++        const dt3 = now() - t2;
++        try std.testing.expect(dt3 < 1500);
++        try std.testing.expect(!try l.admits(g3, "{\"s\":\"   \"}"));
++        try std.testing.expect(try l.admits(g3, "{\"s\":\"hello\"}"));
++    }
++
++    // 9. Unsatisfiable minLength > maxLength and empty intersections handled safely
++    {
++        // minLength > maxLength rejected at schema parse time
++        const bad = try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[a-z]+$","minLength":5,"maxLength":3}}}
++        , &err);
++        try std.testing.expect(bad == null);
++
++        // Empty intersection in anyOf allows the viable branch (null) and rejects all strings
++        const g_anyof_single = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"anyOf":[{"type":"string","pattern":"^[a-z]+$","maxLength":0},{"type":"null"}]}}}
++        , &err)) orelse {
++            std.debug.print("compile anyof single: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g_anyof_single);
++        try std.testing.expect(try l.admits(g_anyof_single, "{\"s\":null}"));
++        try std.testing.expect(!try l.admits(g_anyof_single, "{\"s\":\"\"}"));
++        try std.testing.expect(!try l.admits(g_anyof_single, "{\"s\":\"a\"}"));
++
++        const g_anyof_dfa = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"anyOf":[{"type":"string","pattern":"^foo$","maxLength":2},{"type":"null"}]}}}
++        , &err)) orelse {
++            std.debug.print("compile anyof dfa: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g_anyof_dfa);
++        try std.testing.expect(try l.admits(g_anyof_dfa, "{\"s\":null}"));
++        try std.testing.expect(!try l.admits(g_anyof_dfa, "{\"s\":\"fo\"}"));
++        try std.testing.expect(!try l.admits(g_anyof_dfa, "{\"s\":\"foo\"}"));
++
++        // Standalone required empty intersection: must not crash or admit anything
++        const g_unsat = try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[a-z]{2,3}$","minLength":5,"maxLength":10}}}
++        , &err);
++        if (g_unsat) |g| {
++            defer l.f.free(g);
++            try std.testing.expect(!try l.admits(g, "{\"s\":\"ab\"}"));
++            try std.testing.expect(!try l.admits(g, "{\"s\":\"abcde\"}"));
++        }
++    }
++
++    // 10. Structural tag paths: XML tool calls (top-level + nested) and auto tools + json_schema
++    {
++        const tools = (try json.parse(a,
++            \\[{"type":"function","function":{"name":"tag","parameters":{"type":"object","additionalProperties":false,"required":["code","meta"],"properties":{"code":{"type":"string","pattern":"^[a-z]+$","maxLength":4},"meta":{"type":"object","additionalProperties":false,"required":["note"],"properties":{"note":{"type":"string","pattern":"^[^\\n]+$","minLength":2,"maxLength":4}}}}}}}]
++        )).ok.array;
++        const text = try tool_grammar.build(a, .deepseek, tools, false);
++        err = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile xml tool bounded pattern: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">abcd</｜DSML｜ parameter>" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"你好世界\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">abcde</｜DSML｜ parameter>" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"hi\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">ab</｜DSML｜ parameter>" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"a\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++        try std.testing.expect(!try l.admits(g,
++            "<｜DSML｜function_calls><｜DSML｜invoke name=\"tag\">" ++
++                "<｜DSML｜ parameter name=\"code\" string=\"true\">ab</｜DSML｜ parameter>" ++
++                "<｜DSML｜ parameter name=\"meta\" string=\"false\">{\"note\":\"你好世界!\"}</｜DSML｜ parameter>" ++
++                "</｜DSML｜invoke></｜DSML｜function_calls>"
++        ));
++    }
++
++    // 11. Zero regression: pattern-only and length-only still work as before
++    {
++        const g = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["p","l"],"properties":{"p":{"type":"string","pattern":"^[a-z]+$"},"l":{"type":"string","minLength":2,"maxLength":3}}}
++        , &err)) orelse {
++            std.debug.print("compile regression check: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, "{\"p\":\"abcdefghijk\",\"l\":\"你好\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"p\":\"abc1\",\"l\":\"hi\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"p\":\"abc\",\"l\":\"a\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"p\":\"abc\",\"l\":\"abcd\"}"));
++    }
++
++    // 12. Non-ASCII pattern literals + length bounds, maxLength: 0 nullable pattern, and state-limit fail-closed
++    {
++        const g_cjk = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^[你好世界]+$","minLength":2,"maxLength":3}}}
++        , &err)) orelse {
++            std.debug.print("compile cjk pattern: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g_cjk);
++        try std.testing.expect(!try l.admits(g_cjk, "{\"s\":\"你\"}"));
++        try std.testing.expect(try l.admits(g_cjk, "{\"s\":\"你好\"}"));
++        try std.testing.expect(try l.admits(g_cjk, "{\"s\":\"你好世\"}"));
++        try std.testing.expect(!try l.admits(g_cjk, "{\"s\":\"你好世界\"}"));
++        try std.testing.expect(!try l.admits(g_cjk, "{\"s\":\"ab\"}"));
++
++        // Optional general pattern with maxLength: 0 admits only ""
++        const g_zero = (try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^(?:foo)?$","maxLength":0}}}
++        , &err)) orelse {
++            std.debug.print("compile zero optional: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g_zero);
++        try std.testing.expect(try l.admits(g_zero, "{\"s\":\"\"}"));
++        try std.testing.expect(!try l.admits(g_zero, "{\"s\":\"foo\"}"));
++
++        // Pathological multi-state regex + huge minLength fails closed cleanly instead of hanging/OOM
++        const g_cap = try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^(?:ab|cde)+$","minLength":100000}}}
++        , &err);
++        try std.testing.expect(g_cap == null);
++        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err, 0), "state limit") != null);
++
++        // Multi-entry pure-loop suffix chain with huge minLength or INT_MAX maxLength fails closed safely
++        const g_cap_unbounded = try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^a?bc*$","minLength":1000000000}}}
++        , &err);
++        try std.testing.expect(g_cap_unbounded == null);
++        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err, 0), "state limit") != null);
++
++        const g_cap_intmax = try compileNormalizedJsonSchema(a, l,
++            \\{"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","pattern":"^a?bc*$","maxLength":2147483647}}}
++        , &err);
++        try std.testing.expect(g_cap_intmax == null);
++        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err, 0), "state limit") != null);
++    }
++
++    // 13. Auto tools + response_format json_schema (structural_tag) enforces pattern + length bounds
++    {
++        const grammar_mod = @import("grammar.zig");
++        const errors_mod = @import("errors.zig");
++        var cx: errors_mod.Cx = .{ .a = a };
++        const strict_tools = (try json.parse(a,
++            \\[{"type":"function","function":{"name":"ping","strict":true,"parameters":{"type":"object","additionalProperties":false,"required":["host"],"properties":{"host":{"type":"string","pattern":"^[a-z]+$","maxLength":4}}}}}]
++        )).ok.array;
++        const body = (try json.parse(a,
++            \\{"response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object","additionalProperties":false,"required":["summary"],"properties":{"summary":{"type":"string","pattern":"^[^\\n]+$","minLength":2,"maxLength":4}}}}}}
++        )).ok;
++        const spec = (try grammar_mod.spec(&cx, body)).?;
++        const text = try tool_grammar.optionalWithFormat(&cx, .deepseek, strict_tools, false, false, spec);
++        err = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile auto+schema bounded pattern: {s}\n", .{std.mem.sliceTo(&err, 0)});
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        try std.testing.expect(try l.admits(g, "{\"summary\":\"你好世界\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"summary\":\"a\"}"));
++        try std.testing.expect(!try l.admits(g, "{\"summary\":\"你好世界!\"}"));
++        try std.testing.expect(try l.admits(g, comptime dsml("ping", param("host", true, "test"))));
++        try std.testing.expect(!try l.admits(g, comptime dsml("ping", param("host", true, "toolong"))));
++    }
++}
++
+ test {
+     _ = @import("structural_tag_xgrammar_test.zig");
+ }
+-- 
+2.43.0
+
