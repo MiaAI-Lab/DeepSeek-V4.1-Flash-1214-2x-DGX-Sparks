@@ -950,6 +950,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
 else
   fail "the smoke test request failed; the ranks are still running"
 fi
+prepared_check
 
 if awk -v g="$MEMGUARD_GIB" 'BEGIN {exit !(g > 0)}'; then
   mem_here=$(mem_available_gib)

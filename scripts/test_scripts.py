@@ -85,6 +85,7 @@ case "$1" in
          v="$*"; v=${v#* -v }; exec BASH -c "${last//session_cache_trim \/sessions /session_cache_trim ${v%%:/sessions *} }"
        fi
        n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
+  exec) [[ "$last" != *"prepared_trim /prepared "* ]] || exec BASH -c "${last//prepared_trim \/prepared /prepared_trim $HOME/.cache/dsv41-tensorfold/prepared-model }" ;;
   *) exit 0 ;;
 esac
 """
@@ -1682,6 +1683,87 @@ class SessionDiskToggle(StartRestart):
         self.assertIn("SESSION_DISK must be 0 or 1", out)
         self.assertEqual(self.left("head"), [NAME], out)
         self.assertEqual(self.left("w1"), [NAME], out)
+
+class PreparedKeep(StartRestart):
+    """PREPARED_KEEP deletes the prepared weights an older engine left, never the set a rank has loaded."""
+    KEYS = ["%064x" % i for i in range(1, 5)]  # oldest first
+
+    def setUp(self):
+        super().setUp()
+        self.dirs = {"head": self.home / ".cache/dsv41-tensorfold/prepared-model",
+                     "w1": self.sim / "home/w1/.cache/dsv41-tensorfold/prepared-model"}
+        for i, (host, root) in enumerate(self.dirs.items()):
+            for age, name in enumerate(self.KEYS):
+                d = root / name / f"rank{i}"
+                d.mkdir(parents=True)
+                (d / "L0.bin").write_text("x")
+                for f in (d / "L0.bin", d, d.parent):
+                    os.utime(f, (1000 + age, 1000 + age))
+            self.loaded(host, self.KEYS[3])
+
+    def loaded(self, host, key):
+        d = self.sim / "hosts" / host
+        d.mkdir(parents=True, exist_ok=True)
+        rank = list(self.dirs).index(host)
+        (d / f"logs.{NAME}").write_text(f"info: dsv41 load: weights 1 ms; prepared /prepared/{key}/rank{rank}: 44 read\n" if key else "nothing\n")
+
+    def folders(self, host):
+        return sorted(p.name for p in self.dirs[host].iterdir())
+
+    def start(self, **extra):
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+        self.assertEqual(code, 0, out)
+        self.assertIn("is now LIVE", out)
+        return out
+
+    def test_default_only_reports(self):
+        out = self.start()
+        self.assertEqual(out.count("4 sets, one is in use"), 2, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.KEYS)
+
+    def test_one_keeps_only_the_set_in_use_on_both_sparks(self):
+        out = self.start(PREPARED_KEEP="1")
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.KEYS[3:], out)
+        self.assertIn(f"Prepared weights on w1: removed {self.KEYS[0]}", out)
+
+    def test_an_old_set_in_use_survives_and_the_ranks_may_differ(self):
+        self.loaded("head", self.KEYS[0])   # back on an older engine: the oldest folder is the live one
+        out = self.start(PREPARED_KEEP="2")
+        self.assertEqual(self.folders("head"), [self.KEYS[0], self.KEYS[3]], out)
+        self.assertEqual(self.folders("w1"), self.KEYS[2:], out)
+
+    def test_unknown_set_in_use_deletes_nothing(self):
+        self.loaded("head", None)
+        self.loaded("w1", "f" * 64)   # named in the log, but not in the folder
+        out = self.start(PREPARED_KEEP="1")
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.KEYS, out)
+        self.assertIn("does not name its prepared weights", out)
+        self.assertIn("nothing deleted", out)
+
+    def test_foreign_entries_and_prepared_only_are_left_alone(self):
+        root = self.dirs["head"]
+        (root / "notes").mkdir()
+        (root / ("a" * 64)).mkdir()
+        (root / ("a" * 64) / "mine.txt").write_text("not a rank folder")
+        (root / ("b" * 64)).symlink_to(self.home)
+        self.start(PREPARED_KEEP="1", PREPARED_ONLY="1")
+        self.assertEqual(self.folders("w1"), self.KEYS)
+        out = self.start(PREPARED_KEEP="1")
+        self.assertEqual(self.folders("head"), [self.KEYS[3], "a" * 64, "b" * 64, "notes"], out)
+        self.assertTrue((self.home / "model").is_dir())
+
+    def test_bad_values_stop_before_the_live_pair(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for bad in ("0", "-1", "none"):
+            code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "PREPARED_KEEP": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("PREPARED_KEEP must be", out)
+        self.assertEqual(self.left("head"), [NAME])
+
 
 class PreparedOnlyKnobs(StartRestart):
     """PREPARED_ONLY and PREPARED_KEY forwarding, validation, and model_fingerprint fallback (#264)."""

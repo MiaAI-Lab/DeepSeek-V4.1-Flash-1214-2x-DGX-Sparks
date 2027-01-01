@@ -333,6 +333,10 @@ PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
 PREPARED_ONLY="${PREPARED_ONLY:-0}" # 1: boot from verified prepared images + manifest.json without raw checkpoint shards
 PREPARED_KEY="${PREPARED_KEY:-}"    # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
+# An engine update can give the prepared weights a new key (~100 GiB more on each Spark) and nothing else deletes the old
+# set. A number keeps the set in use plus the newest others up to that count (prepared_check in scripts/nodes.sh, after
+# the server answers); all (default) = never delete, only report.
+PREPARED_KEEP="${PREPARED_KEEP:-all}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
@@ -810,6 +814,8 @@ check_prepared_knobs() {
   [[ "$STREAM_SEARCH" != 1 || "$STREAM_RB" == 2 ]] || die "STREAM_SEARCH=1 requires STREAM_RB=2"
   [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
     die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+  [[ "$PREPARED_KEEP" == all || "$PREPARED_KEEP" =~ ^[1-9][0-9]{0,2}$ ]] || \
+    die "PREPARED_KEEP must be a whole number from 1 to 999, or all, not $PREPARED_KEEP"
 }
 
 model_fingerprint() {
