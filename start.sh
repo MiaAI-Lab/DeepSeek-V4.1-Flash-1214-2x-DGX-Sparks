@@ -478,6 +478,9 @@ step 2 "Checks: link, previous server, port, memory"
 log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
 for r in 0 1; do
   log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
+  if [[ -n "${NODE_NCCL_HCAS[$r]:-}" && "${NODE_NCCL_HCAS[$r]}" != "${NODE_HCAS[$r]}" ]]; then
+    log "  rank $r: NCCL rails ${NODE_NCCL_HCAS[$r]}"
+  fi
 done
 _kv_fmt="fp8"
 [[ "${KV_FP4:-${TF_DSV41_KV_FP4:-0}}" != 1 ]] || _kv_fmt="fp4"
