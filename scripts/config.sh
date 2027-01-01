@@ -195,6 +195,7 @@ PF_MOE_BF16_Y="${PF_MOE_BF16_Y:-0}"
 PF_ROUTER_TC="${PF_ROUTER_TC:-0}"
 PF_WS_KEEP="${PF_WS_KEEP:-0}"
 PREFILL_FAST="${PREFILL_FAST:-0}"
+PF_SEGMENTS="${PF_SEGMENTS:-}"
 SHARED_BF16_PLAN="${SHARED_BF16_PLAN:-${TF_DSV41_PLAIN_BF16_SHARED_PLAN:-}}"
 PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
@@ -433,6 +434,11 @@ check_runtime_memory_knobs() {
 
 # PREFILL_FAST (patches 0197-0201) runs its own split/paired prefill path: refuse incompatible knobs before a restart.
 check_prefill_fast() {
+  case "$PF_SEGMENTS" in
+    "") ;;
+    2|3|4) [[ "$PREFILL_FAST" != 0 ]] || die "PF_SEGMENTS=$PF_SEGMENTS needs PREFILL_FAST=1 or 2" ;;
+    *) die "PF_SEGMENTS must be 2, 3 or 4" ;;
+  esac
   case "$PREFILL_FAST" in 0) return 0 ;; 1|2) ;; *) die "PREFILL_FAST must be 0, 1 or 2" ;; esac
   local bad=()
   [[ "$PREFILL_MODE" == replay ]] || bad+=("PREFILL_MODE=$PREFILL_MODE")
@@ -663,6 +669,7 @@ dsv41_engine_env() {
     "TF_DSV41_PF_SPLIT=2" "TF_DSV41_PF_SWAP=1" "TF_DSV41_PF_PAIR=1" "TF_DSV41_PF_EARLY=2" "TF_DSV41_PF_GROUP=15"
     "TF_DSV41_PF_RING=3" "TF_DSV41_PF_SHORT=1" "TF_DSV41_PF_DENSE_NARROW=1" "TF_DSV41_PF_CSA=1" "TF_DSV41_PF_ROUTER=1" "TF_DSV41_PF_IX=1"
   )
+  [[ -z "$PF_SEGMENTS" ]] || _out+=("TF_DSV41_PF_SEGMENTS=$PF_SEGMENTS")  # 0214
   # 0201, opt-in lossy: pairs keep expert outputs in fp16, and prefill drops low-weight experts as EXPERT_TOPP does in decode
   [[ "$PREFILL_FAST" != 2 ]] || _out+=("TF_DSV41_PF_Y16=1" "TF_DSV41_PF_TOPP=0.85")
   [[ -z "${PF_ROUTER_SPLIT:-${TF_DSV41_PF_ROUTER_SPLIT:-}}" ]] || _out+=("TF_DSV41_PF_ROUTER_SPLIT=${PF_ROUTER_SPLIT:-$TF_DSV41_PF_ROUTER_SPLIT}")
