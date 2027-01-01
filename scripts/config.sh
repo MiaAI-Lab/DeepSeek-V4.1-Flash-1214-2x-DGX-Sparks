@@ -449,6 +449,7 @@ check_prefill_fast() {
   [[ "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-0}}" == 0 ]] || bad+=("ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
   [[ "${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-0}}" == 0 ]] || bad+=("ENGRAM_ASYNC=${ENGRAM_ASYNC:-$TF_DSV41_ENGRAM_ASYNC}")
   [[ "${PREFETCH_LATE:-${TF_DSV41_PREFETCH_LATE:-0}}" == 0 ]] || bad+=("PREFETCH_LATE=${PREFETCH_LATE:-$TF_DSV41_PREFETCH_LATE}")
+  [[ "${KV_SPLIT:-0}" == 0 ]] || bad+=("KV_SPLIT=$KV_SPLIT")
   (( ${#bad[@]} == 0 )) || die "PREFILL_FAST=$PREFILL_FAST does not work with ${bad[*]}"
 }
 
