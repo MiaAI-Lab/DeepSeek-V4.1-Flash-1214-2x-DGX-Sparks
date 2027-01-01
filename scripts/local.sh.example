@@ -10,6 +10,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Opt-in prepared-only boot (after an initial PREPARED_ONLY=0 boot builds prepared images + manifest.json):
 # PREPARED_ONLY=0                # 1 boots from verified /prepared images without raw checkpoint shards
 # PREPARED_KEY=                  # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
+# PREPARED_KEEP=all              # 1 deletes the ~100 GiB sets an older engine left on each Spark, once the server answers (1..999 or all)
 
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
 # Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.

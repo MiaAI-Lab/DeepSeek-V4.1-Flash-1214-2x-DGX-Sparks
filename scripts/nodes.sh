@@ -630,3 +630,63 @@ session_cache_check() {
     fi
   done
 }
+
+# ---------------------------------------------------------------- old prepared weights
+# prepared_trim <dir> <key in use> <keep>: runs as root inside the serving container (the folders are root's), so its
+# definition is sent there. It touches only real folders with a 64-digit hexadecimal name that hold nothing but rank
+# folders, never the key in use. Prints one line per folder deleted.
+prepared_trim() {
+  local dir=$1 key=$2 keep=$3 line d i gib stamp
+  local -a names=()
+  [[ "$key" =~ ^[0-9a-f]{64}$ && -d "$dir/$key" && "$keep" =~ ^[1-9][0-9]*$ ]] || { echo "the set in use is not in $dir: nothing deleted"; return 1; }
+  while IFS= read -r line; do names+=("${line#* }"); done < <(
+    for d in "$dir"/*; do
+      [[ -d "$d" && ! -L "$d" && "${d##*/}" =~ ^[0-9a-f]{64}$ && "${d##*/}" != "$key" ]] || continue
+      [[ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! \( -type d -name 'rank[0-9]*' \) -print -quit)" ]] || continue
+      stamp=$(find "$d" -maxdepth 2 -printf '%T@\n' | LC_ALL=C sort -rn | head -n 1)
+      echo "$stamp ${d##*/}"
+    done | LC_ALL=C sort -rn)
+  for (( i = keep - 1; i < ${#names[@]}; i++ )); do
+    d=${names[i]}
+    gib=$(du -sk -- "$dir/$d" | awk '{printf "%.1f", $1 / 1048576}')
+    if rm -rf --one-file-system -- "${dir:?}/$d"; then echo "removed $d ($gib GiB)"; else echo "could not remove $d"; return 1; fi
+  done
+}
+
+# prepared_count <dir>: how many sets it holds, readable without root. Runs on the worker too.
+prepared_count() {
+  local d n=0
+  for d in "$1"/*; do [[ ! -d "$d" || -L "$d" || ! "${d##*/}" =~ ^[0-9a-f]{64}$ ]] || n=$((n + 1)); done
+  echo "$n"
+}
+
+# prepared_check: both Sparks, once the server answers: each rank's log names the set it loaded. Never fails a start.
+# PREPARED_ONLY=1 is left alone: the checkpoint that could rebuild a set may be gone.
+prepared_check() {
+  local r where n key out line cmd
+  [[ "$PREPARED_ONLY" == 0 ]] || return 0
+  for r in 0 1; do
+    if (( r == 0 )); then where="this Spark"; n=$(prepared_count "$PREPARED_DIR") || n=""
+    else where=$(worker_host 1); n=$(worker 1 "$(declare -f prepared_count); prepared_count $WORKER_PREPARED_DIR") || n=""; fi
+    [[ "$n" =~ ^[0-9]+$ ]] || { warn "cannot count the prepared weights on $where"; continue; }
+    if [[ "$PREPARED_KEEP" == all ]]; then
+      (( n < 2 )) || log "Prepared weights on $where: $n sets, one is in use (PREPARED_KEEP=1 deletes the others)"
+      continue
+    fi
+    (( n > PREPARED_KEEP )) || continue
+    if (( r == 0 )); then out=$(docker logs "$CONTAINER_NAME" 2>&1) || out=""
+    else out=$(worker 1 docker logs "$CONTAINER_NAME" 2>&1) || out=""; fi
+    key=$(sed -nE 's#.*prepared /prepared/([0-9a-f]{64})/rank[0-9]+:.*#\1#p' <<<"$out" | tail -n 1)
+    [[ -n "$key" ]] || { warn "rank $r's log does not name its prepared weights: no older set deleted on $where"; continue; }
+    cmd="$(declare -f prepared_trim); prepared_trim /prepared $key $PREPARED_KEEP"
+    if (( r == 0 )); then out=$(docker exec "$CONTAINER_NAME" bash -c "$cmd" 2>&1) || out+=$'\n'"failed"
+    else out=$(worker 1 docker exec "$CONTAINER_NAME" bash -c "$cmd" 2>&1) || out+=$'\n'"failed"; fi
+    while IFS= read -r line; do
+      case "$line" in
+        "removed "*) log "Prepared weights on $where: $line" ;;
+        "") ;;
+        *) warn "prepared weights on $where: $line" ;;
+      esac
+    done <<<"$out"
+  done
+}
