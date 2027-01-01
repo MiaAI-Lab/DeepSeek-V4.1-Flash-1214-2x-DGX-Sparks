@@ -44,12 +44,15 @@ class PrefillFast(unittest.TestCase):
             ("PF_4K", "1"), ("PF_TBO", "1"), ("PF_OVERLAP", "2"), ("PF_OVERLAP_SITE", "1"),
             ("PF_MOE_FP8", "1"), ("PF_ROUTER_TC", "1"), ("PF_ROUTER_SPLIT", "1"), ("PF_SEARCH_SPLIT", "1"),
             ("ENGRAM_WKV_FP8", "1"), ("ENGRAM_ASYNC", "1"), ("PREFETCH_LATE", "1"),
-            ("GM_V2", "0"), ("GM_GU2", "1"),
+            ("GM_V2", "0"), ("GM_GU2", "1"), ("KV_SPLIT", "1"),
         ):
             with self.subTest(name=name):
                 result = self.run_bash("bash start.sh restart", PREFILL_FAST="1", **{name: value})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("PREFILL_FAST=1 does not work with " + name + "=" + value, result.stderr)
+        result = self.run_bash("bash start.sh restart", PREFILL_FAST="2", KV_SPLIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PREFILL_FAST=2 does not work with KV_SPLIT=1", result.stderr)
 
 
 if __name__ == "__main__":
