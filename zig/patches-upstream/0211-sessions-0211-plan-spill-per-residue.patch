@@ -1,0 +1,128 @@
+From b195106fe7eeae3d37fb8ef55bcc796596533e60 Mon Sep 17 00:00:00 2001
+From: Michael Jordan <20031555+lxman@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 21:37:56 -0500
+Subject: [PATCH] sessions: 0211 track freed pages per residue in
+ Store.planSpill
+
+---
+ zig/src/sessions/store.zig      | 28 +++++++++++--------
+ zig/src/sessions/store_test.zig | 49 +++++++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index cb24eb60..67466f8b 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -664,36 +664,42 @@ pub const Store = struct {
+         return gone;
+     }
+ 
++    fn availBy(free_by: []const u32, reserved: []const u32, w: u32) u32 {
++        var low: u32 = std.math.maxInt(u32);
++        for (0..w) |r| low = @min(low, free_by[r] -| reserved[r]);
++        return low * w;
++    }
++
+     /// RAM entries to let go of (coldest first, never keep) so need pages are free: [] if they are, null if impossible.
+     /// Pages of parks in flight count as free: the caller settles them (`settleFor`) before it takes the pages.
+     pub fn planSpill(s: *Store, need: u32, keep: []const u32, out: *std.ArrayList(u32)) !bool {
+         out.clearRetainingCapacity();
+-        var avail = s.pool.available();
+-        if (avail >= need) return true;
++        if (s.pool.available() >= need) return true;
++        const w = s.pool.world;
++        var free_by: [pool_mod.max_world]u32 = @splat(0);
++        for (0..w) |r| free_by[r] = s.pool.free[r].count();
+         var left: std.AutoHashMapUnmanaged(u32, u16) = .empty;
+         defer left.deinit(s.gpa);
+         for (s.pending.items) |j| if (j.kind == .park) {
+-            avail += try s.freed(&left, j.entry);
++            try s.freed(&left, j.entry, &free_by);
+         };
+         var id = s.oldest;
+-        while (id != none and avail < need) : (id = s.index.get(id).extra.newer) {
++        while (id != none and availBy(&free_by, &s.pool.reserved, w) < need) : (id = s.index.get(id).extra.newer) {
+             if (std.mem.indexOfScalar(u32, keep, id) != null or s.index.get(id).extra.job != null) continue;
+             try out.append(s.gpa, id);
+-            avail += try s.freed(&left, id);
++            try s.freed(&left, id, &free_by);
+         }
+-        return avail >= need;
++        return availBy(&free_by, &s.pool.reserved, w) >= need;
+     }
+ 
+-    /// Pages nothing holds once entry `id` lets go too, after the entries `left` already counted.
+-    fn freed(s: *Store, left: *std.AutoHashMapUnmanaged(u32, u16), id: u32) !u32 {
+-        var n: u32 = 0;
++    /// Adds to `free_by` each page (by residue) nothing holds once entry `id` lets go too.
++    fn freed(s: *Store, left: *std.AutoHashMapUnmanaged(u32, u16), id: u32, free_by: []u32) !void {
+         for (s.index.get(id).extra.pages) |pg| {
+             const g = try left.getOrPut(s.gpa, pg);
+             if (!g.found_existing) g.value_ptr.* = s.pool.refs[pg];
+             g.value_ptr.* -= 1;
+-            if (g.value_ptr.* == 0) n += 1; // split: a page of the scarcer residue may count for less; planSpill's result decides
++            if (g.value_ptr.* == 0) free_by[pg % s.pool.world] += 1;
+         }
+-        return n;
+     }
+ 
+     /// Rebuilds NVMe entries on restart (single rank); split tiers use reconcileSplit with rank agreement.
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 54e99111..9159f695 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -1032,3 +1032,52 @@ test "findInside searches all sibling branches for the shortest fitting entry" {
+     try testing.expectEqual(short_id, nvme_hit.id);
+     try testing.expect(!nvme_hit.ram and nvme_hit.pos == 20 * page);
+ }
++
++test "split planSpill tracks freed pages per residue so admitted slots satisfy Slot.ensure" {
++    const gpa = testing.allocator;
++    const psize = 4;
++    var pool = try Pool.init(gpa, .{ .families = &.{}, .page = psize }, 8 * psize, 2, 0);
++    defer pool.deinit();
++    var host = try HostPool.init(gpa, &pool);
++    defer host.deinit();
++    var store = try Store.init(gpa, testing.io, &pool, host.store(), null, .{ .ram_bytes = 1 << 20 });
++    defer store.deinit();
++    const scratch = try pool.newSlot(4 * psize);
++    const slot0 = try pool.newSlot(4 * psize);
++    const slot1 = try pool.newSlot(4 * psize);
++
++    const base_ids = [_]i32{ 1, 2, 3, 4 };
++    const a_ids = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8 };
++    const b_ids = [_]i32{ 1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16 };
++
++    // Base holds p0(r0).
++    try scratch.ensure(base_ids.len);
++    const base = (try store.save(scratch, try HostBounded.make(gpa, 1, base_ids.len), &base_ids, 1, 0)).?;
++    _ = try scratch.releaseAll();
++    // Entry A shares p0(r0) and adds p1(r1).
++    try store.adoptRam(base, scratch, base_ids.len);
++    try scratch.ensure(a_ids.len);
++    _ = (try store.save(scratch, try HostBounded.make(gpa, 2, a_ids.len), &a_ids, 1, 0)).?;
++    _ = try scratch.releaseAll();
++    // Entry B shares p0(r0) and adds p3(r1) and p2(r0).
++    try store.adoptRam(base, scratch, base_ids.len);
++    try scratch.ensure(b_ids.len);
++    _ = (try store.save(scratch, try HostBounded.make(gpa, 3, b_ids.len), &b_ids, 1, 0)).?;
++    _ = try scratch.releaseAll();
++
++    try testing.expectEqual(@as(u32, 2), pool.free[0].count());
++    try testing.expectEqual(@as(u32, 2), pool.free[1].count());
++    slot0.reserve(4);
++    try testing.expectEqual(@as(u32, 0), pool.available());
++
++    var spills: std.ArrayList(u32) = .empty;
++    defer spills.deinit(gpa);
++    try testing.expect(try store.planSpill(1, &.{}, &spills));
++    for (spills.items) |id| _ = try store.evict(id);
++    slot1.reserve(1);
++
++    try slot0.ensure(4 * psize);
++    try slot1.ensure(1 * psize);
++    _ = try slot0.releaseAll();
++    _ = try slot1.releaseAll();
++}
+-- 
+2.53.0
