@@ -210,13 +210,22 @@ first_two() {
   echo "${xs[0]}${xs[1]:+,${xs[1]}}"
 }
 
-# rail_info <rdma device>: "<netdev> <IPv4 address/CIDR> <MTU>" of the port a RoCE device sits on ("- - -" when it has none).
+# rail_info <rdma device> [gid index]: "<netdev> <IPv4 address/CIDR> <MTU>" of the port a RoCE device sits on ("- - -"
+# when it has none). With a GID index, the IPv4 address whose IPv4-mapped RoCE v2 GID sits at that index is chosen:
+# a netdev can hold several IPv4 addresses, and rails_all() may have matched a secondary one.
 # Self-contained: it runs on the workers too (its definition is sent over ssh).
 rail_info() {
-  local n
+  local n dev cidr ip gid=${2:-} want mtu
   for n in /sys/class/infiniband/"$1"/device/net/*; do
     [[ -d $n ]] || continue
-    echo "${n##*/} $(ip -o -4 addr show dev "${n##*/}" | awk '{print $4}' | head -1) $(cat "$n/mtu" 2>/dev/null || echo 1500)"
+    dev=${n##*/}
+    for ip in $(ip -o -4 addr show dev "$dev" | awk '{print $4}'); do
+      if [[ -z "$gid" ]]; then cidr=$ip; break; fi
+      want=$(printf '0000:0000:0000:0000:0000:ffff:%02x%02x:%02x%02x' $(tr '.' ' ' <<<"${ip%/*}"))
+      [[ "$(cat "/sys/class/infiniband/$1/ports/1/gids/$gid" 2>/dev/null)" == "$want" ]] && { cidr=$ip; break; }
+    done
+    mtu=$(cat "$n/mtu" 2>/dev/null || echo 1500)
+    echo "$dev ${cidr:--} $mtu"
     return 0
   done
   echo "- - -"
@@ -263,15 +272,19 @@ probe_rails() {
   local -a h w keep_h=() keep_w=() wdevs=() wcidrs=() wmtus=()
   local k j q hdev hcidr hmtu wdev wcidr wmtu hip wip mtu=0 ok used=" "
   IFS=, read -ra h <<<"$HEAD_HCAS"; IFS=, read -ra w <<<"$WORKER_HCAS"
-  (( ${#h[@]} > 1 )) || return 0
+  if (( ${#h[@]} <= 1 || ${#w[@]} <= 1 )); then
+    # one side has only its link device: no extra pair can be formed; trim both to the link device
+    HEAD_HCAS=${h[0]:-}; WORKER_HCAS=${w[0]:-}
+    return 0
+  fi
   [[ -z "${WORKER_DOWN[1]:-}" ]] || { warn "DRY_RUN: the extra rails ($HEAD_HCAS / $WORKER_HCAS) are not probed: the worker cannot be reached"; return 0; }
   keep_h=("${h[0]}"); keep_w=("${w[0]}")
   for (( j = 1; j < ${#w[@]}; j++ )); do
-    read -r wdev wcidr wmtu <<<"$(worker 1 "$(declare -f rail_info); rail_info ${w[j]}")"
+    read -r wdev wcidr wmtu <<<"$(worker 1 "$(declare -f rail_info); rail_info ${w[j]} $WORKER_GID")"
     wdevs[j]=$wdev; wcidrs[j]=$wcidr; wmtus[j]=$wmtu
   done
   for (( k = 1; k < ${#h[@]}; k++ )); do
-    read -r hdev hcidr hmtu <<<"$(rail_info "${h[k]}")"
+    read -r hdev hcidr hmtu <<<"$(rail_info "${h[k]}" "$HEAD_GID")"
     j=""
     # 1) the worker rail on the same IPv4 subnet (the peer of this cable)
     for (( q = 1; q < ${#w[@]}; q++ )); do
