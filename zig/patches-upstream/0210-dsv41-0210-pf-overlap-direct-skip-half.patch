@@ -1,0 +1,100 @@
+From 302a20142a860bb9c1f7cd7e9b70b4ec6428df4e Mon Sep 17 00:00:00 2001
+From: Michael Jordan <20031555+lxman@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:38:43 -0500
+Subject: [PATCH] dsv41: 0210 disable directRecv when s.half != null (#395)
+
+When s.half != null (PF_SPLIT/PF_SWAP, PREFILL_FAST=1 on >=1024 rows),
+Seg.partial() already writes into L.recv.* and swapHalf() handles the
+exchange. Leaving Seg.directRecv() enabled caused two bugs:
+
+1. block_prefill_attn.zig:393 (rows8 == false, e.g. KV_FP4=1 or k2=6
+   2.53 bpw packs) ran glue.exchange, set s.sent_attn = true, and
+   returned without calling woB() / ringPeer("attn"). block_prefill.zig
+   line 594 then emitted an unpaired glue.swap_wait(0), crashing TP=2
+   with error.Invalid at swap.zig.
+2. block_prefill_moe.zig:162/211/242 allocated an unused L.recv.moe
+   view and emitted a spurious glue.exchange after s.swapOn() already
+   rang ringPeer("moe").
+
+Guard Seg.directRecv() with s.half != null and add a host regression
+test covering k2=6 (rows8=false) at n=1024 and n=2048 for both ranks.
+---
+ .../families/deepseek_v41/block_prefill.zig   |  3 +-
+ zig/src/families/deepseek_v41/pfovl_test.zig  | 51 +++++++++++++++++++
+ 2 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 4e6fdab6..2b9c9fbe 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -213,9 +213,10 @@ pub const Seg = struct {
+ 
+     /// TF_DSV41_PF_OVERLAP_DIRECT (default on): write world==2 prefill partials directly into L.recv.*[rank]
+     /// and use point-to-point f.comm.exchange into peer's slice (zero L.xrows / zero local DtoD copy).
++    /// Disabled when s.half != null: split segments already write into L.recv.* / swap slots via swapHalf (#395).
+     pub fn directRecv(s: *const Seg) bool {
+         const e = s.e;
+-        if (e.o.world != 2 or e.o.pfd == null or e.o.format == .release_fp8 or e.o.pf_tbo or s.short) return false;
++        if (e.o.world != 2 or e.o.pfd == null or e.o.format == .release_fp8 or e.o.pf_tbo or s.short or s.half != null) return false;
+         return pfOverlapDirect();
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/pfovl_test.zig b/zig/src/families/deepseek_v41/pfovl_test.zig
+index 9aee58d9..792f18fa 100644
+--- a/zig/src/families/deepseek_v41/pfovl_test.zig
++++ b/zig/src/families/deepseek_v41/pfovl_test.zig
+@@ -834,3 +834,54 @@ test "TF_DSV41_PF_SWAP: each producer's peer rows, the doorbell, its own rows, t
+         try testing.expectEqual(@as(usize, 0), count(on, "glue.exchange"));
+     };
+ }
++
++test "TF_DSV41_PF_SWAP with directRecv default-on and rows8=false pairs every swap_ring and swap_wait (#395)" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const aa = arena.allocator();
++    const cfg: Config = .{};
++    var w = try widths(aa);
++    const last = try @import("ced.zig").decoderStart(&cfg);
++    const layers = try aa.alloc(u32, last + 1);
++    for (layers, 0..) |*L, i| L.* = @intCast(i);
++    // k2=6 (e.g. 2.53 bpw pack) forces direct_q8=false / rows8=false on wo_a; also covers KV_FP4=1 path.
++    for (layers) |L| {
++        try w.dense.put(aa, try std.fmt.allocPrint(aa, "L{d}.attn.wo_b", .{L}), 10);
++        for (0..4) |g| try w.dense.put(aa, try std.fmt.allocPrint(aa, "L{d}.attn.wo_a.{d}", .{ L, g }), 6);
++    }
++    const pfd: @import("knob_types.zig").PfDense = .{};
++    for ([_]i64{ 1024, 2048 }) |n| for ([_]u32{ 0, 1 }) |rank| {
++        const o: block.Options = .{
++            .gm_v2 = .one,
++            .limit = 1 << 16,
++            .rope_rows = (1 << 16) + 2048,
++            .mhc_site_rows = 512,
++            .pf_split = 2,
++            .pf_swap = true,
++            .rank = rank,
++            .pfd = &pfd,
++            .pool = served_pools[0],
++        };
++        const emitted = try bp.emitReplay(aa, &cfg, &w, o, layers, n, 0, .encoder);
++        var pending: [2]bool = .{ false, false };
++        var rings: usize = 0;
++        var waits: usize = 0;
++        for (emitted) |c| {
++            if (std.mem.eql(u8, c.name, "glue.swap_ring")) {
++                const slot: usize = @intCast(c.args[1].arg.i);
++                try testing.expect(!pending[slot]);
++                pending[slot] = true;
++                rings += 1;
++            } else if (std.mem.eql(u8, c.name, "glue.swap_wait")) {
++                const slot: usize = @intCast(c.args[0].arg.i);
++                try testing.expect(pending[slot]);
++                pending[slot] = false;
++                waits += 1;
++            }
++        }
++        try testing.expect(!pending[0] and !pending[1]);
++        try testing.expectEqual(rings, waits);
++        try testing.expectEqual(2 * (layers.len - 1), waits);
++        try testing.expectEqual(@as(usize, 0), count(emitted, "glue.exchange"));
++    };
++}
