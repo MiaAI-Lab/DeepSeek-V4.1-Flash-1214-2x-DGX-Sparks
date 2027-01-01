@@ -177,13 +177,46 @@ rails() {
   echo "$hcas"
 }
 
-# rail_info <rdma device>: "<netdev> <IPv4 address> <MTU>" of the port a RoCE device sits on ("- - -" when it has none).
+# rails_all <netdev> <gid index>: every rail the link can use: rails() first (the link's own cable: same-subnet
+# devices and the PCIe twin), then any other up RoCE netdev that carries one of its own IPv4 addresses as a RoCE v2
+# GID at $gid (a second cabled port on another subnet, issue #283). The extra rails are paired and ping-probed by
+# probe_rails before use. TF_TP_ROCE_HCA takes the first two of the probed list (the mailbox has kRoceHcas = 2);
+# NCCL_IB_HCA takes the whole list.
+rails_all() {
+  local dev=$1 gid=$2 hcas other n hca ips ip want hit
+  hcas=$(rails "$dev" "$gid")
+  for n in /sys/class/net/*; do
+    other=${n##*/}
+    [[ "$other" == "$dev" ]] && continue
+    [[ -d $n/device/infiniband && "$(cat $n/operstate 2>/dev/null)" == up ]] || continue
+    hca=$(ls $n/device/infiniband | head -1)
+    [[ -n "$hca" && ",$hcas," != *",$hca,"* ]] || continue
+    [[ "$(cat /sys/class/infiniband/$hca/ports/1/gid_attrs/types/$gid 2>/dev/null)" == *v2* ]] || continue
+    ips=$(ip -o -4 addr show dev "$other" | awk '{print $4}' | cut -d/ -f1)
+    hit=0
+    for ip in $ips; do
+      want=$(printf '0000:0000:0000:0000:0000:ffff:%02x%02x:%02x%02x' $(tr '.' ' ' <<<"$ip"))
+      [[ "$(cat /sys/class/infiniband/$hca/ports/1/gids/$gid 2>/dev/null)" == "$want" ]] && { hit=1; break; }
+    done
+    if (( hit )); then hcas+=",$hca"; fi
+  done
+  echo "$hcas"
+}
+
+# first_two <comma list>: the first two devices of a rail list (TF_TP_ROCE_HCA accepts at most two).
+first_two() {
+  local -a xs
+  IFS=, read -ra xs <<<"$1"
+  echo "${xs[0]}${xs[1]:+,${xs[1]}}"
+}
+
+# rail_info <rdma device>: "<netdev> <IPv4 address/CIDR> <MTU>" of the port a RoCE device sits on ("- - -" when it has none).
 # Self-contained: it runs on the workers too (its definition is sent over ssh).
 rail_info() {
   local n
   for n in /sys/class/infiniband/"$1"/device/net/*; do
     [[ -d $n ]] || continue
-    echo "${n##*/} $(ip -o -4 addr show dev "${n##*/}" | awk '{print $4}' | head -1 | cut -d/ -f1) $(cat "$n/mtu" 2>/dev/null || echo 1500)"
+    echo "${n##*/} $(ip -o -4 addr show dev "${n##*/}" | awk '{print $4}' | head -1) $(cat "$n/mtu" 2>/dev/null || echo 1500)"
     return 0
   done
   echo "- - -"
@@ -220,31 +253,55 @@ cx7_peer() {
   return 1
 }
 
-# probe_rails: before a second rail (the PCIe twin of the cabled port, or a second cabled port) is used, check that it
-# reaches the peer. The RDMA ring pairs the two nodes' devices by list position, so a twin that is up and has a GID
-# but no path to the peer's twin (no address, another subnet, another MTU, a cable on a different port) ends in vendor_err
-# 0x81. Rail k of the head is probed against rail k of the worker, in both directions; a rail that fails is dropped from both
-# lists with a warning (the first device, the link itself, is never probed: the launcher reached the worker over it).
+# probe_rails: before a rail (the PCIe twin of the cabled port, or a second cabled port on another subnet) is used,
+# check that it reaches the peer. Rails are paired by shared IPv4 subnet (a second cable has its own subnet, so list
+# position says nothing), or by the same RoCE device name on both Sparks; a rail with no partner is dropped. Each
+# pair is pinged in both directions; a pair that fails is dropped from both lists with a warning (the first device,
+# the link itself, is never probed: the launcher reached the worker over it). HEAD_HCAS / WORKER_HCAS end with the
+# same number of devices, in paired order.
 probe_rails() {
-  local -a h w keep_h=() keep_w=()
-  local k hdev hip hmtu wdev wip wmtu mtu=0 ok
+  local -a h w keep_h=() keep_w=() wdevs=() wcidrs=() wmtus=()
+  local k j q hdev hcidr hmtu wdev wcidr wmtu hip wip mtu=0 ok used=" "
   IFS=, read -ra h <<<"$HEAD_HCAS"; IFS=, read -ra w <<<"$WORKER_HCAS"
-  (( ${#h[@]} > 1 && ${#h[@]} == ${#w[@]} )) || return 0
-  [[ -z "${WORKER_DOWN[1]:-}" ]] || { warn "DRY_RUN: the second rail ($HEAD_HCAS / $WORKER_HCAS) is not probed: the worker cannot be reached"; return 0; }
+  (( ${#h[@]} > 1 )) || return 0
+  [[ -z "${WORKER_DOWN[1]:-}" ]] || { warn "DRY_RUN: the extra rails ($HEAD_HCAS / $WORKER_HCAS) are not probed: the worker cannot be reached"; return 0; }
   keep_h=("${h[0]}"); keep_w=("${w[0]}")
+  for (( j = 1; j < ${#w[@]}; j++ )); do
+    read -r wdev wcidr wmtu <<<"$(worker 1 "$(declare -f rail_info); rail_info ${w[j]}")"
+    wdevs[j]=$wdev; wcidrs[j]=$wcidr; wmtus[j]=$wmtu
+  done
   for (( k = 1; k < ${#h[@]}; k++ )); do
-    read -r hdev hip hmtu <<<"$(rail_info "${h[k]}")"
-    read -r wdev wip wmtu <<<"$(worker 1 "$(declare -f rail_info); rail_info ${w[k]}")"
+    read -r hdev hcidr hmtu <<<"$(rail_info "${h[k]}")"
+    j=""
+    # 1) the worker rail on the same IPv4 subnet (the peer of this cable)
+    for (( q = 1; q < ${#w[@]}; q++ )); do
+      [[ "$used" == *" $q "* ]] && continue
+      [[ "${wcidrs[q]}" == */* && "$hcidr" == */* ]] || continue
+      python3 -c 'import ipaddress,sys; sys.exit(not (ipaddress.ip_interface(sys.argv[1]).network == ipaddress.ip_interface(sys.argv[2]).network))' "$hcidr" "${wcidrs[q]}" 2>/dev/null || continue
+      j=$q; break
+    done
+    # 2) else the same RoCE device name (both Sparks share the netdev naming scheme)
+    if [[ -z "$j" ]]; then
+      for (( q = 1; q < ${#w[@]}; q++ )); do
+        [[ "$used" == *" $q "* ]] && continue
+        [[ "${w[q]}" == "${h[k]}" ]] && { j=$q; break; }
+      done
+    fi
     ok=0
-    if [[ "$hip" =~ ^[0-9.]+$ && "$wip" =~ ^[0-9.]+$ && "$hmtu" =~ ^[0-9]+$ && "$wmtu" =~ ^[0-9]+$ ]]; then
-      mtu=$(( hmtu < wmtu ? hmtu : wmtu ))
-      if rail_ping "$hdev" "$wip" "$mtu" && worker 1 "$(declare -f rail_ping); rail_ping $wdev $hip $mtu"; then ok=1; fi
+    if [[ -n "$j" ]]; then
+      used+="$j "
+      wdev=${wdevs[j]}; wcidr=${wcidrs[j]}; wmtu=${wmtus[j]}
+      hip=${hcidr%/*}; wip=${wcidr%/*}
+      if [[ "$hip" =~ ^[0-9]+(\.[0-9]+){3}$ && "$wip" =~ ^[0-9]+(\.[0-9]+){3}$ && "$hmtu" =~ ^[0-9]+$ && "$wmtu" =~ ^[0-9]+$ ]]; then
+        mtu=$(( hmtu < wmtu ? hmtu : wmtu ))
+        if rail_ping "$hdev" "$wip" "$mtu" && worker 1 "$(declare -f rail_ping); rail_ping $wdev $hip $mtu"; then ok=1; fi
+      fi
     fi
     if (( ok )); then
-      keep_h+=("${h[k]}"); keep_w+=("${w[k]}")
-      log "Rail ${h[k]} <-> ${w[k]}: $hip <-> $wip reaches the peer (MTU $mtu): used"
+      keep_h+=("${h[k]}"); keep_w+=("${w[j]}")
+      log "Rail ${h[k]} <-> ${w[j]}: $hip <-> $wip reaches the peer (MTU $mtu): used"
     else
-      warn "second rail ${h[k]} (${hip:--}, MTU ${hmtu:--}) <-> ${w[k]} (${wip:--}, MTU ${wmtu:--}) does not reach the peer: NOT used, running on fewer rails. Give both twins an IPv4 address on one subnet per rail with the same MTU on both Sparks (README), or set NCCL_RAILS=1 to silence this"
+      warn "rail ${h[k]} (${hcidr:--}, MTU ${hmtu:--}) <-> ${w[j]:-?} (${wcidr:--}, MTU ${wmtu:--}) does not reach the peer: NOT used, running on fewer rails. Give both twins an IPv4 address on one subnet per rail with the same MTU on both Sparks (README), or set NCCL_RAILS=1 to silence this"
     fi
   done
   HEAD_HCAS=$(IFS=,; echo "${keep_h[*]}"); WORKER_HCAS=$(IFS=,; echo "${keep_w[*]}")
@@ -270,9 +327,11 @@ detect_link() {
   fi
   read -r WORKER_ADDR WORKER_DEV WORKER_HCA WORKER_GID <<<"$(worker_link_info 1 "$HEAD_ADDR")" || true
   [[ -n "${WORKER_ADDR:-}" ]] || die "the worker has no route back to $HEAD_ADDR"
-  # every rail (both PCIe twins of the cabled port, a second cabled port): a chunk's all-gather is ~1.8x faster on two
-  HEAD_HCAS=$(rails "$HEAD_DEV" "$HEAD_GID")
-  WORKER_HCAS=$(worker 1 "$(declare -f rails); rails $WORKER_DEV $WORKER_GID")
+  # every rail: rails_all() adds any other up RoCE port (a second cabled port on another subnet, #283) to rails()'s
+  # own-cable set; probe_rails() pairs and pings them. NCCL gets every probed rail; the TF mailbox (TF_TP_ROCE_HCA,
+  # at most two devices) gets the first two.
+  HEAD_HCAS=$(rails_all "$HEAD_DEV" "$HEAD_GID")
+  WORKER_HCAS=$(worker 1 "$(declare -f rails rails_all); rails_all $WORKER_DEV $WORKER_GID")
   [[ "${NCCL_RAILS:-2}" == 1 ]] && { HEAD_HCAS=$HEAD_HCA; WORKER_HCAS=$WORKER_HCA; }
   [[ "${NCCL_RAILS:-2}" == 1 ]] || probe_rails
   [[ "$(tr ',' '\n' <<<"$HEAD_HCAS" | wc -l)" == "$(tr ',' '\n' <<<"$WORKER_HCAS" | wc -l)" ]] ||
@@ -280,7 +339,10 @@ detect_link() {
   for v in HEAD_HCA HEAD_GID WORKER_HCA WORKER_GID; do
     [[ "${!v}" != "-" ]] || die "no RoCE device or RoCE v2 GID for the link ($v): is $HEAD_DEV / $WORKER_DEV the CX7 port between the Sparks? Set FABRIC_PEER to the worker's CX7 address"
   done
-  NODE_DEV=("$HEAD_DEV" "$WORKER_DEV"); NODE_HCAS=("$HEAD_HCAS" "$WORKER_HCAS"); NODE_GID=("$HEAD_GID" "$WORKER_GID")
+  NODE_DEV=("$HEAD_DEV" "$WORKER_DEV")
+  NODE_NCCL_HCAS=("$HEAD_HCAS" "$WORKER_HCAS")
+  NODE_HCAS=("$(first_two "$HEAD_HCAS")" "$(first_two "$WORKER_HCAS")")
+  NODE_GID=("$HEAD_GID" "$WORKER_GID")
   LINK_HEAD_ADDR[1]=$HEAD_ADDR; LINK_WORKER_ADDR[1]=$WORKER_ADDR
   MASTER_ADDR=${MASTER_ADDR:-$HEAD_ADDR}
 }
@@ -324,9 +386,9 @@ nccl_env() {
   done
   echo "${out% }"
 }
-rank_nccl_env() { nccl_env "${NODE_DEV[$1]}" "${NODE_HCAS[$1]}" "${NODE_GID[$1]}"; }
+rank_nccl_env() { nccl_env "${NODE_DEV[$1]}" "${NODE_NCCL_HCAS[$1]:-${NODE_HCAS[$1]}}" "${NODE_GID[$1]}"; }
 # rank_nccl_args <r>: the same as the array NCCL_ARGS (docker arguments), for a command run here without a shell between
-rank_nccl_args() { nccl_env "${NODE_DEV[$1]}" "${NODE_HCAS[$1]}" "${NODE_GID[$1]}" >/dev/null; }
+rank_nccl_args() { nccl_env "${NODE_DEV[$1]}" "${NODE_NCCL_HCAS[$1]:-${NODE_HCAS[$1]}}" "${NODE_GID[$1]}" >/dev/null; }
 
 # detect_links: the one link of two Sparks (start.sh and prepare.sh call it; the GLM scripts' name for it at any TP).
 detect_links() { detect_link; }

@@ -617,6 +617,25 @@ detect_links() {
         self.assertEqual(code, 0, out)
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
 
+    def test_multi_cable_rails_feed_nccl_and_the_tp_mailbox_keeps_two(self):
+        # #283: probed extra rails (a second cabled port on another subnet) go to NCCL_IB_HCA as a whole list; the
+        # TF mailbox (TF_TP_ROCE_HCA, at most two devices) keeps the first two.
+        nodes = self.repo / "scripts" / "nodes.sh"
+        nodes.write_text(nodes.read_text().replace(
+            "NODE_DEV=(fake fake); NODE_HCAS=(fake fake); NODE_GID=(0 0)",
+            "NODE_DEV=(fake fake); "
+            "NODE_NCCL_HCAS=(rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1 rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1); "
+            "NODE_HCAS=(rocep1s0f0,roceP2p1s0f0 rocep1s0f0,roceP2p1s0f0); NODE_GID=(3 3)"))
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0"})
+        self.assertEqual(code, 0, out)
+        commands = [s for s in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in s]
+        self.assertEqual([s.split()[0] for s in commands], ["w1", "head"])
+        for cmd in commands:
+            self.assertIn("NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1", cmd.split(), cmd)
+            self.assertIn("TF_TP_ROCE_HCA=rocep1s0f0,roceP2p1s0f0", cmd.split(), cmd)
+            self.assertNotIn("TF_TP_ROCE_HCA=rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1", cmd.split(), cmd)
+        self.assertEqual(out.count("NCCL rails rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1"), 2, out)
+
 
 class StartOnRunningPair(ScriptTest):
     """./start.sh when both ranks already run: success only once the server answers."""
