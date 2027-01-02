@@ -39,6 +39,19 @@ class PrefillFast(unittest.TestCase):
         self.assertEqual(set(two) - set(one), {"TF_DSV41_PF_Y16=1", "TF_DSV41_PF_TOPP=0.85"})
         self.assertEqual(set(one) - set(two), set())
 
+    def test_segments(self):
+        fast = self.env(PREFILL_FAST="1")
+        self.assertFalse([v for v in fast if v.startswith("TF_DSV41_PF_SEGMENTS=")])
+        for count in ("2", "3", "4"):
+            self.assertEqual(set(self.env(PREFILL_FAST="1", PF_SEGMENTS=count)) - set(fast), {"TF_DSV41_PF_SEGMENTS=" + count})
+        for settings, message in (
+            (dict(PREFILL_FAST="1", PF_SEGMENTS="5"), "PF_SEGMENTS must be 2, 3 or 4"),
+            (dict(PF_SEGMENTS="4"), "PF_SEGMENTS=4 needs PREFILL_FAST=1 or 2"),
+        ):
+            result = self.run_bash("bash start.sh restart", **settings)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+
     def test_reject_before_restart(self):
         for name, value in (
             ("PF_4K", "1"), ("PF_TBO", "1"), ("PF_OVERLAP", "2"), ("PF_OVERLAP_SITE", "1"),

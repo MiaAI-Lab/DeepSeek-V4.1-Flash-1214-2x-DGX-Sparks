@@ -1,0 +1,510 @@
+segments,run,case,prompt_tokens,seconds,tokens_per_second
+base,base-c,2K,1924,0.805,2390
+base,base-c,8K,8055,2.568,3137
+base,base-c,32K,31550,9.045,3488
+base,base-c,2K,2123,0.97,2189
+base,base-c,8K,7955,2.532,3142
+base,base-c,32K,30742,8.774,3504
+base,base-c,2K,1890,0.777,2432
+base,base-c,8K,7662,2.514,3048
+base,base-c,32K,29866,8.663,3448
+base,base-c,2K,1953,0.703,2778
+base,base-c,8K,7493,2.34,3202
+base,base-c,32K,29655,9.373,3164
+base,base-c,2K,1855,0.801,2316
+base,base-c,8K,7316,2.434,3006
+base,base-c,32K,29641,8.608,3443
+base,base-c,128K,122121,35.223,3467
+base,base-c,128K,122263,34.64,3530
+base,base-d,2K,1924,0.799,2408
+base,base-d,8K,8055,2.552,3156
+base,base-d,32K,31550,9.022,3497
+base,base-d,2K,2123,0.958,2216
+base,base-d,8K,7955,2.523,3153
+base,base-d,32K,30742,8.924,3445
+base,base-d,2K,1890,1.199,1576
+base,base-d,8K,7662,2.421,3165
+base,base-d,32K,29866,8.476,3524
+base,base-d,2K,1953,0.706,2766
+base,base-d,8K,7493,2.351,3187
+base,base-d,32K,29655,8.395,3532
+base,base-d,2K,1855,0.801,2316
+base,base-d,8K,7316,2.344,3121
+base,base-d,32K,29641,8.475,3497
+base,base-e,2K,1924,0.816,2358
+base,base-e,8K,8055,2.553,3155
+base,base-e,32K,31550,9.013,3500
+base,base-e,2K,2123,0.967,2195
+base,base-e,8K,7955,2.523,3153
+base,base-e,32K,30742,8.72,3525
+base,base-e,2K,1890,0.773,2445
+base,base-e,8K,7662,2.493,3073
+base,base-e,32K,29866,9.473,3153
+base,base-e,2K,1953,0.705,2770
+base,base-e,8K,7493,2.356,3180
+base,base-e,32K,29655,8.363,3546
+base,base-e,2K,1855,0.793,2339
+base,base-e,8K,7316,2.42,3023
+base,base-e,32K,29641,8.546,3468
+base,base-f,2K,1924,0.795,2420
+base,base-f,8K,8055,2.463,3270
+base,base-f,32K,31550,8.952,3524
+base,base-f,2K,2123,0.957,2218
+base,base-f,8K,7955,2.537,3136
+base,base-f,32K,30742,8.681,3541
+base,base-f,2K,1890,0.775,2439
+base,base-f,8K,7662,2.338,3277
+base,base-f,32K,29866,8.449,3535
+base,base-f,2K,1953,0.701,2786
+base,base-f,8K,7493,2.331,3215
+base,base-f,32K,29655,8.423,3521
+base,base-f,2K,1855,0.8,2319
+base,base-f,8K,7316,2.355,3107
+base,base-f,32K,29641,9.088,3262
+base,base-f,128K,122121,34.173,3574
+base,base-f,128K,122263,35.203,3473
+base,base-g,2K,1924,0.796,2417
+base,base-g,8K,8055,2.457,3278
+base,base-g,32K,31550,9.801,3219
+base,base-g,2K,2123,0.963,2205
+base,base-g,8K,7955,2.52,3157
+base,base-g,32K,30742,8.759,3510
+base,base-g,2K,1890,0.775,2439
+base,base-g,8K,7662,2.411,3178
+base,base-g,32K,29866,8.428,3544
+base,base-g,2K,1953,0.707,2762
+base,base-g,8K,7493,2.365,3168
+base,base-g,32K,29655,8.407,3527
+base,base-g,2K,1855,0.796,2330
+base,base-g,8K,7316,2.356,3105
+base,base-g,32K,29641,8.462,3503
+base,base-g,128K,122121,34.77,3512
+base,base-g,128K,122263,34.32,3562
+base,base-h,2K,1924,0.791,2432
+base,base-h,8K,8055,2.481,3247
+base,base-h,32K,31550,9.788,3223
+base,base-h,2K,2123,0.958,2216
+base,base-h,8K,7955,2.526,3149
+base,base-h,32K,30742,8.658,3551
+base,base-h,2K,1890,0.769,2458
+base,base-h,8K,7662,2.326,3294
+base,base-h,32K,29866,8.479,3522
+base,base-h,2K,1953,0.704,2774
+base,base-h,8K,7493,2.372,3159
+base,base-h,32K,29655,8.395,3532
+base,base-h,2K,1855,0.798,2325
+base,base-h,8K,7316,2.343,3122
+base,base-h,32K,29641,8.489,3492
+base,base-h,128K,122121,34.824,3507
+base,base-h,128K,122263,34.357,3559
+base,kinds-base,32K,31550,9.806,3217
+base,kinds-base,code 32K,28657,8.12,3529
+base,kinds-base,Russian 11K,10877,3.47,3135
+base,kinds-base,random 32K,29860,6.916,4318
+base,kinds-base,32K,29873,8.524,3505
+base,kinds-base,code 32K,27410,7.926,3458
+base,kinds-base,Russian 11K,10877,3.453,3150
+base,kinds-base,random 32K,29861,6.877,4342
+base,kinds-base,32K,30208,8.641,3496
+base,kinds-base,code 32K,27018,8.517,3172
+base,kinds-base,Russian 11K,10877,3.468,3136
+base,kinds-base,random 32K,29881,6.921,4317
+base,kinds-base,wait,15,1.635,9
+base,kinds-base,wait,15,1.256,12
+base,kinds-base,wait,15,1.654,9
+base,kinds-base,wait,15,1.505,10
+base,kinds-base,wait,15,1.616,9
+base,kinds-base,wait,15,1.307,11
+base,kinds-base-b,32K,31550,9.038,3491
+base,kinds-base-b,code 32K,28657,8.127,3526
+base,kinds-base-b,Russian 11K,10877,3.463,3141
+base,kinds-base-b,random 32K,29860,6.911,4321
+base,kinds-base-b,32K,29873,8.52,3506
+base,kinds-base-b,code 32K,27410,7.95,3448
+base,kinds-base-b,Russian 11K,10877,3.479,3126
+base,kinds-base-b,random 32K,29861,6.886,4336
+base,kinds-base-b,32K,30208,9.32,3241
+base,kinds-base-b,code 32K,27018,7.893,3423
+base,kinds-base-b,Russian 11K,10877,3.473,3132
+base,kinds-base-b,random 32K,29881,6.931,4311
+base,kinds-base-b,wait,15,1.646,9
+base,kinds-base-b,wait,15,1.252,12
+base,kinds-base-b,wait,15,1.61,9
+base,kinds-base-b,wait,15,1.707,9
+base,kinds-base-b,wait,15,1.629,9
+base,kinds-base-b,wait,15,1.301,12
+base,final-base,2K,1924,0.802,2399
+base,final-base,8K,8055,2.562,3144
+base,final-base,32K,31550,9.037,3491
+base,final-base,2K,2123,0.965,2200
+base,final-base,8K,7955,2.532,3142
+base,final-base,32K,30742,8.737,3519
+base,final-base,2K,1890,0.779,2426
+base,final-base,8K,7662,2.501,3064
+base,final-base,32K,29866,9.414,3173
+base,final-base,2K,1953,0.716,2728
+base,final-base,8K,7493,2.36,3175
+base,final-base,32K,29655,8.427,3519
+base,final-base,2K,1855,0.804,2307
+base,final-base,8K,7316,2.431,3009
+base,final-base,32K,29641,8.562,3462
+base,final-base,128K,122121,34.287,3562
+base,final-base,random 128K,117838,27.858,4230
+base,final-base,128K,122263,34.414,3553
+base,final-base,random 128K,117779,27.681,4255
+base,final-base,wait,15,1.634,9
+base,final-base,wait,15,1.204,12
+base,final-base,wait,15,1.625,9
+base,final-base,wait,15,1.321,11
+base,final-base,wait,15,1.732,9
+base,final-base,wait,15,1.424,11
+base,base-i,2K,1924,0.804,2393
+base,base-i,8K,8055,2.561,3145
+base,base-i,32K,31550,9.039,3490
+base,base-i,2K,2123,1.055,2012
+base,base-i,8K,7955,2.528,3147
+base,base-i,32K,30742,9.555,3217
+base,base-i,2K,1890,0.78,2423
+base,base-i,8K,7662,2.508,3055
+base,base-i,32K,29866,8.584,3479
+base,base-i,2K,1953,0.703,2778
+base,base-i,8K,7493,2.337,3206
+base,base-i,32K,29655,8.405,3528
+base,base-i,2K,1855,0.782,2372
+base,base-i,8K,7316,2.364,3095
+base,base-i,32K,29641,8.467,3501
+base,base-i,128K,122121,35.02,3487
+base,base-i,random 128K,117838,26.817,4394
+base,base-i,128K,122263,35.2,3473
+base,base-i,random 128K,117779,26.761,4401
+base,base-i,32K,31550,9.065,3480
+base,base-i,code 32K,28657,8.175,3505
+base,base-i,Russian 11K,10877,3.493,3114
+base,base-i,random 32K,29860,7.713,3871
+base,base-i,32K,29873,8.449,3536
+base,base-i,code 32K,27410,7.958,3444
+base,base-i,Russian 11K,10877,3.476,3129
+base,base-i,random 32K,29861,6.903,4326
+base,base-i,32K,30208,8.592,3516
+base,base-i,code 32K,27018,7.926,3409
+base,base-i,Russian 11K,10877,3.475,3130
+base,base-i,random 32K,29881,6.903,4329
+base,base-i,wait,15,1.642,9
+base,base-i,wait,15,1.268,12
+base,base-i,wait,15,1.226,12
+base,base-i,wait,15,1.415,11
+base,base-i,wait,15,1.396,11
+base,base-i,wait,15,1.528,10
+base,clean,2K,1924,1.249,1540
+base,clean,8K,8055,2.468,3264
+base,clean,32K,31550,8.923,3536
+base,clean,2K,2123,0.965,2200
+base,clean,8K,7955,2.518,3159
+base,clean,32K,30742,8.709,3530
+base,clean,2K,1890,0.777,2432
+base,clean,8K,7662,2.498,3067
+base,clean,32K,29866,8.568,3486
+base,clean,2K,1953,0.704,2774
+base,clean,8K,7493,2.32,3230
+base,clean,32K,29655,8.412,3525
+base,clean,2K,1855,0.797,2327
+base,clean,8K,7316,2.424,3018
+base,clean,32K,29641,8.567,3460
+base,clean,128K,122121,34.938,3495
+base,clean,random 128K,117838,26.834,4391
+base,clean,128K,122263,35.147,3479
+base,clean,random 128K,117779,26.901,4378
+base,clean,32K,31550,9.946,3172
+base,clean,code 32K,28657,8.165,3510
+base,clean,Russian 11K,10877,3.5,3108
+base,clean,random 32K,29860,6.959,4291
+base,clean,32K,29873,8.493,3517
+base,clean,code 32K,27410,7.981,3434
+base,clean,Russian 11K,10877,3.497,3110
+base,clean,random 32K,29861,6.945,4300
+base,clean,32K,30208,8.614,3507
+base,clean,code 32K,27018,8.479,3186
+base,clean,Russian 11K,10877,3.493,3114
+base,clean,random 32K,29881,6.946,4302
+base,clean,wait,15,1.657,9
+base,clean,wait,15,1.217,12
+base,clean,wait,15,1.189,13
+base,clean,wait,15,1.376,11
+base,clean,wait,15,1.614,9
+base,clean,wait,15,1.352,11
+2,both-2,2K,1924,0.799,2408
+2,both-2,8K,8055,2.273,3544
+2,both-2,32K,31550,7.688,4104
+2,both-2,2K,2123,1.156,1837
+2,both-2,8K,7955,2.692,2955
+2,both-2,32K,30742,7.518,4089
+2,both-2,2K,1890,0.774,2442
+2,both-2,8K,7662,2.219,3453
+2,both-2,32K,29866,7.412,4029
+2,both-2,2K,1953,0.702,2782
+2,both-2,8K,7493,2.118,3538
+2,both-2,32K,29655,7.331,4045
+2,both-2,2K,1855,0.794,2336
+2,both-2,8K,7316,2.123,3446
+2,both-2,32K,29641,7.379,4017
+2,both-2,128K,122121,29.933,4080
+2,both-2,random 128K,117838,25.217,4673
+2,both-2,128K,122263,29.063,4207
+2,both-2,random 128K,117779,26.241,4488
+2,both-2,32K,31550,7.741,4076
+2,both-2,code 32K,28657,6.971,4111
+2,both-2,Russian 11K,10877,3.047,3570
+2,both-2,random 32K,29860,6.507,4589
+2,both-2,32K,29873,7.357,4060
+2,both-2,code 32K,27410,7.457,3676
+2,both-2,Russian 11K,10877,3.511,3098
+2,both-2,random 32K,29861,6.57,4545
+2,both-2,32K,30208,7.443,4059
+2,both-2,code 32K,27018,6.934,3896
+2,both-2,Russian 11K,10877,2.99,3638
+2,both-2,random 32K,29881,6.666,4483
+2,both-2,wait,15,1.732,9
+2,both-2,wait,15,1.752,9
+2,both-2,wait,15,1.129,13
+2,both-2,wait,15,1.213,12
+2,both-2,wait,15,1.237,12
+2,both-2,wait,15,1.396,11
+2,both-2-b,2K,1924,0.805,2390
+2,both-2-b,8K,8055,2.488,3238
+2,both-2-b,32K,31550,8.279,3811
+2,both-2-b,2K,2123,0.954,2225
+2,both-2-b,8K,7955,2.251,3534
+2,both-2-b,32K,30742,7.573,4059
+2,both-2-b,2K,1890,0.775,2439
+2,both-2-b,8K,7662,2.224,3445
+2,both-2-b,32K,29866,7.413,4029
+2,both-2-b,2K,1953,0.703,2778
+2,both-2-b,8K,7493,2.12,3534
+2,both-2-b,32K,29655,7.318,4052
+2,both-2-b,2K,1855,0.787,2357
+2,both-2-b,8K,7316,2.126,3441
+2,both-2-b,32K,29641,7.388,4012
+2,both-2-b,128K,122121,29.752,4105
+2,both-2-b,random 128K,117838,25.179,4680
+2,both-2-b,128K,122263,30.077,4065
+2,both-2-b,random 128K,117779,25.253,4664
+2,both-2-b,32K,31550,7.733,4080
+2,both-2-b,code 32K,28657,6.961,4117
+2,both-2-b,Russian 11K,10877,3.031,3589
+2,both-2-b,random 32K,29860,6.484,4605
+2,both-2-b,32K,29873,8.218,3635
+2,both-2-b,code 32K,27410,6.765,4052
+2,both-2-b,Russian 11K,10877,3.023,3598
+2,both-2-b,random 32K,29861,6.512,4586
+2,both-2-b,32K,30208,7.494,4031
+2,both-2-b,code 32K,27018,6.915,3907
+2,both-2-b,Russian 11K,10877,3.025,3596
+2,both-2-b,random 32K,29881,6.519,4584
+2,both-2-b,wait,15,1.676,9
+2,both-2-b,wait,15,1.738,9
+2,both-2-b,wait,15,2.021,7
+2,both-2-b,wait,15,1.182,13
+2,both-2-b,wait,15,1.235,12
+2,both-2-b,wait,15,1.374,11
+4,both-4,2K,1924,0.801,2402
+4,both-4,8K,8055,2.1,3836
+4,both-4,32K,31550,7.269,4340
+4,both-4,2K,2123,0.952,2230
+4,both-4,8K,7955,2.084,3817
+4,both-4,32K,30742,6.891,4461
+4,both-4,2K,1890,0.773,2445
+4,both-4,8K,7662,2.055,3728
+4,both-4,32K,29866,6.959,4292
+4,both-4,2K,1953,1.119,1745
+4,both-4,8K,7493,1.949,3845
+4,both-4,32K,29655,6.658,4454
+4,both-4,2K,1855,0.802,2313
+4,both-4,8K,7316,1.97,3714
+4,both-4,32K,29641,6.728,4406
+4,both-4,128K,122121,26.458,4616
+4,both-4,random 128K,117838,26.181,4501
+4,both-4,128K,122263,27.79,4400
+4,both-4,random 128K,117779,24.985,4714
+4,both-4,32K,31550,8.103,3894
+4,both-4,code 32K,28657,6.761,4239
+4,both-4,Russian 11K,10877,3.055,3560
+4,both-4,random 32K,29860,6.575,4541
+4,both-4,32K,29873,6.736,4435
+4,both-4,code 32K,27410,6.389,4290
+4,both-4,Russian 11K,10877,2.916,3730
+4,both-4,random 32K,29861,6.514,4584
+4,both-4,32K,30208,6.873,4395
+4,both-4,code 32K,27018,6.506,4153
+4,both-4,Russian 11K,10877,3.158,3444
+4,both-4,random 32K,29881,7.433,4020
+4,both-4,wait,15,2.422,6
+4,both-4,wait,15,1.454,10
+4,both-4,wait,15,2.561,6
+4,both-4,wait,15,1.889,8
+4,both-4,wait,15,2.831,5
+4,both-4,wait,15,1.384,11
+4,both-4-b,2K,1924,0.806,2387
+4,both-4-b,8K,8055,2.106,3825
+4,both-4-b,32K,31550,7.076,4459
+4,both-4-b,2K,2123,0.957,2218
+4,both-4-b,8K,7955,2.084,3817
+4,both-4-b,32K,30742,7.001,4391
+4,both-4-b,2K,1890,0.774,2442
+4,both-4-b,8K,7662,2.063,3714
+4,both-4-b,32K,29866,7.19,4154
+4,both-4-b,2K,1953,0.707,2762
+4,both-4-b,8K,7493,1.952,3839
+4,both-4-b,32K,29655,6.664,4450
+4,both-4-b,2K,1855,0.803,2310
+4,both-4-b,8K,7316,1.976,3702
+4,both-4-b,32K,29641,6.75,4391
+4,both-4-b,128K,122121,27.596,4425
+4,both-4-b,random 128K,117838,25.144,4687
+4,both-4-b,128K,122263,28.598,4275
+4,both-4-b,random 128K,117779,25.329,4650
+4,both-4-b,32K,31550,7.304,4320
+4,both-4-b,code 32K,28657,6.702,4276
+4,both-4-b,Russian 11K,10877,3.102,3506
+4,both-4-b,random 32K,29860,7.385,4043
+4,both-4-b,32K,29873,6.661,4485
+4,both-4-b,code 32K,27410,6.346,4319
+4,both-4-b,Russian 11K,10877,2.887,3768
+4,both-4-b,random 32K,29861,6.345,4706
+4,both-4-b,32K,30208,6.92,4365
+4,both-4-b,code 32K,27018,6.394,4226
+4,both-4-b,Russian 11K,10877,2.881,3775
+4,both-4-b,random 32K,29881,6.331,4720
+4,both-4-b,wait,15,2.338,6
+4,both-4-b,wait,15,1.525,10
+4,both-4-b,wait,15,2.459,6
+4,both-4-b,wait,15,1.624,9
+4,both-4-b,wait,15,2.53,6
+4,both-4-b,wait,15,1.605,9
+4,both-4-c,wait,15,2.442,6
+4,both-4-c,wait,15,1.69,9
+4,both-4-c,wait,15,2.888,5
+4,both-4-c,wait,15,1.905,8
+4,both-4-c,wait,15,1.331,11
+4,both-4-c,wait,15,1.972,8
+4 without 0213,final-4,2K,1924,0.795,2420
+4 without 0213,final-4,8K,8055,2.17,3712
+4 without 0213,final-4,32K,31550,8.013,3937
+4 without 0213,final-4,2K,2123,1.002,2119
+4 without 0213,final-4,8K,7955,2.147,3705
+4 without 0213,final-4,32K,30742,8.468,3630
+4 without 0213,final-4,2K,1890,0.799,2365
+4 without 0213,final-4,8K,7662,2.104,3642
+4 without 0213,final-4,32K,29866,7.076,4221
+4 without 0213,final-4,2K,1953,0.704,2774
+4 without 0213,final-4,8K,7493,2.055,3646
+4 without 0213,final-4,32K,29655,6.97,4255
+4 without 0213,final-4,2K,1855,0.786,2360
+4 without 0213,final-4,8K,7316,2.051,3567
+4 without 0213,final-4,32K,29641,7.076,4189
+4 without 0213,final-4,128K,122121,27.869,4382
+4 without 0213,final-4,128K,122263,29.414,4157
+4 without 0213,final-4,wait,15,2.322,6
+4 without 0213,final-4,wait,15,1.465,10
+4 without 0213,final-4,wait,15,2.731,5
+4 without 0213,final-4,wait,15,1.429,10
+4 without 0213,final-4,wait,15,2.797,5
+4 without 0213,final-4,wait,15,1.781,8
+4 without 0213,final-4-b,2K,1924,0.802,2399
+4 without 0213,final-4-b,8K,8055,2.178,3698
+4 without 0213,final-4-b,32K,31550,7.908,3990
+4 without 0213,final-4-b,2K,2123,0.999,2125
+4 without 0213,final-4-b,8K,7955,2.134,3728
+4 without 0213,final-4-b,32K,30742,7.521,4087
+4 without 0213,final-4-b,2K,1890,0.771,2451
+4 without 0213,final-4-b,8K,7662,2.113,3626
+4 without 0213,final-4-b,32K,29866,8.475,3524
+4 without 0213,final-4-b,2K,1953,0.715,2731
+4 without 0213,final-4-b,8K,7493,2.055,3646
+4 without 0213,final-4-b,32K,29655,7.099,4177
+4 without 0213,final-4-b,2K,1855,0.803,2310
+4 without 0213,final-4-b,8K,7316,2.052,3565
+4 without 0213,final-4-b,32K,29641,7.145,4148
+4 without 0213,final-4-b,128K,122121,28.141,4340
+4 without 0213,final-4-b,random 128K,117838,29.136,4044
+4 without 0213,final-4-b,128K,122263,28.777,4249
+4 without 0213,final-4-b,random 128K,117779,29.307,4019
+4 without 0213,final-4-b,32K,31550,7.698,4098
+4 without 0213,final-4-b,code 32K,28657,7.036,4073
+4 without 0213,final-4-b,Russian 11K,10877,3.1,3509
+4 without 0213,final-4-b,random 32K,29860,7.47,3997
+4 without 0213,final-4-b,32K,29873,7.331,4075
+4 without 0213,final-4-b,code 32K,27410,6.762,4054
+4 without 0213,final-4-b,Russian 11K,10877,3.093,3517
+4 without 0213,final-4-b,random 32K,29861,8.702,3432
+4 without 0213,final-4-b,32K,30208,7.352,4109
+4 without 0213,final-4-b,code 32K,27018,6.902,3915
+4 without 0213,final-4-b,Russian 11K,10877,3.12,3486
+4 without 0213,final-4-b,random 32K,29881,7.498,3985
+4 without 0213,final-4-b,wait,15,2.761,5
+4 without 0213,final-4-b,wait,15,1.467,10
+4 without 0213,final-4-b,wait,15,2.591,6
+4 without 0213,final-4-b,wait,15,1.903,8
+4 without 0213,final-4-b,wait,15,2.34,6
+4 without 0213,final-4-b,wait,15,1.837,8
+4 without 0213,solo-4,2K,1924,0.797,2414
+4 without 0213,solo-4,8K,8055,2.171,3710
+4 without 0213,solo-4,32K,31550,7.793,4049
+4 without 0213,solo-4,2K,2123,0.987,2151
+4 without 0213,solo-4,8K,7955,2.134,3728
+4 without 0213,solo-4,32K,30742,7.548,4073
+4 without 0213,solo-4,2K,1890,0.771,2451
+4 without 0213,solo-4,8K,7662,2.125,3606
+4 without 0213,solo-4,32K,29866,7.294,4095
+4 without 0213,solo-4,2K,1953,0.704,2774
+4 without 0213,solo-4,8K,7493,2.065,3629
+4 without 0213,solo-4,32K,29655,7.104,4174
+4 without 0213,solo-4,2K,1855,0.801,2316
+4 without 0213,solo-4,8K,7316,2.024,3615
+4 without 0213,solo-4,32K,29641,8.404,3527
+4 without 0213,solo-4,128K,122121,28.092,4347
+4 without 0213,solo-4,random 128K,117838,28.198,4179
+4 without 0213,solo-4,128K,122263,29.114,4199
+4 without 0213,solo-4,random 128K,117779,28.083,4194
+4 without 0213,solo-4,32K,31550,8.969,3518
+4 without 0213,solo-4,code 32K,28657,6.946,4126
+4 without 0213,solo-4,Russian 11K,10877,3.345,3252
+4 without 0213,solo-4,random 32K,29860,7.366,4054
+4 without 0213,solo-4,32K,29873,7.156,4175
+4 without 0213,solo-4,code 32K,27410,7.013,3908
+4 without 0213,solo-4,Russian 11K,10877,3.384,3214
+4 without 0213,solo-4,random 32K,29861,7.301,4090
+4 without 0213,solo-4,32K,30208,7.345,4113
+4 without 0213,solo-4,code 32K,27018,6.848,3945
+4 without 0213,solo-4,Russian 11K,10877,3.308,3288
+4 without 0213,solo-4,random 32K,29881,8.086,3695
+4 without 0213,solo-4-b,2K,1924,0.798,2411
+4 without 0213,solo-4-b,8K,8055,2.169,3714
+4 without 0213,solo-4-b,32K,31550,8.047,3921
+4 without 0213,solo-4-b,2K,2123,1.214,1749
+4 without 0213,solo-4-b,8K,7955,2.215,3591
+4 without 0213,solo-4-b,32K,30742,7.464,4119
+4 without 0213,solo-4-b,2K,1890,0.771,2451
+4 without 0213,solo-4-b,8K,7662,2.159,3549
+4 without 0213,solo-4-b,32K,29866,7.19,4154
+4 without 0213,solo-4-b,2K,1953,0.705,2770
+4 without 0213,solo-4-b,8K,7493,2.051,3653
+4 without 0213,solo-4-b,32K,29655,7.103,4175
+4 without 0213,solo-4-b,2K,1855,0.799,2322
+4 without 0213,solo-4-b,8K,7316,2.042,3583
+4 without 0213,solo-4-b,32K,29641,7.084,4184
+4 without 0213,solo-4-b,128K,122121,28.912,4224
+4 without 0213,solo-4-b,random 128K,117838,27.936,4218
+4 without 0213,solo-4-b,128K,122263,29.768,4107
+4 without 0213,solo-4-b,random 128K,117779,28.732,4099
+4 without 0213,solo-4-b,32K,31550,8.249,3825
+4 without 0213,solo-4-b,code 32K,28657,6.884,4163
+4 without 0213,solo-4-b,Russian 11K,10877,3.093,3517
+4 without 0213,solo-4-b,random 32K,29860,7.32,4079
+4 without 0213,solo-4-b,32K,29873,7.103,4206
+4 without 0213,solo-4-b,code 32K,27410,7.658,3579
+4 without 0213,solo-4-b,Russian 11K,10877,3.108,3500
+4 without 0213,solo-4-b,random 32K,29861,7.35,4063
+4 without 0213,solo-4-b,32K,30208,7.389,4088
+4 without 0213,solo-4-b,code 32K,27018,6.841,3949
+4 without 0213,solo-4-b,Russian 11K,10877,3.568,3048
+4 without 0213,solo-4-b,random 32K,29881,7.477,3996

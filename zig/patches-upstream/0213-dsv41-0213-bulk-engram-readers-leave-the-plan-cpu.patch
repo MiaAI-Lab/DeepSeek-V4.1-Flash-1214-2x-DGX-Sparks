@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maksim Kleshchenok <5641375+gulldan@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:03:51 +0900
+Subject: [PATCH 1/2] dsv41: 0213 the bulk Engram readers leave the plan
+ thread's CPU
+
+TF_DSV41_ENGRAM_BULK's readers (0199) start from the plan thread and inherit its one-CPU pin: all of them and the
+engine thread share a CPU. They now leave it through the hook the other readers use (0168). No tensor, launch or
+message changes. 0214 needs this: more rows are read ahead while the plan thread launches a longer piece.
+---
+ zig/src/families/deepseek_v41/engram_io.zig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 3bed2d7..3a392b6 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -622,6 +622,7 @@ pub fn worker(r: *Rows) void {
+ 
+ /// A bulk reader thread: up to `bulk_depth` extents at a time off the queue, read together on its own ring.
+ fn bulkWorker(r: *Rows) void {
++    if (on_helper_thread) |f| _ = f();
+     var g = linux.IoUring.init(bulk_depth, 0) catch return worker(r);
+     defer g.deinit();
+     const p = r.pool.?;
+-- 
+2.98.0
+
