@@ -30,6 +30,41 @@ Cold prompts, tokens a second: the median of the runs' medians, and the change a
 
 A short request waits for the piece that is being read, which is longer with 4 segments. That is the price of `PF_SEGMENTS=4`, and why 2 is the default.
 
+## Twenty languages
+
+English and Russian are two of many, so the same test was run in the 20 most spoken languages of Ethnologue 2026 that have a text at hand. Nigerian Pidgin, Egyptian Arabic and Hausa have none; Turkish, Tagalog and Tamil, which come later in the list, take their places. The text is the same 3,258 messages in every language: the translations inside Google Chrome. Cold prompts of 32K tokens, tokens a second. The number of requests is in brackets: 3 runs of 2 requests each, without those that had another client's request next to them.
+
+| Language | Unpatched | 2 segments | 4 segments |
+|---|---:|---:|---:|
+| English | 3,539 [3] | 4,051 (+14%) [3] | 4,303 (+22%) [3] |
+| Chinese | 3,531 [5] | 4,106 (+16%) [4] | 4,193 (+19%) [5] |
+| Hindi | 3,648 [5] | 4,180 (+15%) [3] | 4,426 (+21%) [6] |
+| Spanish | 3,582 [4] | 4,079 (+14%) [5] | 4,378 (+22%) [5] |
+| Arabic | 3,630 [3] | 4,094 (+13%) [4] | 4,316 (+19%) [5] |
+| French | 3,599 [3] | 4,080 (+13%) [4] | 4,436 (+23%) [4] |
+| Bengali | 3,634 [4] | 4,081 (+12%) [5] | 4,424 (+22%) [3] |
+| Portuguese | 3,607 [6] | 4,111 (+14%) [5] | 4,433 (+23%) [5] |
+| Indonesian | 3,563 [5] | 4,105 (+15%) [5] | 4,360 (+22%) [4] |
+| Urdu | 3,654 [5] | 4,124 (+13%) [5] | 4,457 (+22%) [4] |
+| Russian | 3,574 [4] | 4,071 (+14%) [4] | 4,370 (+22%) [6] |
+| German | 3,607 [2] | 4,127 (+14%) [4] | 4,414 (+22%) [6] |
+| Japanese | 3,594 [3] | 4,079 (+13%) [4] | 4,330 (+20%) [5] |
+| Marathi | 3,686 [5] | 4,132 (+12%) [4] | 4,485 (+22%) [4] |
+| Vietnamese | 3,599 [6] | 4,066 (+13%) [5] | 4,389 (+22%) [4] |
+| Telugu | 3,674 [5] | 4,127 (+12%) [5] | 4,427 (+21%) [4] |
+| Swahili | 3,685 [4] | 4,116 (+12%) [5] | 4,414 (+20%) [4] |
+| Turkish | 3,619 [4] | 4,085 (+13%) [5] | 4,414 (+22%) [4] |
+| Tagalog | 3,637 [4] | 4,156 (+14%) [4] | 4,447 (+22%) [5] |
+| Tamil | 3,660 [4] | 4,131 (+13%) [4] | 4,452 (+22%) [6] |
+
+- Every language gains: +12 to +16% with 2 segments, +19 to +23% with 4. The slowest request of the patched engine against the fastest of the unpatched one is still +7% and +6%.
+- The gain with 4 segments is smaller than on the English documents above. These are short messages from a user interface, not prose.
+- **Writing** a 300-token story: the medians of the languages move between -2.5% and +1.4% with 2 segments, and between -2.2% and +4.0% with 4. With one or two requests for each language that is noise.
+- **Replies** with `DRAFTS=0`: 16K tokens retold in 200, greedy. With 4 segments 19 languages could be compared and all 19 have the same text as the unpatched engine; English could not, because another client's request ran next to each of its replies, and it is covered by the 15 prompts below. With 2 segments 14 languages could be compared, and all 14 are the same.
+- The patched engine was built again for this test from the patches in this directory's branch. The unpatched side is 3 runs of the everyday engine: one on the server as it stood, two after a restart. One of those two (`base-0`) had `PF_SEGMENTS=4` set by mistake, which that engine does not know and ignores.
+
+`languages.csv` has every request, `languages.py` repeats the test on a running server. In `languages.csv`, replies with `drafts` 1 and 0 come from runs with different calibration files, so they say nothing about whether drafted replies equal plain ones.
+
 ## Replies do not change
 
 With `DRAFTS=0`, greedy replies of 200 tokens to 15 prompts of 3K–55K tokens have the same text on the unpatched engine (2 runs) and with `PF_SEGMENTS=4`. 12 of the 15 were compared on the published build and the other 3 on the build without `0213`, where all 15 match across 2 runs; `0213` only moves threads to other CPUs. Replies that ran beside another client's request are left out, because company changes how a prompt is cut: that happens to the unpatched engine too. With drafts on, a few of these replies differ from run to run on the unpatched engine itself, so they cannot be used for this check.
