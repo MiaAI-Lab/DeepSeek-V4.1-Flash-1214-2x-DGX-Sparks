@@ -654,6 +654,8 @@ foreground() {
 }
 
 dsv41_engine_env ENGINE_ENV
+# Zero-egress hardening: TensorFold can check for updates at startup; this cluster must never phone home.
+ENGINE_ENV+=("TENSORFOLD_NO_UPDATE_CHECK=1")
 MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
 ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }

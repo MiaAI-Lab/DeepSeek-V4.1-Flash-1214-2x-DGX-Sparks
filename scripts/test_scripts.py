@@ -383,6 +383,14 @@ detect_links() {
                 self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
                 self.assertEqual(self.launched(), [], out)
 
+    def test_both_ranks_disable_engine_update_check(self):
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0"})
+        self.assertEqual(code, 0, out)
+        commands = [s for s in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in s]
+        self.assertEqual([s.split()[0] for s in commands], ["w1", "head"])
+        for cmd in commands:
+            self.assertIn("TENSORFOLD_NO_UPDATE_CHECK=1", cmd.split())
+
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
