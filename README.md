@@ -204,6 +204,8 @@ To opt out of any individual fix for A/B debugging, set its variable to `0` in `
 
 Settings load in order: environment → `scripts/local.sh` → `.env` → defaults in [`scripts/config.sh`](scripts/config.sh).
 
+Both engine ranks are launched with `TENSORFOLD_NO_UPDATE_CHECK=1`, so TensorFold performs no startup update check and the pair makes no update-check network request.
+
 | Setting | Default | Description |
 | --- | --- | --- |
 | `WORKER`, `FABRIC_PEER` | *(set in `local.sh`)* | Worker SSH target and ConnectX-7 IPv4 address |
